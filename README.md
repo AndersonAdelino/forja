@@ -1,2 +1,23 @@
-# forja
-Forja — The Autonomous Software Factory. Built to build.
+# Forja
+
+**The Autonomous Software Factory. Built to build.**
+
+Forja é uma fábrica autônoma de software desktop, local-first, dedicada exclusivamente à engenharia de software. Seu primeiro cliente é a própria Forja.
+
+Projeto privado em desenvolvimento; licença pública ainda não definida.
+
+## Genesis — v0.0.1
+Fundação Windows: Rust, daemon independente, Tauri 2, React/TypeScript, IPC local autenticado, SQLite e diagnósticos. Não executa agentes reais ainda.
+
+## Documentação
+- [Visão](docs/VISION.md)
+- [Princípios](docs/PRINCIPLES.md)
+- [Arquitetura](docs/ARCHITECTURE.md)
+- [Modelo operacional](docs/OPERATING_MODEL.md)
+- [Desempenho](docs/PERFORMANCE.md)
+- [Segurança](docs/SECURITY.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Decisão técnica inicial](docs/adr/0001-technical-foundation.md)
+
+[Planejamento Genesis no Linear](https://linear.app/groupia/project/forja-genesis-187cba877946).
+
