@@ -1,6 +1,11 @@
 [workspace]
-members = ["crates/forja-core"]
-resolver = "2"
+members = ["crates/forja-core", "crates/forja-daemon"]
+resolver = "3"
+
+[workspace.dependencies]
+forja-core = { path = "crates/forja-core" }
+tokio = { version = "1.48.0", default-features = false }
+windows-sys = "0.61.2"
 
 [workspace.package]
 version = "0.0.1"
