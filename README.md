@@ -20,6 +20,16 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+Daemon em primeiro plano e controles em outro terminal:
+
+```powershell
+cargo run -p forja-daemon -- run
+cargo run -p forja-daemon -- status
+cargo run -p forja-daemon -- stop
+```
+
+Os dados ficam em `%LOCALAPPDATA%\Forja`. `FORJA_DATA_DIR` permite usar um diretório isolado em testes.
+
 ## Documentação
 - [Visão](docs/VISION.md)
 - [Princípios](docs/PRINCIPLES.md)
