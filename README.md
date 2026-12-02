@@ -30,6 +30,14 @@ cargo run -p forja-daemon -- stop
 
 Os dados ficam em `%LOCALAPPDATA%\Forja`. `FORJA_DATA_DIR` permite usar um diretório isolado em testes. O IPC usa named pipe com ACL do usuário e token aleatório em `ipc-token`; não abre porta TCP. O protocolo é versionado e limita cada frame a 64 KiB.
 
+Desktop:
+
+```powershell
+pnpm --dir apps/desktop install --frozen-lockfile
+pnpm --dir apps/desktop build
+pnpm --dir apps/desktop tauri build --no-bundle
+```
+
 ## Documentação
 - [Visão](docs/VISION.md)
 - [Princípios](docs/PRINCIPLES.md)
