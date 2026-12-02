@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "apps/desktop/src-tauri",
     "crates/forja-core",
     "crates/forja-daemon",
     "crates/forja-protocol",
@@ -24,6 +25,14 @@ edition = "2024"
 rust-version = "1.100"
 license = "UNLICENSED"
 publish = false
+
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.test]
+debug = 1
+incremental = false
 
 [profile.release]
 codegen-units = 1
