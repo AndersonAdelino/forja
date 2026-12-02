@@ -3,6 +3,7 @@
 /apps/desktop/node_modules/
 /apps/desktop/dist/
 /apps/desktop/src-tauri/gen/schemas/
+/apps/desktop/src-tauri/binaries/
 .env
 .env.*
 !.env.example

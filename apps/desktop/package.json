@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
+    "build:sidecar": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../scripts/build-sidecar.ps1",
     "tauri": "tauri"
   },
   "dependencies": {
