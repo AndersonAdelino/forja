@@ -1,42 +1,77 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-type Bootstrap = {
-  version: string;
+type DaemonEvent = {
+  seq: number;
+  event_type: string;
+  payload_json: string;
+  created_at: number;
 };
 
-type ConnectionState = "connecting" | "offline";
+type DiagnosticsSnapshot = {
+  version: string;
+  ipcLatencyMs: number;
+  events: DaemonEvent[];
+};
 
-const initialMetrics = [
-  { label: "Memória do daemon", value: "—", note: "aguardando conexão" },
-  { label: "CPU do daemon", value: "—", note: "aguardando conexão" },
-  { label: "Tempo ativo", value: "—", note: "aguardando conexão" },
-  { label: "Latência IPC", value: "—", note: "aguardando conexão" },
-];
+type ConnectionState = "connecting" | "online" | "offline";
+
+function eventSummary(event: DaemonEvent): string {
+  try {
+    const payload = JSON.parse(event.payload_json) as { status?: unknown };
+    if (payload.status === "running") return "Daemon iniciado";
+    if (payload.status === "stopped") return "Daemon parado";
+  } catch {
+    // The event type below remains useful if a future payload is not JSON.
+  }
+  return event.event_type;
+}
+
+function eventTime(timestamp: number): string {
+  return new Date(timestamp * 1000).toLocaleString("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 
 export default function App() {
-  const [version, setVersion] = useState("0.0.1");
+  const [snapshot, setSnapshot] = useState<DiagnosticsSnapshot | null>(null);
   const [connection, setConnection] = useState<ConnectionState>("connecting");
   const [message, setMessage] = useState("Inicializando o núcleo local…");
 
-  useEffect(() => {
-    let active = true;
-    invoke<Bootstrap>("get_bootstrap")
-      .then((bootstrap) => {
-        if (!active) return;
-        setVersion(bootstrap.version);
-        setConnection("offline");
-        setMessage("Daemon ainda não conectado");
-      })
-      .catch(() => {
-        if (!active) return;
-        setConnection("offline");
-        setMessage("Não foi possível consultar o núcleo desktop");
-      });
-    return () => {
-      active = false;
-    };
+  const refresh = useCallback(async () => {
+    setConnection("connecting");
+    setMessage("Consultando o daemon por IPC autenticado…");
+    try {
+      const next = await invoke<DiagnosticsSnapshot>("get_diagnostics");
+      setSnapshot(next);
+      setConnection("online");
+      setMessage(`IPC autenticado · ${next.ipcLatencyMs} ms`);
+    } catch (error) {
+      setSnapshot(null);
+      setConnection("offline");
+      setMessage(String(error));
+    }
   }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const metrics = [
+    { label: "Memória do daemon", value: "—", note: "coleta não disponível" },
+    { label: "CPU do daemon", value: "—", note: "coleta não disponível" },
+    { label: "Tempo ativo", value: "—", note: "coleta não disponível" },
+    {
+      label: "Latência IPC",
+      value: snapshot ? `${snapshot.ipcLatencyMs} ms` : "—",
+      note: "conexão + ping + replay",
+    },
+  ];
+  const latestSequence = snapshot?.events.at(-1)?.seq;
 
   return (
     <main className="shell">
@@ -45,7 +80,7 @@ export default function App() {
           <span className="brand-mark" aria-hidden="true">F</span>
           <span>FORJA</span>
         </a>
-        <div className="release">GENESIS <span>/</span> v{version}</div>
+        <div className="release">GENESIS <span>/</span> v{snapshot?.version ?? "0.0.1"}</div>
       </header>
 
       <section className="hero" id="overview" aria-labelledby="page-title">
@@ -60,14 +95,16 @@ export default function App() {
         <div className={`connection connection--${connection}`} role="status" aria-live="polite">
           <span className="connection-dot" aria-hidden="true" />
           <div>
-            <span className="connection-label">{connection === "connecting" ? "Conectando" : "Offline"}</span>
+            <span className="connection-label">
+              {connection === "connecting" ? "Conectando" : connection === "online" ? "Online" : "Offline"}
+            </span>
             <span className="connection-message">{message}</span>
           </div>
         </div>
       </section>
 
       <section className="metrics" aria-label="Métricas do daemon">
-        {initialMetrics.map((metric, index) => (
+        {metrics.map((metric, index) => (
           <article className="metric" key={metric.label}>
             <span className="metric-index" aria-hidden="true">0{index + 1}</span>
             <h2>{metric.label}</h2>
@@ -83,12 +120,40 @@ export default function App() {
             <p className="eyebrow">Persistência SQLite</p>
             <h2 id="journal-title">Journal de eventos</h2>
           </div>
-          <span className="sequence">SEQ —</span>
+          <div className="journal-actions">
+            <span className="sequence">SEQ {latestSequence ?? "—"}</span>
+            <button
+              className="refresh-button"
+              type="button"
+              onClick={() => void refresh()}
+              disabled={connection === "connecting"}
+            >
+              {connection === "connecting" ? "Sincronizando" : "Atualizar"}
+            </button>
+          </div>
         </div>
-        <div className="empty-state">
-          <span className="empty-line" aria-hidden="true" />
-          <p>O replay aparecerá quando a conexão autenticada estiver ativa.</p>
-        </div>
+        {snapshot && snapshot.events.length > 0 ? (
+          <ol className="event-list" aria-label="Eventos mais recentes">
+            {snapshot.events.slice().reverse().map((event) => (
+              <li className="event-row" key={event.seq}>
+                <span className="event-seq">#{event.seq.toString().padStart(4, "0")}</span>
+                <span className="event-summary">{eventSummary(event)}</span>
+                <time className="event-time" dateTime={new Date(event.created_at * 1000).toISOString()}>
+                  {eventTime(event.created_at)}
+                </time>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <div className="empty-state">
+            <span className="empty-line" aria-hidden="true" />
+            <p>
+              {connection === "offline"
+                ? "Conecte ao daemon para recuperar o journal persistido."
+                : "Nenhum evento persistido até o momento."}
+            </p>
+          </div>
+        )}
       </section>
 
       <footer className="footer">

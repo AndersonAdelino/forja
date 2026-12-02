@@ -823,9 +823,13 @@ dependencies = [
 name = "forja-desktop"
 version = "0.0.1"
 dependencies = [
+ "forja-core",
+ "forja-protocol",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
 ]
 
 [[package]]
