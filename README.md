@@ -25,6 +25,7 @@ Daemon em primeiro plano e controles em outro terminal:
 ```powershell
 cargo run -p forja-daemon -- run
 cargo run -p forja-daemon -- status
+cargo run -p forja-daemon -- diagnostics
 cargo run -p forja-daemon -- stop
 ```
 
@@ -44,6 +45,7 @@ pnpm --dir apps/desktop tauri build --no-bundle
 - [Arquitetura](docs/ARCHITECTURE.md)
 - [Modelo operacional](docs/OPERATING_MODEL.md)
 - [Desempenho](docs/PERFORMANCE.md)
+- [Benchmark Genesis medido](docs/GENESIS_BENCHMARK.md)
 - [Segurança](docs/SECURITY.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Decisão técnica inicial](docs/adr/0001-technical-foundation.md)

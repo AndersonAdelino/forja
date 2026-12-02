@@ -815,6 +815,7 @@ version = "0.0.1"
 dependencies = [
  "forja-core",
  "forja-protocol",
+ "serde_json",
  "tokio",
  "windows-sys 0.61.2",
 ]

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Genesis main window with core Tauri APIs only. No shell, filesystem, HTTP or plugin access.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-set-title"]
 }

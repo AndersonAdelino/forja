@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 type DaemonEvent = {
   seq: number;
@@ -8,8 +9,18 @@ type DaemonEvent = {
   created_at: number;
 };
 
+type DaemonMetrics = {
+  daemonVersion: string;
+  processId: number;
+  uptimeSeconds: number;
+  privateBytes: number;
+  workingSetBytes: number;
+  cpuPercentSinceStart: number;
+};
+
 type DiagnosticsSnapshot = {
   version: string;
+  daemon: DaemonMetrics;
   ipcLatencyMs: number;
   events: DaemonEvent[];
 };
@@ -37,6 +48,18 @@ function eventTime(timestamp: number): string {
   });
 }
 
+function megabytes(bytes: number): string {
+  return (bytes / 1_048_576).toFixed(1);
+}
+
+function uptime(seconds: number): string {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds % 60}s`;
+  return `${seconds}s`;
+}
+
 export default function App() {
   const [snapshot, setSnapshot] = useState<DiagnosticsSnapshot | null>(null);
   const [connection, setConnection] = useState<ConnectionState>("connecting");
@@ -50,10 +73,16 @@ export default function App() {
       setSnapshot(next);
       setConnection("online");
       setMessage(`IPC autenticado · ${next.ipcLatencyMs} ms`);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          void getCurrentWindow().setTitle("Forja — Genesis · Online");
+        });
+      });
     } catch (error) {
       setSnapshot(null);
       setConnection("offline");
       setMessage(String(error));
+      void getCurrentWindow().setTitle("Forja — Genesis · Offline");
     }
   }, []);
 
@@ -62,13 +91,25 @@ export default function App() {
   }, [refresh]);
 
   const metrics = [
-    { label: "Memória do daemon", value: "—", note: "coleta não disponível" },
-    { label: "CPU do daemon", value: "—", note: "coleta não disponível" },
-    { label: "Tempo ativo", value: "—", note: "coleta não disponível" },
+    {
+      label: "Memória do daemon",
+      value: snapshot ? `${megabytes(snapshot.daemon.privateBytes)} MB` : "—",
+      note: snapshot ? `commit privado · WS ${megabytes(snapshot.daemon.workingSetBytes)} MB` : "aguardando conexão",
+    },
+    {
+      label: "CPU do daemon",
+      value: snapshot ? `${snapshot.daemon.cpuPercentSinceStart.toFixed(2)}%` : "—",
+      note: "média desde o início",
+    },
+    {
+      label: "Tempo ativo",
+      value: snapshot ? uptime(snapshot.daemon.uptimeSeconds) : "—",
+      note: snapshot ? `PID ${snapshot.daemon.processId}` : "aguardando conexão",
+    },
     {
       label: "Latência IPC",
       value: snapshot ? `${snapshot.ipcLatencyMs} ms` : "—",
-      note: "conexão + ping + replay",
+      note: "conexão + ping + métricas + replay",
     },
   ];
   const latestSequence = snapshot?.events.at(-1)?.seq;
@@ -157,7 +198,7 @@ export default function App() {
       </section>
 
       <footer className="footer">
-        <span>IPC LOCAL · ACL DO USUÁRIO · SEM PORTA TCP</span>
+        <span>{snapshot ? `PID ${snapshot.daemon.processId} · ` : ""}IPC LOCAL · ACL DO USUÁRIO · SEM PORTA TCP</span>
         <span className="footer-mark" aria-hidden="true">●</span>
       </footer>
     </main>
