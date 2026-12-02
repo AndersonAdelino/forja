@@ -1,15 +1,20 @@
 use std::io;
 use std::sync::Arc;
 
-use forja_core::{AppPaths, VERSION};
-use forja_protocol::{AuthToken, Command, IpcServer, Response, ResponseBody};
+use forja_core::{AppPaths, StoreHandle, VERSION};
+use forja_protocol::{AuthToken, Command, ErrorCode, ErrorInfo, IpcServer, Response, ResponseBody};
 use tokio::sync::Semaphore;
 
 use crate::instance;
 
 const MAX_CLIENTS: usize = 8;
 
-pub(crate) async fn serve(server: IpcServer, token: AuthToken, paths: AppPaths) -> io::Result<()> {
+pub(crate) async fn serve(
+    server: IpcServer,
+    token: AuthToken,
+    paths: AppPaths,
+    store: StoreHandle,
+) -> io::Result<()> {
     let client_slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         let permit = client_slots
@@ -20,6 +25,7 @@ pub(crate) async fn serve(server: IpcServer, token: AuthToken, paths: AppPaths) 
         let incoming = server.accept().await?;
         let token = token.clone();
         let paths = paths.clone();
+        let store = store.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let Ok(mut connection) = incoming.authenticate(&token).await else {
@@ -50,6 +56,26 @@ pub(crate) async fn serve(server: IpcServer, token: AuthToken, paths: AppPaths) 
                                 daemon_version: VERSION.to_owned(),
                             },
                         );
+                        if connection.respond(&response).await.is_err() {
+                            return;
+                        }
+                    }
+                    Command::Replay { after, limit } => {
+                        let response = match store.replay(after, limit as usize).await {
+                            Ok(events) => {
+                                Response::success(request_id, ResponseBody::Replay { events })
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                                Response::error(
+                                    request_id,
+                                    ErrorInfo::new(ErrorCode::InvalidRequest, error.to_string()),
+                                )
+                            }
+                            Err(_) => Response::error(
+                                request_id,
+                                ErrorInfo::new(ErrorCode::Internal, "SQLite replay failed"),
+                            ),
+                        };
                         if connection.respond(&response).await.is_err() {
                             return;
                         }

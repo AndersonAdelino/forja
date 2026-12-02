@@ -6,7 +6,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use forja_core::AppPaths;
+use forja_core::{AppPaths, DaemonStatus, Store};
 use forja_protocol::{
     Command as IpcCommand, ErrorCode, IpcClient, Request, ResponseBody, ResponsePayload,
 };
@@ -59,6 +59,20 @@ fn daemon_enforces_single_instance_and_stops_cleanly() {
                 client.call(IpcCommand::Ping).await.unwrap(),
                 ResponseBody::Pong { .. }
             ));
+            match client
+                .call(IpcCommand::Replay {
+                    after: 0,
+                    limit: 10,
+                })
+                .await
+                .unwrap()
+            {
+                ResponseBody::Replay { events } => {
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0].seq, 1);
+                }
+                other => panic!("unexpected replay response: {other:?}"),
+            }
         }
     });
 
@@ -68,6 +82,17 @@ fn daemon_enforces_single_instance_and_stops_cleanly() {
     assert!(stop.status.success(), "{}", stderr(&stop));
     let status = daemon.wait_timeout(Duration::from_secs(5));
     assert!(status.success(), "daemon did not stop cleanly: {status}");
+
+    runtime.block_on(async {
+        let store = Store::open(&AppPaths::at(directory.path())).unwrap();
+        let handle = store.handle();
+        assert_eq!(
+            handle.latest_status().await.unwrap().unwrap().status,
+            DaemonStatus::Stopped
+        );
+        assert_eq!(handle.replay(0, 10).await.unwrap().len(), 2);
+        store.shutdown().await.unwrap();
+    });
 
     let log = fs::read_to_string(directory.path().join("forjad.log")).unwrap();
     assert_eq!(log.matches("daemon started").count(), 1, "{log}");
