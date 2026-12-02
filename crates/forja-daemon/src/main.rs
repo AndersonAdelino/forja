@@ -6,7 +6,7 @@ use std::env;
 use std::io;
 use std::process::ExitCode;
 
-use forja_core::{AppPaths, VERSION, sanitize_log_message};
+use forja_core::{AppPaths, DaemonStatus, Store, VERSION, sanitize_log_message};
 use forja_protocol::{AuthToken, IpcServer};
 use instance::AcquireResult;
 use logging::Logger;
@@ -89,6 +89,8 @@ async fn run_daemon() -> io::Result<ExitCode> {
     let logger = Logger::open(&paths.log_path())?;
     let token = AuthToken::load_or_create(&paths)?;
     let ipc_server = IpcServer::bind(&paths)?;
+    let store = Store::open(&paths)?;
+    store.handle().record_status(DaemonStatus::Running).await?;
     logger.info(&format!(
         "daemon started; version={VERSION}; pid={}",
         std::process::id()
@@ -98,25 +100,35 @@ async fn run_daemon() -> io::Result<ExitCode> {
     let mut shutdown_wait =
         tokio::task::spawn_blocking(move || instance::wait_for_shutdown(raw_handle));
 
-    let ipc = ipc::serve(ipc_server, token, paths.clone());
+    let ipc = ipc::serve(ipc_server, token, paths.clone(), store.handle());
     tokio::pin!(ipc);
-    tokio::select! {
+    let ipc_error = tokio::select! {
         result = &mut shutdown_wait => {
             join_result(result)??;
+            None
         }
         result = tokio::signal::ctrl_c() => {
             result?;
             guard.signal_shutdown()?;
             join_result(shutdown_wait.await)??;
+            None
         }
         result = &mut ipc => {
-            result?;
-            return Err(io::Error::other("IPC server stopped unexpectedly"));
+            Some(match result {
+                Ok(()) => io::Error::other("IPC server stopped unexpectedly"),
+                Err(error) => error,
+            })
         }
-    }
+    };
 
+    store.handle().record_status(DaemonStatus::Stopped).await?;
+    store.shutdown().await?;
     logger.info("daemon stopped cleanly");
-    Ok(ExitCode::SUCCESS)
+    if let Some(error) = ipc_error {
+        Err(error)
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
 }
 
 fn join_result(

@@ -1,3 +1,4 @@
+use forja_core::Event;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -6,6 +7,7 @@ pub const PROTOCOL_VERSION: u16 = 1;
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Ping,
+    Replay { after: u64, limit: u32 },
     Shutdown,
 }
 
@@ -86,6 +88,7 @@ pub enum ResponsePayload {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResponseBody {
     Pong { daemon_version: String },
+    Replay { events: Vec<Event> },
     ShutdownAccepted,
 }
 

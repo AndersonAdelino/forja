@@ -1,5 +1,9 @@
 //! Shared foundation for the Genesis daemon and desktop application.
 
+mod storage;
+
+pub use storage::{DaemonStatus, Event, StatusRecord, Store, StoreHandle};
+
 use std::path::{Path, PathBuf};
 use std::{env, io};
 
@@ -43,6 +47,10 @@ impl AppPaths {
 
     pub fn token_path(&self) -> PathBuf {
         self.root.join("ipc-token")
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        self.root.join("forja.db")
     }
 
     pub fn ensure_root(&self) -> io::Result<()> {
