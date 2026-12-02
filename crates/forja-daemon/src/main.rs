@@ -1,4 +1,5 @@
 mod instance;
+mod ipc;
 mod logging;
 
 use std::env;
@@ -6,6 +7,7 @@ use std::io;
 use std::process::ExitCode;
 
 use forja_core::{AppPaths, VERSION, sanitize_log_message};
+use forja_protocol::{AuthToken, IpcServer};
 use instance::AcquireResult;
 use logging::Logger;
 
@@ -85,6 +87,8 @@ async fn run_daemon() -> io::Result<ExitCode> {
 
     paths.ensure_root()?;
     let logger = Logger::open(&paths.log_path())?;
+    let token = AuthToken::load_or_create(&paths)?;
+    let ipc_server = IpcServer::bind(&paths)?;
     logger.info(&format!(
         "daemon started; version={VERSION}; pid={}",
         std::process::id()
@@ -94,6 +98,8 @@ async fn run_daemon() -> io::Result<ExitCode> {
     let mut shutdown_wait =
         tokio::task::spawn_blocking(move || instance::wait_for_shutdown(raw_handle));
 
+    let ipc = ipc::serve(ipc_server, token, paths.clone());
+    tokio::pin!(ipc);
     tokio::select! {
         result = &mut shutdown_wait => {
             join_result(result)??;
@@ -102,6 +108,10 @@ async fn run_daemon() -> io::Result<ExitCode> {
             result?;
             guard.signal_shutdown()?;
             join_result(shutdown_wait.await)??;
+        }
+        result = &mut ipc => {
+            result?;
+            return Err(io::Error::other("IPC server stopped unexpectedly"));
         }
     }
 

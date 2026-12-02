@@ -6,6 +6,11 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use forja_core::AppPaths;
+use forja_protocol::{
+    Command as IpcCommand, ErrorCode, IpcClient, Request, ResponseBody, ResponsePayload,
+};
+
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_forjad")
 }
@@ -26,6 +31,36 @@ fn daemon_enforces_single_instance_and_stops_cleanly() {
         "{}",
         stdout(&second)
     );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let paths = AppPaths::at(directory.path());
+        for attempt in 0..2 {
+            let mut client = IpcClient::connect(&paths).await.unwrap();
+            if attempt == 0 {
+                let response = client
+                    .request(Request {
+                        protocol_version: 99,
+                        request_id: "invalid-version".to_owned(),
+                        command: IpcCommand::Ping,
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    response.payload,
+                    ResponsePayload::Err { error }
+                        if error.code == ErrorCode::VersionMismatch
+                ));
+            }
+            assert!(matches!(
+                client.call(IpcCommand::Ping).await.unwrap(),
+                ResponseBody::Pong { .. }
+            ));
+        }
+    });
 
     let stop = command(directory.path(), "stop")
         .output()

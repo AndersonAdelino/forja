@@ -28,7 +28,7 @@ cargo run -p forja-daemon -- status
 cargo run -p forja-daemon -- stop
 ```
 
-Os dados ficam em `%LOCALAPPDATA%\Forja`. `FORJA_DATA_DIR` permite usar um diretório isolado em testes.
+Os dados ficam em `%LOCALAPPDATA%\Forja`. `FORJA_DATA_DIR` permite usar um diretório isolado em testes. O IPC usa named pipe com ACL do usuário e token aleatório em `ipc-token`; não abre porta TCP. O protocolo é versionado e limita cada frame a 64 KiB.
 
 ## Documentação
 - [Visão](docs/VISION.md)

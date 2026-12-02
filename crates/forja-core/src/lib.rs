@@ -41,6 +41,10 @@ impl AppPaths {
         self.root.join("forjad.log")
     }
 
+    pub fn token_path(&self) -> PathBuf {
+        self.root.join("ipc-token")
+    }
+
     pub fn ensure_root(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.root)
     }
