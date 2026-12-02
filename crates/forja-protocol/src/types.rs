@@ -7,6 +7,7 @@ pub const PROTOCOL_VERSION: u16 = 1;
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Ping,
+    GetDiagnostics,
     Replay { after: u64, limit: u32 },
     Shutdown,
 }
@@ -51,7 +52,7 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Response {
     pub protocol_version: u16,
@@ -77,19 +78,31 @@ impl Response {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResponsePayload {
     Ok { body: ResponseBody },
     Err { error: ErrorInfo },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResponseBody {
     Pong { daemon_version: String },
+    Diagnostics(DaemonMetrics),
     Replay { events: Vec<Event> },
     ShutdownAccepted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonMetrics {
+    pub daemon_version: String,
+    pub process_id: u32,
+    pub uptime_seconds: u64,
+    pub private_bytes: u64,
+    pub working_set_bytes: u64,
+    pub cpu_percent_since_start: f64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

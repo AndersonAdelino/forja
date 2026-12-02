@@ -1,11 +1,12 @@
 use std::io;
 use std::sync::Arc;
+use std::time::Instant;
 
 use forja_core::{AppPaths, StoreHandle, VERSION};
 use forja_protocol::{AuthToken, Command, ErrorCode, ErrorInfo, IpcServer, Response, ResponseBody};
 use tokio::sync::Semaphore;
 
-use crate::instance;
+use crate::{instance, metrics};
 
 const MAX_CLIENTS: usize = 8;
 
@@ -14,6 +15,7 @@ pub(crate) async fn serve(
     token: AuthToken,
     paths: AppPaths,
     store: StoreHandle,
+    started_at: Instant,
 ) -> io::Result<()> {
     let client_slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
@@ -56,6 +58,20 @@ pub(crate) async fn serve(
                                 daemon_version: VERSION.to_owned(),
                             },
                         );
+                        if connection.respond(&response).await.is_err() {
+                            return;
+                        }
+                    }
+                    Command::GetDiagnostics => {
+                        let response = match metrics::snapshot(started_at) {
+                            Ok(metrics) => {
+                                Response::success(request_id, ResponseBody::Diagnostics(metrics))
+                            }
+                            Err(_) => Response::error(
+                                request_id,
+                                ErrorInfo::new(ErrorCode::Internal, "process metrics failed"),
+                            ),
+                        };
                         if connection.respond(&response).await.is_err() {
                             return;
                         }

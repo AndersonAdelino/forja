@@ -1,13 +1,14 @@
 mod instance;
 mod ipc;
 mod logging;
+mod metrics;
 
 use std::env;
 use std::io;
 use std::process::ExitCode;
 
 use forja_core::{AppPaths, DaemonStatus, Store, VERSION, sanitize_log_message};
-use forja_protocol::{AuthToken, IpcServer};
+use forja_protocol::{AuthToken, Command as IpcCommand, IpcClient, IpcServer, ResponseBody};
 use instance::AcquireResult;
 use logging::Logger;
 
@@ -68,11 +69,54 @@ fn run_cli() -> io::Result<ExitCode> {
                 Ok(ExitCode::from(3))
             }
         }
+        "diagnostics" => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(show_diagnostics())
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unknown command '{command}'; run 'forjad --help'"),
         )),
     }
+}
+
+async fn show_diagnostics() -> io::Result<ExitCode> {
+    let started = std::time::Instant::now();
+    let paths = AppPaths::discover()?;
+    let mut client = IpcClient::connect(&paths).await?;
+    let metrics = match client.call(IpcCommand::GetDiagnostics).await {
+        Ok(ResponseBody::Diagnostics(metrics)) => metrics,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "daemon returned an invalid diagnostics response",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let replayed_events = match client.call(IpcCommand::Replay { after: 0, limit: 1 }).await {
+        Ok(ResponseBody::Replay { events }) => events.len(),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "daemon returned an invalid replay response",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let ipc_latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let output = serde_json::json!({
+        "ipc_latency_ms": ipc_latency_ms,
+        "metrics": metrics,
+        "replayed_events": replayed_events,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(io::Error::other)?
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn run_daemon() -> io::Result<ExitCode> {
@@ -100,7 +144,13 @@ async fn run_daemon() -> io::Result<ExitCode> {
     let mut shutdown_wait =
         tokio::task::spawn_blocking(move || instance::wait_for_shutdown(raw_handle));
 
-    let ipc = ipc::serve(ipc_server, token, paths.clone(), store.handle());
+    let ipc = ipc::serve(
+        ipc_server,
+        token,
+        paths.clone(),
+        store.handle(),
+        std::time::Instant::now(),
+    );
     tokio::pin!(ipc);
     let ipc_error = tokio::select! {
         result = &mut shutdown_wait => {
@@ -145,6 +195,7 @@ fn print_help() {
            run       Run the daemon in the foreground\n  \
            stop      Request a controlled daemon shutdown\n  \
            status    Report whether this user's daemon is running\n  \
+           diagnostics Print real process metrics and replay over IPC\n  \
            --version Print the daemon version"
     );
 }

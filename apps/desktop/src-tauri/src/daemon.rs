@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use forja_core::{AppPaths, Event, sanitize_log_message};
-use forja_protocol::{Command as IpcCommand, IpcClient, ResponseBody};
+use forja_protocol::{Command as IpcCommand, DaemonMetrics, IpcClient, ResponseBody};
 use serde::Serialize;
 use tokio::time::sleep;
 
@@ -18,6 +18,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiagnosticsSnapshot {
     pub(crate) version: String,
+    pub(crate) daemon: DaemonMetrics,
     pub(crate) ipc_latency_ms: u64,
     pub(crate) events: Vec<Event>,
 }
@@ -40,7 +41,24 @@ impl DaemonManager {
         paths: &AppPaths,
     ) -> Result<DiagnosticsSnapshot, String> {
         let started = Instant::now();
-        let version = self.ensure_ready(paths).await?;
+        self.ensure_ready(paths).await?;
+        let metrics = match self
+            .client
+            .as_mut()
+            .expect("ready manager has an IPC client")
+            .call(IpcCommand::GetDiagnostics)
+            .await
+        {
+            Ok(ResponseBody::Diagnostics(metrics)) => metrics,
+            Ok(_) => {
+                self.client = None;
+                return Err("daemon returned an invalid metrics response".to_owned());
+            }
+            Err(error) => {
+                self.client = None;
+                return Err(public_error("could not collect daemon metrics", &error));
+            }
+        };
         let events = match self
             .client
             .as_mut()
@@ -63,7 +81,8 @@ impl DaemonManager {
         };
 
         Ok(DiagnosticsSnapshot {
-            version,
+            version: metrics.daemon_version.clone(),
+            daemon: metrics,
             ipc_latency_ms: elapsed_millis(started.elapsed()),
             events,
         })
@@ -186,7 +205,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use forja_core::{AppPaths, DaemonStatus, Event};
-    use forja_protocol::{AuthToken, Command, IpcServer, Response, ResponseBody};
+    use forja_protocol::{AuthToken, Command, DaemonMetrics, IpcServer, Response, ResponseBody};
 
     use super::DaemonManager;
 
@@ -208,6 +227,22 @@ mod tests {
                     ResponseBody::Pong {
                         daemon_version: "0.0.1".to_owned(),
                     },
+                ))
+                .await
+                .unwrap();
+            let diagnostics = connection.receive().await.unwrap();
+            assert!(matches!(diagnostics.command, Command::GetDiagnostics));
+            connection
+                .respond(&Response::success(
+                    diagnostics.request_id,
+                    ResponseBody::Diagnostics(DaemonMetrics {
+                        daemon_version: "0.0.1".to_owned(),
+                        process_id: 42,
+                        uptime_seconds: 3,
+                        private_bytes: 1024,
+                        working_set_bytes: 2048,
+                        cpu_percent_since_start: 0.01,
+                    }),
                 ))
                 .await
                 .unwrap();
@@ -239,6 +274,7 @@ mod tests {
         let mut manager = DaemonManager::new();
         let snapshot = manager.snapshot(&paths).await.unwrap();
         assert_eq!(snapshot.version, "0.0.1");
+        assert_eq!(snapshot.daemon.private_bytes, 1024);
         assert_eq!(snapshot.events.len(), 1);
         task.await.unwrap();
     }
