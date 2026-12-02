@@ -29,7 +29,7 @@ cargo run -p forja-daemon -- diagnostics
 cargo run -p forja-daemon -- stop
 ```
 
-Os dados ficam em `%LOCALAPPDATA%\Forja`. `FORJA_DATA_DIR` permite usar um diretório isolado em testes. O IPC usa named pipe com ACL do usuário e token aleatório em `ipc-token`; não abre porta TCP. O protocolo é versionado e limita cada frame a 64 KiB.
+Os dados ficam em `%LOCALAPPDATA%\com.groupia.forja`. `FORJA_DATA_DIR` permite usar um diretório isolado em testes. O IPC usa named pipe com ACL do usuário e token aleatório em `ipc-token`; não abre porta TCP. O protocolo é versionado e limita cada frame a 64 KiB.
 
 Desktop:
 
@@ -46,6 +46,7 @@ pnpm --dir apps/desktop tauri build --no-bundle
 - [Modelo operacional](docs/OPERATING_MODEL.md)
 - [Desempenho](docs/PERFORMANCE.md)
 - [Benchmark Genesis medido](docs/GENESIS_BENCHMARK.md)
+- [Instalador Genesis validado](docs/GENESIS_INSTALLER.md)
 - [Segurança](docs/SECURITY.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Decisão técnica inicial](docs/adr/0001-technical-foundation.md)

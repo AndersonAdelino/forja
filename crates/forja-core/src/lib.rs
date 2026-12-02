@@ -29,7 +29,9 @@ impl AppPaths {
                 "LOCALAPPDATA is not defined; set FORJA_DATA_DIR explicitly",
             )
         })?;
-        Ok(Self::at(PathBuf::from(local_app_data).join("Forja")))
+        Ok(Self::at(
+            PathBuf::from(local_app_data).join("com.groupia.forja"),
+        ))
     }
 
     /// Uses an explicit data directory, primarily for embedding and tests.

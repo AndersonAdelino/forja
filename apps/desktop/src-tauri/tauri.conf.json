@@ -7,7 +7,7 @@
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
     "beforeDevCommand": "pnpm dev",
-    "beforeBuildCommand": "pnpm build"
+    "beforeBuildCommand": "pnpm build:sidecar && pnpm build"
   },
   "app": {
     "windows": [
@@ -32,6 +32,25 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "icon": []
+    "publisher": "GroupIA",
+    "copyright": "Copyright © 2026 GroupIA",
+    "externalBin": ["binaries/forjad"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["PortugueseBR", "English"],
+        "installerHooks": "nsis/installer-hooks.nsh"
+      }
+    }
   }
 }
