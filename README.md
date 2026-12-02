@@ -9,6 +9,17 @@ Projeto privado em desenvolvimento; licença pública ainda não definida.
 ## Genesis — v0.0.1
 Fundação Windows: Rust, daemon independente, Tauri 2, React/TypeScript, IPC local autenticado, SQLite e diagnósticos. Não executa agentes reais ainda.
 
+## Desenvolvimento
+
+Pré-requisitos Windows: Rust MSVC (toolchain fixada em `rust-toolchain.toml`), Node.js e pnpm.
+
+```powershell
+cargo fmt --all --check
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
 ## Documentação
 - [Visão](docs/VISION.md)
 - [Princípios](docs/PRINCIPLES.md)
