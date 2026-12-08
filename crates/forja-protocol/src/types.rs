@@ -9,6 +9,7 @@ pub enum Command {
     Ping,
     GetDiagnostics,
     Replay { after: u64, limit: u32 },
+    Recent { limit: u32 },
     Shutdown,
 }
 

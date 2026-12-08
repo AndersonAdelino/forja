@@ -6,11 +6,15 @@ mod metrics;
 use std::env;
 use std::io;
 use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use forja_core::{AppPaths, DaemonStatus, Store, VERSION, sanitize_log_message};
 use forja_protocol::{AuthToken, Command as IpcCommand, IpcClient, IpcServer, ResponseBody};
 use instance::AcquireResult;
 use logging::Logger;
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
     match run_cli() {
@@ -53,7 +57,18 @@ fn run_cli() -> io::Result<ExitCode> {
         "stop" => {
             let paths = AppPaths::discover()?;
             if instance::request_shutdown(&paths)? {
-                println!("shutdown requested");
+                // The installer replaces forjad.exe right after this returns.
+                let deadline = Instant::now() + STOP_TIMEOUT;
+                while instance::is_running(&paths)? {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "daemon did not stop in time",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                println!("daemon stopped");
             } else {
                 println!("daemon is not running");
             }
@@ -193,7 +208,7 @@ fn print_help() {
          Usage: forjad <COMMAND>\n\n\
          Commands:\n  \
            run       Run the daemon in the foreground\n  \
-           stop      Request a controlled daemon shutdown\n  \
+           stop      Shut the daemon down and wait for it to exit\n  \
            status    Report whether this user's daemon is running\n  \
            diagnostics Print real process metrics and replay over IPC\n  \
            --version Print the daemon version"

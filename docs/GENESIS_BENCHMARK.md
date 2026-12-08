@@ -53,3 +53,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/benchmark-genesis.ps
 ```
 
 Validação associada: `cargo test --workspace --release` com 19 testes aprovados e `cargo clippy --workspace --all-targets --release -- -D warnings` sem findings.
+
+## Rodada de 2026-12-08 (FOR-10): cold start inconclusivo
+
+Mesmo roteiro, 20 amostras, após as correções da FOR-10. Hardware agora reporta 21.288.177.664 bytes de RAM, Windows 10.0.26300 e WebView2 158.0.4370.61, portanto não é comparável diretamente com a rodada acima.
+
+| Métrica | Resultado | Meta |
+|---|---:|---:|
+| Cold start p50 / p95 / máx. | 4377,77 / 10088,46 / 13829,24 ms | p95 <2000 ms |
+| IPC p50 / p95 | 2 / 4 ms | p95 <500 ms |
+| Daemon, commit privado máx. | 1,23 MiB | ≤30 MiB |
+| Desktop + WebView, commit privado máx. | 241,02 MiB | ≤250 MiB |
+| CPU ociosa daemon / árvore desktop | 0% / 0,14% | próxima de zero |
+
+A CPU da máquina estava em 97 a 100% logo após a rodada (Orca, Chrome e antivírus ativos). O cold start **não deve ser lido como regressão nem como aceite**: precisa ser repetido com a máquina ociosa. A causa não foi isolada por A/B.

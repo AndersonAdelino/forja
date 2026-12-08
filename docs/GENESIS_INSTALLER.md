@@ -6,10 +6,10 @@
 |---|---|
 | Formato | NSIS x64, instalação `currentUser` |
 | Arquivo | `target/release/bundle/nsis/Forja_0.0.1_x64-setup.exe` |
-| Tamanho | 2.862.823 bytes |
-| SHA-256 | `7c539fbd0cca2dbf8cd79ec405980bedd83e47779543d35ae4905af95d0d0135` |
+| Tamanho | 2.865.819 bytes |
+| SHA-256 | `c29ad19396a52627c73b0e1a9e154e0b0f96b7aee2fab0056299b9d2630b06e1` |
 | Daemon | `forjad.exe` incluído como sidecar ao lado de `forja.exe` |
-| WebView2 validado | 158.0.4370.45 |
+| WebView2 validado | 158.0.4370.61 |
 | Assinatura | Ausente; artefato local não publicado |
 
 O modo WebView2 é `downloadBootstrapper` silencioso. Uma máquina sem runtime compatível precisará de rede durante a instalação.
