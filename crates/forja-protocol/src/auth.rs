@@ -30,24 +30,23 @@ impl AuthToken {
 
         let token = Self::generate()?;
         let path = paths.token_path();
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Self::load(paths),
-            Err(error) => return Err(error),
-        };
-
-        if let Err(error) = restrict_file_to_current_user(&path) {
+        // Readers must never observe a partial token: build the file privately, then rename.
+        // The single-instance daemon mutex means only one creator runs at a time.
+        let temp = path.with_extension("tmp");
+        let written = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)?;
+            restrict_file_to_current_user(&temp)?;
+            file.write_all(token.to_hex().as_bytes())?;
+            file.sync_all()?;
             drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
-        }
-        let encoded = token.to_hex();
-        if let Err(error) = file
-            .write_all(encoded.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&temp, &path)
+        })();
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&temp);
             return Err(error);
         }
         Ok(token)

@@ -118,9 +118,21 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut client = IpcClient::connect(&AppPaths::at(directory.path()))
-            .await
-            .unwrap();
+        // The single-instance mutex is taken before the pipe is bound, so wait for the pipe.
+        let paths = AppPaths::at(directory.path());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client = loop {
+            match IpcClient::connect(&paths).await {
+                Ok(client) => break client,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "daemon never became ready: {error}"
+                    );
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        };
 
         let first = start(&mut client, Scenario::Silent { ms: 1500 }).await;
         assert_eq!(first.state, RunState::Running);
