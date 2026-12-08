@@ -1,0 +1,546 @@
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::backup::Backup;
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::AppPaths;
+
+const QUEUE_CAPACITY: usize = 64;
+const SCHEMA_VERSION: u32 = 1;
+pub const MAX_REPLAY_EVENTS: usize = 100;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonStatus {
+    Running,
+    Stopped,
+}
+
+impl DaemonStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+impl FromStr for DaemonStatus {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "running" => Ok(Self::Running),
+            "stopped" => Ok(Self::Stopped),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown daemon status in SQLite",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusRecord {
+    pub status: DaemonStatus,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Event {
+    pub seq: u64,
+    pub event_type: String,
+    pub payload_json: String,
+    pub created_at: u64,
+}
+
+pub struct Store {
+    sender: Option<mpsc::Sender<Command>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Store {
+    pub fn open(paths: &AppPaths) -> io::Result<Self> {
+        paths.ensure_root()?;
+        let database_path = paths.database_path();
+        let mut connection = Connection::open(database_path).map_err(sql_error)?;
+        configure(&connection)?;
+        migrate(&mut connection)?;
+
+        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let worker = thread::Builder::new()
+            .name("forja-sqlite".to_owned())
+            .spawn(move || run_worker(connection, receiver))
+            .map_err(|error| io::Error::other(format!("could not start SQLite thread: {error}")))?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn handle(&self) -> StoreHandle {
+        StoreHandle {
+            sender: self
+                .sender
+                .as_ref()
+                .expect("open store always has a sender")
+                .clone(),
+        }
+    }
+
+    pub async fn shutdown(mut self) -> io::Result<()> {
+        if let Some(sender) = self.sender.take() {
+            sender
+                .send(Command::Shutdown)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "SQLite thread stopped"))?;
+        }
+        if let Some(worker) = self.worker.take() {
+            tokio::task::spawn_blocking(move || worker.join())
+                .await
+                .map_err(|error| io::Error::other(format!("SQLite join failed: {error}")))?
+                .map_err(|_| io::Error::other("SQLite thread panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.try_send(Command::Shutdown);
+        }
+        // A detached worker is only a fallback for abnormal shutdown. Normal callers use
+        // shutdown().await, which joins the dedicated thread deterministically.
+    }
+}
+
+#[derive(Clone)]
+pub struct StoreHandle {
+    sender: mpsc::Sender<Command>,
+}
+
+impl StoreHandle {
+    pub async fn record_status(&self, status: DaemonStatus) -> io::Result<u64> {
+        let (response, receive) = oneshot::channel();
+        self.sender
+            .send(Command::RecordStatus { status, response })
+            .await
+            .map_err(|_| disconnected())?;
+        receive.await.map_err(|_| disconnected())?
+    }
+
+    pub async fn latest_status(&self) -> io::Result<Option<StatusRecord>> {
+        let (response, receive) = oneshot::channel();
+        self.sender
+            .send(Command::LatestStatus { response })
+            .await
+            .map_err(|_| disconnected())?;
+        receive.await.map_err(|_| disconnected())?
+    }
+
+    pub async fn replay(&self, after: u64, limit: usize) -> io::Result<Vec<Event>> {
+        if limit == 0 || limit > MAX_REPLAY_EVENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("replay limit must be between 1 and {MAX_REPLAY_EVENTS}"),
+            ));
+        }
+        let (response, receive) = oneshot::channel();
+        self.sender
+            .send(Command::Replay {
+                after,
+                limit,
+                response,
+            })
+            .await
+            .map_err(|_| disconnected())?;
+        receive.await.map_err(|_| disconnected())?
+    }
+
+    /// Returns the newest events, oldest first.
+    pub async fn recent(&self, limit: usize) -> io::Result<Vec<Event>> {
+        let newest = self.latest_seq().await?;
+        let span = u64::try_from(limit).unwrap_or(u64::MAX);
+        // ponytail: relies on a gapless journal; query DESC LIMIT once retention deletes rows.
+        self.replay(newest.saturating_sub(span), limit).await
+    }
+
+    async fn latest_seq(&self) -> io::Result<u64> {
+        let (response, receive) = oneshot::channel();
+        self.sender
+            .send(Command::LatestSeq { response })
+            .await
+            .map_err(|_| disconnected())?;
+        receive.await.map_err(|_| disconnected())?
+    }
+
+    /// Creates a consistent backup using SQLite's online backup API.
+    pub async fn backup_to(&self, path: impl Into<PathBuf>) -> io::Result<()> {
+        let (response, receive) = oneshot::channel();
+        self.sender
+            .send(Command::Backup {
+                path: path.into(),
+                response,
+            })
+            .await
+            .map_err(|_| disconnected())?;
+        receive.await.map_err(|_| disconnected())?
+    }
+}
+
+enum Command {
+    RecordStatus {
+        status: DaemonStatus,
+        response: oneshot::Sender<io::Result<u64>>,
+    },
+    LatestStatus {
+        response: oneshot::Sender<io::Result<Option<StatusRecord>>>,
+    },
+    LatestSeq {
+        response: oneshot::Sender<io::Result<u64>>,
+    },
+    Replay {
+        after: u64,
+        limit: usize,
+        response: oneshot::Sender<io::Result<Vec<Event>>>,
+    },
+    Backup {
+        path: PathBuf,
+        response: oneshot::Sender<io::Result<()>>,
+    },
+    Shutdown,
+}
+
+fn run_worker(mut connection: Connection, mut receiver: mpsc::Receiver<Command>) {
+    while let Some(command) = receiver.blocking_recv() {
+        match command {
+            Command::RecordStatus { status, response } => {
+                let _ = response.send(apply_status(&mut connection, status));
+            }
+            Command::LatestStatus { response } => {
+                let _ = response.send(read_latest_status(&connection));
+            }
+            Command::Replay {
+                after,
+                limit,
+                response,
+            } => {
+                let _ = response.send(read_replay(&connection, after, limit));
+            }
+            Command::LatestSeq { response } => {
+                let latest =
+                    connection.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                        sqlite_u64(row.get(0)?, 0)
+                    });
+                let _ = response.send(latest.map_err(sql_error));
+            }
+            Command::Backup { path, response } => {
+                let _ = response.send(backup(&connection, &path));
+            }
+            Command::Shutdown => break,
+        }
+    }
+}
+
+fn configure(connection: &Connection) -> io::Result<()> {
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(sql_error)?;
+    let journal_mode: String = connection
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .map_err(sql_error)?;
+    if !journal_mode.eq_ignore_ascii_case("wal") && journal_mode != "memory" {
+        return Err(io::Error::other(format!(
+            "unexpected SQLite journal mode: {journal_mode}"
+        )));
+    }
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(sql_error)?;
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .map_err(sql_error)
+}
+
+fn migrate(connection: &mut Connection) -> io::Result<()> {
+    let current: u32 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sql_error)?;
+    if current > SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("database schema {current} is newer than supported schema {SCHEMA_VERSION}"),
+        ));
+    }
+    if current == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let transaction = connection.transaction().map_err(sql_error)?;
+    transaction
+        .execute_batch(
+            "CREATE TABLE daemon_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                status TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX events_after_seq ON events(seq);",
+        )
+        .map_err(sql_error)?;
+    transaction
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(sql_error)?;
+    transaction.commit().map_err(sql_error)
+}
+
+fn apply_status(connection: &mut Connection, status: DaemonStatus) -> io::Result<u64> {
+    let timestamp = unix_timestamp();
+    let payload_json = serde_json::to_string(&serde_json::json!({ "status": status }))
+        .map_err(io::Error::other)?;
+    let timestamp_sql = i64::try_from(timestamp)
+        .map_err(|_| io::Error::other("current timestamp exceeds SQLite INTEGER"))?;
+    let transaction = connection.transaction().map_err(sql_error)?;
+    transaction
+        .execute(
+            "INSERT INTO daemon_state (id, status, updated_at) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
+            params![status.as_str(), timestamp_sql],
+        )
+        .map_err(sql_error)?;
+    transaction
+        .execute(
+            "INSERT INTO events (event_type, payload_json, created_at) VALUES (?1, ?2, ?3)",
+            params!["daemon_status", payload_json, timestamp_sql],
+        )
+        .map_err(sql_error)?;
+    let sequence = transaction.last_insert_rowid();
+    let sequence = u64::try_from(sequence)
+        .map_err(|_| io::Error::other("SQLite returned a negative event sequence"))?;
+    transaction.commit().map_err(sql_error)?;
+    Ok(sequence)
+}
+
+fn read_latest_status(connection: &Connection) -> io::Result<Option<StatusRecord>> {
+    connection
+        .query_row(
+            "SELECT status, updated_at FROM daemon_state WHERE id = 1",
+            [],
+            |row| {
+                let raw_status: String = row.get(0)?;
+                let status = DaemonStatus::from_str(&raw_status).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+                })?;
+                Ok(StatusRecord {
+                    status,
+                    updated_at: sqlite_u64(row.get(1)?, 1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql_error)
+}
+
+fn read_replay(connection: &Connection, after: u64, limit: usize) -> io::Result<Vec<Event>> {
+    let after = i64::try_from(after).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "replay cursor exceeds SQLite INTEGER",
+        )
+    })?;
+    let limit = i64::try_from(limit).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "replay limit exceeds SQLite INTEGER",
+        )
+    })?;
+    let mut statement = connection
+        .prepare(
+            "SELECT seq, event_type, payload_json, created_at
+             FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+        )
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map(params![after, limit], |row| {
+            Ok(Event {
+                seq: sqlite_u64(row.get(0)?, 0)?,
+                event_type: row.get(1)?,
+                payload_json: row.get(2)?,
+                created_at: sqlite_u64(row.get(3)?, 3)?,
+            })
+        })
+        .map_err(sql_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
+}
+
+fn backup(connection: &Connection, path: &Path) -> io::Result<()> {
+    let mut destination = Connection::open(path).map_err(sql_error)?;
+    {
+        let backup = Backup::new(connection, &mut destination).map_err(sql_error)?;
+        backup
+            .run_to_completion(16, Duration::from_millis(5), None)
+            .map_err(sql_error)?;
+    }
+    destination
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(sql_error)
+}
+
+fn sqlite_u64(value: i64, column: usize) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Integer, Box::new(error))
+    })
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn sql_error(error: rusqlite::Error) -> io::Error {
+    io::Error::other(error)
+}
+
+fn disconnected() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "SQLite thread stopped")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use rusqlite::Connection;
+
+    use super::{DaemonStatus, Store, apply_status, configure, migrate, read_latest_status};
+    use crate::AppPaths;
+
+    #[test]
+    fn migrations_are_idempotent_and_state_rolls_back_with_journal() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        migrate(&mut connection).unwrap();
+        migrate(&mut connection).unwrap();
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+
+        apply_status(&mut connection, DaemonStatus::Running).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_next_event BEFORE INSERT ON events
+                 BEGIN SELECT RAISE(ABORT, 'forced journal failure'); END;",
+            )
+            .unwrap();
+        assert!(apply_status(&mut connection, DaemonStatus::Stopped).is_err());
+        assert_eq!(
+            read_latest_status(&connection).unwrap().unwrap().status,
+            DaemonStatus::Running
+        );
+        let event_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(event_count, 1);
+    }
+
+    #[test]
+    fn store_survives_restart_paginates_replay_and_backs_up() {
+        let directory = TestDirectory::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let paths = AppPaths::at(directory.path());
+            let store = Store::open(&paths).unwrap();
+            let handle = store.handle();
+            let first = handle.record_status(DaemonStatus::Running).await.unwrap();
+            let second = handle.record_status(DaemonStatus::Stopped).await.unwrap();
+            let third = handle.record_status(DaemonStatus::Running).await.unwrap();
+            assert_eq!((first, second, third), (1, 2, 3));
+
+            let page = handle.replay(0, 2).await.unwrap();
+            assert_eq!(
+                page.iter().map(|event| event.seq).collect::<Vec<_>>(),
+                [1, 2]
+            );
+            let next = handle.replay(page.last().unwrap().seq, 2).await.unwrap();
+            assert_eq!(next.iter().map(|event| event.seq).collect::<Vec<_>>(), [3]);
+            let newest = handle.recent(2).await.unwrap();
+            assert_eq!(
+                newest.iter().map(|event| event.seq).collect::<Vec<_>>(),
+                [2, 3]
+            );
+            assert_eq!(handle.recent(100).await.unwrap().len(), 3);
+            assert!(handle.recent(0).await.is_err());
+            assert!(handle.replay(0, 0).await.is_err());
+            assert!(handle.replay(0, 101).await.is_err());
+
+            let backup_path = directory.path().join("backup.db");
+            handle.backup_to(&backup_path).await.unwrap();
+            store.shutdown().await.unwrap();
+
+            let backup = Connection::open(backup_path).unwrap();
+            assert_eq!(
+                super::read_latest_status(&backup).unwrap().unwrap().status,
+                DaemonStatus::Running
+            );
+            drop(backup);
+
+            let reopened = Store::open(&paths).unwrap();
+            assert_eq!(
+                reopened
+                    .handle()
+                    .latest_status()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                DaemonStatus::Running
+            );
+            assert_eq!(reopened.handle().replay(0, 100).await.unwrap().len(), 3);
+            reopened.shutdown().await.unwrap();
+        });
+    }
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("forja-store-test-{}-{unique}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}

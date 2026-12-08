@@ -1,0 +1,199 @@
+use forja_core::Event;
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Ping,
+    GetDiagnostics,
+    Replay { after: u64, limit: u32 },
+    Recent { limit: u32 },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub protocol_version: u16,
+    pub request_id: String,
+    pub command: Command,
+}
+
+impl Request {
+    pub fn new(request_id: impl Into<String>, command: Command) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            command,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ErrorInfo> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(ErrorInfo::new(
+                ErrorCode::VersionMismatch,
+                format!("expected protocol version {PROTOCOL_VERSION}"),
+            ));
+        }
+        let valid_id = !self.request_id.is_empty()
+            && self.request_id.len() <= 64
+            && self
+                .request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        if !valid_id {
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidRequest,
+                "request_id must contain 1 to 64 ASCII alphanumeric, '.', '_' or '-' bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    pub protocol_version: u16,
+    pub request_id: String,
+    pub payload: ResponsePayload,
+}
+
+impl Response {
+    pub fn success(request_id: String, body: ResponseBody) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id,
+            payload: ResponsePayload::Ok { body },
+        }
+    }
+
+    pub fn error(request_id: String, error: ErrorInfo) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id,
+            payload: ResponsePayload::Err { error },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResponsePayload {
+    Ok { body: ResponseBody },
+    Err { error: ErrorInfo },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResponseBody {
+    Pong { daemon_version: String },
+    Diagnostics(DaemonMetrics),
+    Replay { events: Vec<Event> },
+    ShutdownAccepted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonMetrics {
+    pub daemon_version: String,
+    pub process_id: u32,
+    pub uptime_seconds: u64,
+    pub private_bytes: u64,
+    pub working_set_bytes: u64,
+    pub cpu_percent_since_start: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    AuthenticationFailed,
+    VersionMismatch,
+    InvalidRequest,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorInfo {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ErrorInfo {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClientHello {
+    pub protocol_version: u16,
+    pub token: String,
+}
+
+impl std::fmt::Debug for ClientHello {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClientHello")
+            .field("protocol_version", &self.protocol_version)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum HandshakeResponse {
+    Ready {
+        protocol_version: u16,
+        daemon_version: String,
+    },
+    Error {
+        error: ErrorInfo,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClientHello, Command, ErrorCode, Request};
+
+    #[test]
+    fn request_ids_and_versions_are_validated() {
+        assert!(Request::new("desktop-1", Command::Ping).validate().is_ok());
+        assert_eq!(
+            Request::new("", Command::Ping).validate().unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            Request::new("bad id", Command::Ping)
+                .validate()
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        let mut request = Request::new("valid", Command::Ping);
+        request.protocol_version = 99;
+        assert_eq!(
+            request.validate().unwrap_err().code,
+            ErrorCode::VersionMismatch
+        );
+    }
+
+    #[test]
+    fn handshake_debug_does_not_expose_the_token() {
+        let hello = ClientHello {
+            protocol_version: 1,
+            token: "secret-value".to_owned(),
+        };
+        let debug = format!("{hello:?}");
+        assert!(!debug.contains("secret-value"));
+        assert!(debug.contains("[redacted]"));
+    }
+}
