@@ -180,6 +180,26 @@ impl StoreHandle {
         receive.await.map_err(|_| disconnected())?
     }
 
+    /// Appends journal events as `(event_type, payload_json)` in one transaction (one fsync).
+    pub async fn append_events(&self, events: Vec<(String, String)>) -> io::Result<()> {
+        self.with(move |connection| {
+            let now = i64::try_from(unix_timestamp())
+                .map_err(|_| io::Error::other("current timestamp exceeds SQLite INTEGER"))?;
+            let transaction = connection.transaction().map_err(sql_error)?;
+            for (event_type, payload_json) in &events {
+                transaction
+                    .execute(
+                        "INSERT INTO events (event_type, payload_json, created_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![event_type, payload_json, now],
+                    )
+                    .map_err(sql_error)?;
+            }
+            transaction.commit().map_err(sql_error)
+        })
+        .await
+    }
+
     /// Records a new `starting` run; fails with `AlreadyExists` while another run is active.
     pub async fn start_run(&self, scenario: Scenario) -> io::Result<Run> {
         self.with(move |connection| runs::start(connection, &scenario))
@@ -555,6 +575,19 @@ mod tests {
                 [2, 3]
             );
             assert_eq!(handle.recent(100).await.unwrap().len(), 3);
+            handle
+                .append_events(vec![
+                    ("run_output".to_owned(), r#"{"text":"a"}"#.to_owned()),
+                    ("run_output".to_owned(), r#"{"text":"b"}"#.to_owned()),
+                ])
+                .await
+                .unwrap();
+            let tail = handle.replay(3, 10).await.unwrap();
+            assert_eq!(
+                tail.iter().map(|event| event.seq).collect::<Vec<_>>(),
+                [4, 5]
+            );
+            assert_eq!(tail[1].payload_json, r#"{"text":"b"}"#);
             assert!(handle.recent(0).await.is_err());
             assert!(handle.replay(0, 0).await.is_err());
             assert!(handle.replay(0, 101).await.is_err());
@@ -581,7 +614,7 @@ mod tests {
                     .status,
                 DaemonStatus::Running
             );
-            assert_eq!(reopened.handle().replay(0, 100).await.unwrap().len(), 3);
+            assert_eq!(reopened.handle().replay(0, 100).await.unwrap().len(), 5);
             reopened.shutdown().await.unwrap();
         });
     }

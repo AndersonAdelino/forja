@@ -6,7 +6,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use forja_core::{AppPaths, DaemonStatus, Run, RunState, Scenario, Store};
+use forja_core::{
+    AppPaths, DaemonStatus, Event, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, Run, RunState, Scenario,
+    Store,
+};
 use forja_protocol::{
     Command as IpcCommand, ErrorCode, IpcClient, Request, ResponseBody, ResponsePayload,
 };
@@ -39,7 +42,7 @@ fn daemon_enforces_single_instance_and_stops_cleanly() {
     runtime.block_on(async {
         let paths = AppPaths::at(directory.path());
         for attempt in 0..2 {
-            let mut client = IpcClient::connect(&paths).await.unwrap();
+            let mut client = connect_when_ready(&paths).await;
             if attempt == 0 {
                 let response = client
                     .request(Request {
@@ -118,21 +121,7 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        // The single-instance mutex is taken before the pipe is bound, so wait for the pipe.
-        let paths = AppPaths::at(directory.path());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut client = loop {
-            match IpcClient::connect(&paths).await {
-                Ok(client) => break client,
-                Err(error) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "daemon never became ready: {error}"
-                    );
-                    thread::sleep(Duration::from_millis(25));
-                }
-            }
-        };
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
 
         let first = start(&mut client, Scenario::Silent { ms: 1500 }).await;
         assert_eq!(first.state, RunState::Running);
@@ -186,6 +175,214 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
     let stop = command(directory.path(), "stop").output().unwrap();
     assert!(stop.status.success(), "{}", stderr(&stop));
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn output_is_journaled_in_order_and_stays_bounded() {
+    const FLOOD: u64 = 8 * 1024 * 1024;
+    let directory = TestDirectory::new("output");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+
+        let run = start(&mut client, Scenario::Stream { lines: 3 }).await;
+        wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+        let events = journal(&mut client).await;
+        assert_eq!(
+            text_of(&events, run.id, "stdout"),
+            "line 1\nline 2\nline 3\n"
+        );
+        let finished = state_seq(&events, run.id, "succeeded");
+        assert!(
+            output(&events, run.id).all(|event| event.seq < finished),
+            "output must be journaled before the run is declared finished"
+        );
+
+        let run = start(&mut client, Scenario::Crash { code: 7 }).await;
+        wait_for_state(&mut client, run.id, RunState::Failed).await;
+        let events = journal(&mut client).await;
+        assert_eq!(text_of(&events, run.id, "stdout"), "crashing\n");
+        assert_eq!(text_of(&events, run.id, "stderr"), "crash code 7\n");
+
+        let run = start(&mut client, Scenario::Flood { bytes: FLOOD }).await;
+        wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+        // Paging through the whole journal also proves every reply fit in one IPC frame.
+        let events = journal(&mut client).await;
+        let stored = text_of(&events, run.id, "stdout").len() as u64;
+        let dropped: u64 = events
+            .iter()
+            .filter(|event| event.event_type == OUTPUT_TRUNCATED_EVENT)
+            .map(|event| payload(event)["dropped_bytes"].as_u64().unwrap())
+            .sum();
+        assert!(stored <= 1024 * 1024, "stored {stored} bytes");
+        assert!(dropped > 0);
+        assert_eq!(
+            stored + dropped,
+            FLOOD + 1,
+            "every byte is stored or counted"
+        );
+        assert!(output(&events, run.id).count() <= 2000);
+
+        match client.call(IpcCommand::GetDiagnostics).await.unwrap() {
+            ResponseBody::Diagnostics(metrics) => {
+                assert!(
+                    metrics.private_bytes < 30 * 1024 * 1024,
+                    "daemon holds {} bytes",
+                    metrics.private_bytes
+                );
+            }
+            other => panic!("unexpected diagnostics response: {other:?}"),
+        }
+    });
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Debug-build smoke number (includes agent process start-up). The real release measurement
+/// belongs to the Heartbeat benchmark.
+#[test]
+fn first_output_event_arrives_quickly() {
+    let directory = TestDirectory::new("latency");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut samples = Vec::new();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let mut last_seq = 0;
+        for _ in 0..20 {
+            let started = Instant::now();
+            let run = start(&mut client, Scenario::Stream { lines: 1 }).await;
+            let first = loop {
+                let page = replay_after(&mut client, last_seq).await;
+                if let Some(event) = output(&page, run.id).next() {
+                    break event.seq;
+                }
+                if started.elapsed() > Duration::from_secs(20) {
+                    let state = client.call(IpcCommand::GetRun { id: run.id }).await;
+                    panic!("no output event; run {state:?}; journal after {last_seq}: {page:?}");
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            samples.push(started.elapsed());
+            wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+            last_seq = first;
+        }
+    });
+    samples.sort();
+    let (p50, p95) = (samples[9], samples[18]);
+    eprintln!("first output event, debug build, 20 runs: p50 {p50:?}, p95 {p95:?}");
+    // Only a liveness bound: a tight timing assertion is flaky on a loaded machine.
+    assert!(p95 < Duration::from_secs(5), "p95 {p95:?}");
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn stopping_the_daemon_ends_an_active_run() {
+    let directory = TestDirectory::new("stop-active");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        start(&mut client, Scenario::Hang).await
+    });
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+
+    runtime.block_on(async {
+        let store = Store::open(&AppPaths::at(directory.path())).unwrap();
+        let ended = store.handle().get_run(run.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, RunState::Cancelled);
+        assert_eq!(ended.reason.as_deref(), Some("daemon stopped"));
+        store.shutdown().await.unwrap();
+    });
+}
+
+async fn connect_when_ready(paths: &AppPaths) -> IpcClient {
+    // The single-instance mutex is taken before the pipe is bound, so wait for the pipe.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match IpcClient::connect(paths).await {
+            Ok(client) => return client,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "daemon never became ready: {error}"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+async fn replay_after(client: &mut IpcClient, after: u64) -> Vec<Event> {
+    match client
+        .call(IpcCommand::Replay { after, limit: 100 })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Replay { events } => events,
+        other => panic!("unexpected replay response: {other:?}"),
+    }
+}
+
+/// The whole journal, paged by sequence number (a page may be shorter than the limit).
+async fn journal(client: &mut IpcClient) -> Vec<Event> {
+    let mut all = Vec::new();
+    loop {
+        let page = replay_after(client, all.last().map_or(0, |event: &Event| event.seq)).await;
+        if page.is_empty() {
+            return all;
+        }
+        all.extend(page);
+    }
+}
+
+fn payload(event: &Event) -> serde_json::Value {
+    serde_json::from_str(&event.payload_json).unwrap()
+}
+
+fn output(events: &[Event], run_id: u64) -> impl Iterator<Item = &Event> {
+    events
+        .iter()
+        .filter(move |event| event.event_type == OUTPUT_EVENT && payload(event)["run_id"] == run_id)
+}
+
+fn text_of(events: &[Event], run_id: u64, stream: &str) -> String {
+    output(events, run_id)
+        .map(payload)
+        .filter(|payload| payload["stream"] == stream)
+        .map(|payload| payload["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn state_seq(events: &[Event], run_id: u64, state: &str) -> u64 {
+    events
+        .iter()
+        .find(|event| {
+            event.event_type == "run_state"
+                && payload(event)["run_id"] == run_id
+                && payload(event)["state"] == state
+        })
+        .unwrap_or_else(|| panic!("no {state} event for run {run_id}"))
+        .seq
 }
 
 async fn start(client: &mut IpcClient, scenario: Scenario) -> Run {

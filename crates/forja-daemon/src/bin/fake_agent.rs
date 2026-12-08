@@ -5,7 +5,7 @@
 //!   flood <bytes>    print that many bytes of 'x' in one line, then exit 0
 //!   silent <ms>      print nothing for that long, then exit 0
 //!   tree <depth>     spawn a descendant chain of that depth, print every pid, then sleep
-//!   crash <code>     print one line and exit with that code
+//!   crash <code>     print one line to stdout and one to stderr, then exit with that code
 //!   hang             print "ready" and sleep forever
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};
@@ -61,6 +61,7 @@ fn main() -> ExitCode {
         }
         ("crash", Some(code)) => {
             println!("crashing");
+            eprintln!("crash code {code}");
             return ExitCode::from(code.min(255) as u8);
         }
         ("hang", _) => {
