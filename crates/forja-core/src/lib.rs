@@ -1,7 +1,9 @@
 //! Shared foundation for the Genesis daemon and desktop application.
 
+mod runs;
 mod storage;
 
+pub use runs::{MAX_LIST_RUNS, Run, RunState, RunUpdate, Scenario};
 pub use storage::{DaemonStatus, Event, StatusRecord, Store, StoreHandle};
 
 use std::path::{Path, PathBuf};

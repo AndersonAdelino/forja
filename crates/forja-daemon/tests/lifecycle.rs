@@ -6,7 +6,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use forja_core::{AppPaths, DaemonStatus, Store};
+use forja_core::{AppPaths, DaemonStatus, Run, RunState, Scenario, Store};
 use forja_protocol::{
     Command as IpcCommand, ErrorCode, IpcClient, Request, ResponseBody, ResponsePayload,
 };
@@ -105,6 +105,111 @@ fn daemon_enforces_single_instance_and_stops_cleanly() {
     assert_eq!(log.matches("daemon started").count(), 1, "{log}");
     assert_eq!(log.matches("daemon stopped cleanly").count(), 1, "{log}");
     wait_for_status(directory.path(), "stopped", Duration::from_secs(2));
+}
+
+#[test]
+fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
+    let directory = TestDirectory::new("runs");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = IpcClient::connect(&AppPaths::at(directory.path()))
+            .await
+            .unwrap();
+
+        let first = start(&mut client, Scenario::Silent { ms: 1500 }).await;
+        assert_eq!(first.state, RunState::Running);
+        assert!(first.pid.is_some());
+
+        let refused = error_code(
+            &mut client,
+            IpcCommand::StartRun {
+                scenario: Scenario::Stream { lines: 1 },
+            },
+        )
+        .await;
+        assert_eq!(refused, ErrorCode::Conflict);
+
+        let done = wait_for_state(&mut client, first.id, RunState::Succeeded).await;
+        assert_eq!(done.exit_code, Some(0));
+
+        let crashed = start(&mut client, Scenario::Crash { code: 7 }).await;
+        let crashed = wait_for_state(&mut client, crashed.id, RunState::Failed).await;
+        assert_eq!(crashed.exit_code, Some(7));
+
+        assert_eq!(
+            error_code(&mut client, IpcCommand::GetRun { id: 999 }).await,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            error_code(
+                &mut client,
+                IpcCommand::StartRun {
+                    scenario: Scenario::Flood { bytes: u64::MAX },
+                }
+            )
+            .await,
+            ErrorCode::InvalidRequest
+        );
+        match client
+            .call(IpcCommand::ListRuns { limit: 10 })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Runs { runs } => {
+                assert_eq!(
+                    runs.iter().map(|run| run.id).collect::<Vec<_>>(),
+                    [crashed.id, first.id]
+                );
+            }
+            other => panic!("unexpected list response: {other:?}"),
+        }
+    });
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+async fn start(client: &mut IpcClient, scenario: Scenario) -> Run {
+    match client
+        .call(IpcCommand::StartRun { scenario })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Run(run) => run,
+        other => panic!("unexpected start response: {other:?}"),
+    }
+}
+
+async fn error_code(client: &mut IpcClient, command: IpcCommand) -> ErrorCode {
+    let response = client
+        .request(Request::new("expect-error", command))
+        .await
+        .unwrap();
+    match response.payload {
+        ResponsePayload::Err { error } => error.code,
+        ResponsePayload::Ok { body } => panic!("expected an error, got {body:?}"),
+    }
+}
+
+async fn wait_for_state(client: &mut IpcClient, id: u64, expected: RunState) -> Run {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match client.call(IpcCommand::GetRun { id }).await.unwrap() {
+            ResponseBody::Run(run) if run.state == expected => return run,
+            ResponseBody::Run(run) => {
+                assert!(Instant::now() < deadline, "run stuck in {:?}", run.state);
+            }
+            other => panic!("unexpected get response: {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn command(directory: &Path, argument: &str) -> Command {

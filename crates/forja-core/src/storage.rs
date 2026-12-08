@@ -10,10 +10,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::AppPaths;
+use crate::{AppPaths, Run, RunState, RunUpdate, Scenario, runs};
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -165,6 +165,47 @@ impl StoreHandle {
         receive.await.map_err(|_| disconnected())?
     }
 
+    /// Runs `work` on the SQLite thread, keeping the single-writer rule.
+    async fn with<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let (response, receive) = oneshot::channel();
+        self.sender
+            .send(Command::With(Box::new(move |connection| {
+                let _ = response.send(work(connection));
+            })))
+            .await
+            .map_err(|_| disconnected())?;
+        receive.await.map_err(|_| disconnected())?
+    }
+
+    /// Records a new `starting` run; fails with `AlreadyExists` while another run is active.
+    pub async fn start_run(&self, scenario: Scenario) -> io::Result<Run> {
+        self.with(move |connection| runs::start(connection, &scenario))
+            .await
+    }
+
+    pub async fn transition_run(
+        &self,
+        id: u64,
+        next: RunState,
+        update: RunUpdate,
+    ) -> io::Result<Run> {
+        self.with(move |connection| runs::transition(connection, id, next, update))
+            .await
+    }
+
+    pub async fn get_run(&self, id: u64) -> io::Result<Option<Run>> {
+        self.with(move |connection| runs::get(connection, id)).await
+    }
+
+    /// Newest first.
+    pub async fn list_runs(&self, limit: usize) -> io::Result<Vec<Run>> {
+        self.with(move |connection| runs::list(connection, limit))
+            .await
+    }
+
     /// Returns the newest events, oldest first.
     pub async fn recent(&self, limit: usize) -> io::Result<Vec<Event>> {
         let newest = self.latest_seq().await?;
@@ -197,6 +238,7 @@ impl StoreHandle {
 }
 
 enum Command {
+    With(Box<dyn FnOnce(&mut Connection) + Send>),
     RecordStatus {
         status: DaemonStatus,
         response: oneshot::Sender<io::Result<u64>>,
@@ -245,12 +287,13 @@ fn run_worker(mut connection: Connection, mut receiver: mpsc::Receiver<Command>)
             Command::Backup { path, response } => {
                 let _ = response.send(backup(&connection, &path));
             }
+            Command::With(work) => work(&mut connection),
             Command::Shutdown => break,
         }
     }
 }
 
-fn configure(connection: &Connection) -> io::Result<()> {
+pub(crate) fn configure(connection: &Connection) -> io::Result<()> {
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(sql_error)?;
@@ -270,7 +313,7 @@ fn configure(connection: &Connection) -> io::Result<()> {
         .map_err(sql_error)
 }
 
-fn migrate(connection: &mut Connection) -> io::Result<()> {
+pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
     let current: u32 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(sql_error)?;
@@ -285,9 +328,19 @@ fn migrate(connection: &mut Connection) -> io::Result<()> {
     }
 
     let transaction = connection.transaction().map_err(sql_error)?;
+    if current < 1 {
+        transaction.execute_batch(SCHEMA_V1).map_err(sql_error)?;
+    }
+    if current < 2 {
+        transaction.execute_batch(runs::SCHEMA).map_err(sql_error)?;
+    }
     transaction
-        .execute_batch(
-            "CREATE TABLE daemon_state (
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(sql_error)?;
+    transaction.commit().map_err(sql_error)
+}
+
+const SCHEMA_V1: &str = "CREATE TABLE daemon_state (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 status TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
@@ -298,14 +351,7 @@ fn migrate(connection: &mut Connection) -> io::Result<()> {
                 payload_json TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
-            CREATE INDEX events_after_seq ON events(seq);",
-        )
-        .map_err(sql_error)?;
-    transaction
-        .pragma_update(None, "user_version", SCHEMA_VERSION)
-        .map_err(sql_error)?;
-    transaction.commit().map_err(sql_error)
-}
+            CREATE INDEX events_after_seq ON events(seq);";
 
 fn apply_status(connection: &mut Connection, status: DaemonStatus) -> io::Result<u64> {
     let timestamp = unix_timestamp();
@@ -399,19 +445,19 @@ fn backup(connection: &Connection, path: &Path) -> io::Result<()> {
         .map_err(sql_error)
 }
 
-fn sqlite_u64(value: i64, column: usize) -> rusqlite::Result<u64> {
+pub(crate) fn sqlite_u64(value: i64, column: usize) -> rusqlite::Result<u64> {
     u64::try_from(value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Integer, Box::new(error))
     })
 }
 
-fn unix_timestamp() -> u64 {
+pub(crate) fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
 }
 
-fn sql_error(error: rusqlite::Error) -> io::Error {
+pub(crate) fn sql_error(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
 
@@ -439,7 +485,7 @@ mod tests {
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, super::SCHEMA_VERSION);
 
         apply_status(&mut connection, DaemonStatus::Running).unwrap();
         connection
@@ -457,6 +503,27 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(event_count, 1);
+    }
+
+    #[test]
+    fn a_genesis_v1_database_upgrades_without_losing_events() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.pragma_update(None, "user_version", 1).unwrap();
+        apply_status(&mut connection, DaemonStatus::Running).unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, super::SCHEMA_VERSION);
+        let events: i64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+        assert!(crate::runs::list(&connection, 1).unwrap().is_empty());
     }
 
     #[test]

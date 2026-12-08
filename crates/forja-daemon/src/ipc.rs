@@ -6,6 +6,7 @@ use forja_core::{AppPaths, StoreHandle, VERSION};
 use forja_protocol::{AuthToken, Command, ErrorCode, ErrorInfo, IpcServer, Response, ResponseBody};
 use tokio::sync::Semaphore;
 
+use crate::supervisor::Supervisor;
 use crate::{instance, metrics};
 
 const MAX_CLIENTS: usize = 8;
@@ -15,6 +16,7 @@ pub(crate) async fn serve(
     token: AuthToken,
     paths: AppPaths,
     store: StoreHandle,
+    supervisor: Supervisor,
     started_at: Instant,
 ) -> io::Result<()> {
     let client_slots = Arc::new(Semaphore::new(MAX_CLIENTS));
@@ -28,6 +30,7 @@ pub(crate) async fn serve(
         let token = token.clone();
         let paths = paths.clone();
         let store = store.clone();
+        let supervisor = supervisor.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let Ok(mut connection) = incoming.authenticate(&token).await else {
@@ -103,6 +106,43 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
+                    Command::StartRun { scenario } => {
+                        let result = supervisor.start(scenario).await.map(ResponseBody::Run);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::GetRun { id } => {
+                        let result = store.get_run(id).await.and_then(|run| {
+                            run.map(ResponseBody::Run).ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::NotFound, "run not found")
+                            })
+                        });
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::ListRuns { limit } => {
+                        let result = store
+                            .list_runs(limit as usize)
+                            .await
+                            .map(|runs| ResponseBody::Runs { runs });
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Command::Shutdown => {
                         let response =
                             Response::success(request_id, ResponseBody::ShutdownAccepted);
@@ -115,5 +155,21 @@ pub(crate) async fn serve(
                 }
             }
         });
+    }
+}
+
+/// Maps run errors to typed protocol errors; unexpected failures stay generic.
+fn run_response(request_id: String, result: io::Result<ResponseBody>) -> Response {
+    match result {
+        Ok(body) => Response::success(request_id, body),
+        Err(error) => {
+            let (code, message) = match error.kind() {
+                io::ErrorKind::AlreadyExists => (ErrorCode::Conflict, error.to_string()),
+                io::ErrorKind::InvalidInput => (ErrorCode::InvalidRequest, error.to_string()),
+                io::ErrorKind::NotFound => (ErrorCode::NotFound, error.to_string()),
+                _ => (ErrorCode::Internal, "run operation failed".to_owned()),
+            };
+            Response::error(request_id, ErrorInfo::new(code, message))
+        }
     }
 }
