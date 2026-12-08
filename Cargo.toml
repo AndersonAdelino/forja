@@ -1,0 +1,40 @@
+[workspace]
+members = [
+    "apps/desktop/src-tauri",
+    "crates/forja-core",
+    "crates/forja-daemon",
+    "crates/forja-protocol",
+]
+resolver = "3"
+
+[workspace.dependencies]
+forja-core = { path = "crates/forja-core" }
+forja-protocol = { path = "crates/forja-protocol" }
+getrandom = "0.4.3"
+interprocess = { version = "2.4.11", features = ["tokio"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["backup", "bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.48.0", default-features = false }
+widestring = "1.2.1"
+windows-sys = "0.61.2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "UNLICENSED"
+publish = false
+
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.test]
+debug = 1
+incremental = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
