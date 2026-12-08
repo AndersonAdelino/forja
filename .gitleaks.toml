@@ -1,0 +1,8 @@
+# Secret scanning policy. Build output is excluded: compiled crates (for example muda) trip the
+# generic-api-key rule on binary metadata. Everything else, tracked or not, is scanned.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "build output and installed packages"
+paths = ['''(^|/)target/''', '''(^|/)node_modules/''', '''(^|/)apps/desktop/dist/''']

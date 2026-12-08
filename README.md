@@ -18,7 +18,12 @@ cargo fmt --all --check
 cargo check --workspace --all-targets
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo deny check
+```
+
+Segurança (dependências, licenças e segredos; exige `cargo-deny`, `pnpm` e `gitleaks`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-security.ps1
 ```
 
 Daemon em primeiro plano e controles em outro terminal:
