@@ -22,3 +22,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+# Test-only stand-in for an agent. Not bundled by the installer.
+[[bin]]
+name = "fake-agent"
+path = "src/bin/fake_agent.rs"
