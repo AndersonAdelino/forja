@@ -1,13 +1,12 @@
 //! Starts the fake agent and records how the run ends. One run at a time (enforced by SQLite).
 
 use std::io;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use forja_core::{Run, RunState, RunUpdate, Scenario, StoreHandle};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::job::spawn_in_job;
 
 #[derive(Clone)]
 pub(crate) struct Supervisor {
@@ -27,17 +26,15 @@ impl Supervisor {
         scenario.validate()?;
         let run = self.store.start_run(scenario).await?;
 
-        // ponytail: output is discarded until bounded streaming (FOR-14); no Job Object until
-        // FOR-13, so descendants are not yet supervised.
-        let spawned = Command::new(&self.agent)
+        // ponytail: output is discarded until bounded streaming (FOR-14).
+        let mut command = Command::new(&self.agent);
+        command
             .args(scenario.args())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        let mut child = match spawned {
-            Ok(child) => child,
+            .stderr(Stdio::null());
+        let (mut child, job) = match spawn_in_job(&mut command) {
+            Ok(spawned) => spawned,
             Err(error) => {
                 let update = RunUpdate {
                     reason: Some(format!("could not start the agent: {error}")),
@@ -69,22 +66,41 @@ impl Supervisor {
         let store = self.store.clone();
         let id = running.id;
         tokio::spawn(async move {
-            let (state, update) = match tokio::task::spawn_blocking(move || child.wait()).await {
-                Ok(Ok(status)) if status.success() => (
-                    RunState::Succeeded,
-                    RunUpdate {
-                        exit_code: status.code(),
-                        ..RunUpdate::default()
-                    },
-                ),
-                Ok(Ok(status)) => (
-                    RunState::Failed,
-                    RunUpdate {
-                        exit_code: status.code(),
-                        reason: Some(format!("agent exited with {status}")),
-                        ..RunUpdate::default()
-                    },
-                ),
+            // Dropping the job at the end of this closure kills any descendant that outlived the
+            // agent, so a finished run never leaves processes behind.
+            let waited = tokio::task::spawn_blocking(move || {
+                let status = child.wait();
+                let leftover = job.process_ids().map_or(0, |ids| ids.len());
+                (status, leftover)
+            })
+            .await;
+            let (state, update) = match waited {
+                Ok((Ok(status), leftover)) => {
+                    let note = (leftover > 0)
+                        .then(|| format!("{leftover} descendant process(es) terminated at exit"));
+                    if status.success() {
+                        (
+                            RunState::Succeeded,
+                            RunUpdate {
+                                exit_code: status.code(),
+                                reason: note,
+                                ..RunUpdate::default()
+                            },
+                        )
+                    } else {
+                        let reason = format!("agent exited with {status}");
+                        (
+                            RunState::Failed,
+                            RunUpdate {
+                                exit_code: status.code(),
+                                reason: Some(
+                                    note.map_or(reason.clone(), |n| format!("{reason}; {n}")),
+                                ),
+                                ..RunUpdate::default()
+                            },
+                        )
+                    }
+                }
                 _ => (
                     RunState::Failed,
                     RunUpdate {
