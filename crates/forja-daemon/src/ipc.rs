@@ -2,8 +2,10 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
-use forja_core::{AppPaths, StoreHandle, VERSION};
-use forja_protocol::{AuthToken, Command, ErrorCode, ErrorInfo, IpcServer, Response, ResponseBody};
+use forja_core::{AppPaths, Event, StoreHandle, VERSION};
+use forja_protocol::{
+    AuthToken, Command, ErrorCode, ErrorInfo, IpcServer, MAX_FRAME_BYTES, Response, ResponseBody,
+};
 use tokio::sync::Semaphore;
 
 use crate::supervisor::Supervisor;
@@ -80,6 +82,7 @@ pub(crate) async fn serve(
                         }
                     }
                     command @ (Command::Replay { .. } | Command::Recent { .. }) => {
+                        let keep_newest = matches!(command, Command::Recent { .. });
                         let events = match command {
                             Command::Replay { after, limit } => {
                                 store.replay(after, limit as usize).await
@@ -88,9 +91,12 @@ pub(crate) async fn serve(
                             _ => unreachable!("matched journal commands only"),
                         };
                         let response = match events {
-                            Ok(events) => {
-                                Response::success(request_id, ResponseBody::Replay { events })
-                            }
+                            Ok(events) => Response::success(
+                                request_id,
+                                ResponseBody::Replay {
+                                    events: fit_in_frame(events, keep_newest),
+                                },
+                            ),
                             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                                 Response::error(
                                     request_id,
@@ -172,4 +178,34 @@ fn run_response(request_id: String, result: io::Result<ResponseBody>) -> Respons
             Response::error(request_id, ErrorInfo::new(code, message))
         }
     }
+}
+
+/// Output events can be large. Journal replies are trimmed to fit one IPC frame, keeping the
+/// oldest events for `Replay` and the newest for `Recent`. Clients page by sequence number, so
+/// a short page is normal and never loses events.
+fn fit_in_frame(mut events: Vec<Event>, keep_newest: bool) -> Vec<Event> {
+    const BUDGET: usize = MAX_FRAME_BYTES - 1024;
+    let size =
+        |event: &Event| serde_json::to_vec(event).map_or(usize::MAX, |bytes| bytes.len() + 1);
+    let mut used = 0_usize;
+    let mut keep = 0_usize;
+    let sizes: Vec<usize> = if keep_newest {
+        events.iter().rev().map(size).collect()
+    } else {
+        events.iter().map(size).collect()
+    };
+    for size in sizes {
+        // Always keep one event: a single event is far below the frame limit.
+        if keep > 0 && used.saturating_add(size) > BUDGET {
+            break;
+        }
+        used = used.saturating_add(size);
+        keep += 1;
+    }
+    if keep_newest {
+        events.drain(..events.len() - keep);
+    } else {
+        events.truncate(keep);
+    }
+    events
 }

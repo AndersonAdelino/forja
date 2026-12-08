@@ -2,16 +2,34 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, OnceLock};
 
 use forja_core::{Run, RunState, RunUpdate, Scenario, StoreHandle};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
-use crate::job::spawn_in_job;
+use crate::job::{Job, spawn_in_job};
+use crate::output::{Budget, spawn_pump};
 
 #[derive(Clone)]
 pub(crate) struct Supervisor {
     store: StoreHandle,
     agent: PathBuf,
+    slot: Arc<Mutex<Slot>>,
+}
+
+#[derive(Default)]
+struct Slot {
+    closed: bool,
+    active: Option<Active>,
+}
+
+struct Active {
+    job: Arc<Job>,
+    /// Set before terminating the job, so the monitor records why the run ended.
+    stop_reason: Arc<OnceLock<&'static str>>,
+    monitor: JoinHandle<()>,
 }
 
 impl Supervisor {
@@ -19,23 +37,29 @@ impl Supervisor {
         // ponytail: the agent is the test-only fake-agent beside forjad.exe; real runtimes
         // replace this lookup in a later version.
         let agent = std::env::current_exe()?.with_file_name("fake-agent.exe");
-        Ok(Self { store, agent })
+        Ok(Self {
+            store,
+            agent,
+            slot: Arc::default(),
+        })
     }
 
     pub(crate) async fn start(&self, scenario: Scenario) -> io::Result<Run> {
         scenario.validate()?;
+        // Held across the spawn so shutdown cannot miss a run that is still starting.
+        let mut slot = self.slot.lock().await;
+        if slot.closed {
+            return Err(io::Error::other("daemon is stopping"));
+        }
         let run = self.store.start_run(scenario).await?;
 
-        // ponytail: output is discarded until bounded streaming (FOR-14).
-        let mut command = Command::new(&self.agent);
-        command
-            .args(scenario.args())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let (mut child, job) = match spawn_in_job(&mut command) {
-            Ok(spawned) => spawned,
+        match self.launch(run.id, scenario).await {
+            Ok((running, active)) => {
+                slot.active = Some(active);
+                Ok(running)
+            }
             Err(error) => {
+                // Dropping the job inside `launch` already killed whatever had started.
                 let update = RunUpdate {
                     reason: Some(format!("could not start the agent: {error}")),
                     ..RunUpdate::default()
@@ -43,75 +67,134 @@ impl Supervisor {
                 self.store
                     .transition_run(run.id, RunState::Failed, update)
                     .await?;
-                return Err(io::Error::other("could not start the agent"));
+                Err(io::Error::other("could not start the agent"))
             }
+        }
+    }
+
+    /// Refuses new runs, terminates the active tree and waits until its outcome is recorded.
+    pub(crate) async fn shutdown(&self) {
+        let active = {
+            let mut slot = self.slot.lock().await;
+            slot.closed = true;
+            slot.active.take()
         };
+        let Some(active) = active else { return };
+        if !active.monitor.is_finished() {
+            let _ = active.stop_reason.set("daemon stopped");
+            active.job.terminate();
+        }
+        let _ = active.monitor.await;
+    }
+
+    async fn launch(&self, id: u64, scenario: Scenario) -> io::Result<(Run, Active)> {
+        let mut command = Command::new(&self.agent);
+        command
+            .args(scenario.args())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, job) = spawn_in_job(&mut command)?;
 
         let update = RunUpdate {
             pid: Some(child.id()),
             ..RunUpdate::default()
         };
-        let running = match self
+        let running = self
             .store
-            .transition_run(run.id, RunState::Running, update)
-            .await
-        {
-            Ok(running) => running,
-            Err(error) => {
-                let _ = child.kill();
-                return Err(error);
-            }
-        };
+            .transition_run(id, RunState::Running, update)
+            .await?;
 
-        let store = self.store.clone();
-        let id = running.id;
-        tokio::spawn(async move {
-            // Dropping the job at the end of this closure kills any descendant that outlived the
-            // agent, so a finished run never leaves processes behind.
-            let waited = tokio::task::spawn_blocking(move || {
-                let status = child.wait();
-                let leftover = job.process_ids().map_or(0, |ids| ids.len());
-                (status, leftover)
-            })
-            .await;
-            let (state, update) = match waited {
-                Ok((Ok(status), leftover)) => {
-                    let note = (leftover > 0)
-                        .then(|| format!("{leftover} descendant process(es) terminated at exit"));
-                    if status.success() {
-                        (
-                            RunState::Succeeded,
-                            RunUpdate {
-                                exit_code: status.code(),
-                                reason: note,
-                                ..RunUpdate::default()
-                            },
-                        )
-                    } else {
-                        let reason = format!("agent exited with {status}");
-                        (
-                            RunState::Failed,
-                            RunUpdate {
-                                exit_code: status.code(),
-                                reason: Some(
-                                    note.map_or(reason.clone(), |n| format!("{reason}; {n}")),
-                                ),
-                                ..RunUpdate::default()
-                            },
-                        )
-                    }
-                }
-                _ => (
-                    RunState::Failed,
-                    RunUpdate {
-                        reason: Some("could not wait for the agent".to_owned()),
-                        ..RunUpdate::default()
-                    },
-                ),
-            };
-            // A run closed meanwhile (for example cancelled) rejects this transition on purpose.
-            let _ = store.transition_run(id, state, update).await;
-        });
-        Ok(running)
+        // Readers drain the pipes even after the storage budget is spent, so the agent never
+        // blocks on a full pipe.
+        let budget = Arc::new(Budget::default());
+        let runtime = tokio::runtime::Handle::current();
+        let mut readers = Vec::new();
+        if let Some(pipe) = child.stdout.take() {
+            let (store, runtime) = (self.store.clone(), runtime.clone());
+            readers.push(spawn_pump(
+                pipe,
+                "stdout",
+                id,
+                budget.clone(),
+                store,
+                runtime,
+            )?);
+        }
+        if let Some(pipe) = child.stderr.take() {
+            let store = self.store.clone();
+            readers.push(spawn_pump(pipe, "stderr", id, budget, store, runtime)?);
+        }
+
+        let job = Arc::new(job);
+        let stop_reason = Arc::new(OnceLock::new());
+        let monitor = tokio::spawn(monitor(
+            self.store.clone(),
+            id,
+            child,
+            job.clone(),
+            readers,
+            stop_reason.clone(),
+        ));
+        let active = Active {
+            job,
+            stop_reason,
+            monitor,
+        };
+        Ok((running, active))
     }
+}
+
+async fn monitor(
+    store: StoreHandle,
+    id: u64,
+    mut child: Child,
+    job: Arc<Job>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    stop_reason: Arc<OnceLock<&'static str>>,
+) {
+    let waited = tokio::task::spawn_blocking(move || {
+        let status = child.wait();
+        let leftover = job.process_ids().map_or(0, |ids| ids.len());
+        // Kills descendants that outlived the agent, which also closes the pipes they
+        // inherited, so the readers always reach end of stream.
+        job.terminate();
+        // Output must be fully journaled before the run is declared finished.
+        for reader in readers {
+            let _ = reader.join();
+        }
+        (status, leftover)
+    })
+    .await;
+
+    let (state, update) = match waited {
+        Ok((Ok(status), leftover)) => {
+            let note = (leftover > 0)
+                .then(|| format!("{leftover} descendant process(es) terminated at exit"));
+            let (state, reason) = if let Some(reason) = stop_reason.get() {
+                (RunState::Cancelled, Some((*reason).to_owned()))
+            } else if status.success() {
+                (RunState::Succeeded, note)
+            } else {
+                let exit = format!("agent exited with {status}");
+                let reason = note.map_or(exit.clone(), |note| format!("{exit}; {note}"));
+                (RunState::Failed, Some(reason))
+            };
+            let update = RunUpdate {
+                exit_code: status.code(),
+                reason,
+                ..RunUpdate::default()
+            };
+            (state, update)
+        }
+        _ => (
+            RunState::Failed,
+            RunUpdate {
+                reason: Some("could not wait for the agent".to_owned()),
+                ..RunUpdate::default()
+            },
+        ),
+    };
+    // A run closed meanwhile rejects this transition on purpose.
+    let _ = store.transition_run(id, state, update).await;
 }

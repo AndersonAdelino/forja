@@ -14,6 +14,10 @@ use crate::sanitize_log_message;
 use crate::storage::{sql_error, sqlite_u64, unix_timestamp};
 
 pub const MAX_LIST_RUNS: usize = 50;
+/// Journal event carrying one chunk of agent output.
+pub const OUTPUT_EVENT: &str = "run_output";
+/// Journal event recording how many bytes of a stream were drained but not stored.
+pub const OUTPUT_TRUNCATED_EVENT: &str = "run_output_truncated";
 const MAX_STREAM_LINES: u64 = 100_000;
 const MAX_FLOOD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SILENT_MS: u64 = 60_000;

@@ -18,6 +18,7 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
@@ -99,6 +100,12 @@ impl Job {
             .iter()
             .map(|&id| id as u32)
             .collect())
+    }
+
+    /// Ends every process in the job. Safe to call on an already empty job.
+    pub(crate) fn terminate(&self) {
+        // SAFETY: the job handle is valid for the lifetime of `self`.
+        unsafe { TerminateJobObject((self.0).0, 1) };
     }
 
     fn assign(&self, child: &Child) -> io::Result<()> {

@@ -3,6 +3,7 @@ mod ipc;
 mod job;
 mod logging;
 mod metrics;
+mod output;
 mod supervisor;
 
 use std::env;
@@ -161,12 +162,13 @@ async fn run_daemon() -> io::Result<ExitCode> {
     let mut shutdown_wait =
         tokio::task::spawn_blocking(move || instance::wait_for_shutdown(raw_handle));
 
+    let supervisor = supervisor::Supervisor::new(store.handle())?;
     let ipc = ipc::serve(
         ipc_server,
         token,
         paths.clone(),
         store.handle(),
-        supervisor::Supervisor::new(store.handle())?,
+        supervisor.clone(),
         std::time::Instant::now(),
     );
     tokio::pin!(ipc);
@@ -189,6 +191,9 @@ async fn run_daemon() -> io::Result<ExitCode> {
         }
     };
 
+    // Before the store closes: an active run must be terminated and recorded, and its blocking
+    // wait must end or the process would outlive "stop".
+    supervisor.shutdown().await;
     store.handle().record_status(DaemonStatus::Stopped).await?;
     store.shutdown().await?;
     logger.info("daemon stopped cleanly");
