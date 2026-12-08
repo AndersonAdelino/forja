@@ -1,5 +1,6 @@
 mod instance;
 mod ipc;
+mod job;
 mod logging;
 mod metrics;
 mod supervisor;
