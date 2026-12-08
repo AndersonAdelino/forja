@@ -2,6 +2,7 @@ mod instance;
 mod ipc;
 mod logging;
 mod metrics;
+mod supervisor;
 
 use std::env;
 use std::io;
@@ -164,6 +165,7 @@ async fn run_daemon() -> io::Result<ExitCode> {
         token,
         paths.clone(),
         store.handle(),
+        supervisor::Supervisor::new(store.handle())?,
         std::time::Instant::now(),
     );
     tokio::pin!(ipc);
