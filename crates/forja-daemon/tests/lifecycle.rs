@@ -80,6 +80,13 @@ fn daemon_enforces_single_instance_and_stops_cleanly() {
         .output()
         .expect("stop command should run");
     assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(
+        stdout(&stop).contains("daemon stopped"),
+        "{}",
+        stdout(&stop)
+    );
+    let after_stop = command(directory.path(), "status").output().unwrap();
+    assert_eq!(stdout(&after_stop).trim(), "stopped");
     let status = daemon.wait_timeout(Duration::from_secs(5));
     assert!(status.success(), "daemon did not stop cleanly: {status}");
 

@@ -63,8 +63,7 @@ impl DaemonManager {
             .client
             .as_mut()
             .expect("ready manager has an IPC client")
-            .call(IpcCommand::Replay {
-                after: 0,
+            .call(IpcCommand::Recent {
                 limit: REPLAY_LIMIT,
             })
             .await
@@ -247,13 +246,7 @@ mod tests {
                 .await
                 .unwrap();
             let replay = connection.receive().await.unwrap();
-            assert!(matches!(
-                replay.command,
-                Command::Replay {
-                    after: 0,
-                    limit: 20
-                }
-            ));
+            assert!(matches!(replay.command, Command::Recent { limit: 20 }));
             connection
                 .respond(&Response::success(
                     replay.request_id,

@@ -165,6 +165,23 @@ impl StoreHandle {
         receive.await.map_err(|_| disconnected())?
     }
 
+    /// Returns the newest events, oldest first.
+    pub async fn recent(&self, limit: usize) -> io::Result<Vec<Event>> {
+        let newest = self.latest_seq().await?;
+        let span = u64::try_from(limit).unwrap_or(u64::MAX);
+        // ponytail: relies on a gapless journal; query DESC LIMIT once retention deletes rows.
+        self.replay(newest.saturating_sub(span), limit).await
+    }
+
+    async fn latest_seq(&self) -> io::Result<u64> {
+        let (response, receive) = oneshot::channel();
+        self.sender
+            .send(Command::LatestSeq { response })
+            .await
+            .map_err(|_| disconnected())?;
+        receive.await.map_err(|_| disconnected())?
+    }
+
     /// Creates a consistent backup using SQLite's online backup API.
     pub async fn backup_to(&self, path: impl Into<PathBuf>) -> io::Result<()> {
         let (response, receive) = oneshot::channel();
@@ -186,6 +203,9 @@ enum Command {
     },
     LatestStatus {
         response: oneshot::Sender<io::Result<Option<StatusRecord>>>,
+    },
+    LatestSeq {
+        response: oneshot::Sender<io::Result<u64>>,
     },
     Replay {
         after: u64,
@@ -214,6 +234,13 @@ fn run_worker(mut connection: Connection, mut receiver: mpsc::Receiver<Command>)
                 response,
             } => {
                 let _ = response.send(read_replay(&connection, after, limit));
+            }
+            Command::LatestSeq { response } => {
+                let latest =
+                    connection.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                        sqlite_u64(row.get(0)?, 0)
+                    });
+                let _ = response.send(latest.map_err(sql_error));
             }
             Command::Backup { path, response } => {
                 let _ = response.send(backup(&connection, &path));
@@ -455,6 +482,13 @@ mod tests {
             );
             let next = handle.replay(page.last().unwrap().seq, 2).await.unwrap();
             assert_eq!(next.iter().map(|event| event.seq).collect::<Vec<_>>(), [3]);
+            let newest = handle.recent(2).await.unwrap();
+            assert_eq!(
+                newest.iter().map(|event| event.seq).collect::<Vec<_>>(),
+                [2, 3]
+            );
+            assert_eq!(handle.recent(100).await.unwrap().len(), 3);
+            assert!(handle.recent(0).await.is_err());
             assert!(handle.replay(0, 0).await.is_err());
             assert!(handle.replay(0, 101).await.is_err());
 

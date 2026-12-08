@@ -76,8 +76,15 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
-                    Command::Replay { after, limit } => {
-                        let response = match store.replay(after, limit as usize).await {
+                    command @ (Command::Replay { .. } | Command::Recent { .. }) => {
+                        let events = match command {
+                            Command::Replay { after, limit } => {
+                                store.replay(after, limit as usize).await
+                            }
+                            Command::Recent { limit } => store.recent(limit as usize).await,
+                            _ => unreachable!("matched journal commands only"),
+                        };
+                        let response = match events {
                             Ok(events) => {
                                 Response::success(request_id, ResponseBody::Replay { events })
                             }

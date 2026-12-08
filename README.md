@@ -47,6 +47,7 @@ pnpm --dir apps/desktop tauri build --no-bundle
 - [Desempenho](docs/PERFORMANCE.md)
 - [Benchmark Genesis medido](docs/GENESIS_BENCHMARK.md)
 - [Instalador Genesis validado](docs/GENESIS_INSTALLER.md)
+- [Validação Genesis](docs/GENESIS_VALIDATION.md)
 - [Segurança](docs/SECURITY.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Decisão técnica inicial](docs/adr/0001-technical-foundation.md)
