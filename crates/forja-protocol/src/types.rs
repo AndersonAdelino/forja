@@ -27,6 +27,10 @@ pub enum Command {
         /// `scenario` is then only recorded.
         #[serde(default)]
         runtime: Option<String>,
+        /// "supervised" (default), "auto_edits" or "full_access". Only for runtime "opencode".
+        /// See docs/SECURITY.md for what each mode does and does not protect.
+        #[serde(default)]
+        permission_mode: Option<String>,
     },
     GetRun {
         id: u64,
@@ -52,7 +56,44 @@ pub enum Command {
     RemoveProject {
         id: u64,
     },
+    /// Permission requests of the active run that wait for a human answer.
+    ListPendingPermissions {
+        run_id: u64,
+    },
+    /// `allow` picks an allow option (`once`: just this action; otherwise "always" when the
+    /// agent offers it, else once); `!allow` denies. Unknown, expired or already answered
+    /// requests are typed errors.
+    AnswerPermission {
+        run_id: u64,
+        request_id: String,
+        allow: bool,
+        once: bool,
+    },
     Shutdown,
+}
+
+/// One tool call that waits for the human. Strings are capped and redacted by the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingPermission {
+    /// Daemon-assigned, unique within the run.
+    pub request_id: String,
+    pub title: String,
+    /// ACP tool kind: "edit", "execute", "other", ...
+    pub kind: String,
+    /// Paths named by the tool call, as the agent wrote them.
+    pub paths: Vec<String>,
+    pub options: Vec<PermissionOption>,
+    /// Milliseconds until the daemon denies the request on its own.
+    pub expires_in_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionOption {
+    pub id: String,
+    /// "allow_once", "allow_always", "reject_once" or "reject_always".
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,13 +172,26 @@ pub enum ResponsePayload {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResponseBody {
-    Pong { daemon_version: String },
+    Pong {
+        daemon_version: String,
+    },
     Diagnostics(DaemonMetrics),
-    Replay { events: Vec<Event> },
+    Replay {
+        events: Vec<Event>,
+    },
     Run(Run),
-    Runs { runs: Vec<Run> },
+    Runs {
+        runs: Vec<Run>,
+    },
     Project(Project),
-    Projects { projects: Vec<Project> },
+    Projects {
+        projects: Vec<Project>,
+    },
+    Permissions {
+        run_id: u64,
+        permissions: Vec<PendingPermission>,
+    },
+    PermissionAnswered,
     ShutdownAccepted,
 }
 
@@ -232,6 +286,28 @@ mod tests {
             request.validate().unwrap_err().code,
             ErrorCode::VersionMismatch
         );
+    }
+
+    #[test]
+    fn start_run_without_a_permission_mode_still_parses_and_answers_round_trip() {
+        let old = r#"{"start_run":{"scenario":{"name":"hang"},"project_id":1,"prompt":"x","runtime":"opencode"}}"#;
+        match serde_json::from_str::<Command>(old).unwrap() {
+            Command::StartRun {
+                permission_mode, ..
+            } => assert_eq!(permission_mode, None),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let answer = Command::AnswerPermission {
+            run_id: 3,
+            request_id: "p1".to_owned(),
+            allow: true,
+            once: true,
+        };
+        let json = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), answer);
+        // `once` has no default: an ambiguous answer is refused, not guessed.
+        let missing = r#"{"answer_permission":{"run_id":3,"request_id":"p1","allow":true}}"#;
+        assert!(serde_json::from_str::<Command>(missing).is_err());
     }
 
     #[test]

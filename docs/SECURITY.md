@@ -5,3 +5,26 @@ Genesis: daemon without admin rights, local IPC with an ACL restricted to the us
 Future: a worktree is Git isolation, not a sandbox. A Job Object supervises processes; it does not stop them from reading the host. Native jobs of limited trust only with explicit authorization, without production credentials, with a minimal environment. Runtimes with a real sandbox or a VM/container for untrusted code. WSL alone is not a sandbox. An MCP gateway controls only the tools it mediates; it does not replace filesystem/network isolation. Own credentials in the OS store; CLI authentication through official mechanisms, without extracting tokens or working around quotas.
 
 Treat code, issues and documents as untrusted input. Approvals are bound to the exact action; changes to policies, permissions, updates and merges depend on human authorization. Do not repeat ambiguous effects after a crash. Pin versions and check licenses before incorporating code. Roy has no defined license: reference only; the current OpenBot is non-commercial and AGPL requires analysis.
+
+## Run permissions (v0.0.4, FOR-32)
+
+**A worktree and a Job Object are not a sandbox.** The worktree keeps the agent's edits out of the user's checkout; the Job Object kills the process tree. Neither stops the agent (or a command it runs) from reading or writing anywhere the user can, using the network or reading credentials. ADR 0002 measured that `opencode` edits inside its cwd without asking at all, so permission requests are only a partial view of what an agent does. The modes below decide which of the requests that do arrive wait for a human. They do not confine the agent.
+
+Each run has one permission mode, set at `StartRun` (`permission_mode`, default `supervised`, other values are refused):
+
+| Mode | What it does | What it does not do |
+| --- | --- | --- |
+| `supervised` (default) | Every ACP `session/request_permission` becomes a pending request that the UI must answer (`ListPendingPermissions`, `AnswerPermission`). | Does not see actions the agent takes without asking (edits in its cwd, anything it never requests). |
+| `auto_edits` | Allows requests of kind `edit` (and `read`/`search`) when every path in the tool call (`locations`, path-like keys of `rawInput`) is provably inside the run's worktree: absolute or relative, canonicalized, checked with `ensure_inside`. Everything else asks: `delete`, `move`, `execute`, `fetch`, `other`, unknown kinds, no path, any `..`, other drives, UNC or device paths, alternate streams, reserved names, symlinks or junctions that resolve outside, paths it cannot inspect. | An allowed edit is not scoped to those paths on the agent's side: the agent could do more than it described. It does not inspect what is written. |
+| `full_access` | Allows every request. Explicit opt-in only. The run journals a `mode` note first and every automatic decision as `run_permission`. | Provides no protection at all. Do not use it with untrusted prompts or repositories. |
+
+Rules that hold in every mode:
+
+- Never allow because of an error. Unparseable requests, a missing allow option, an unreadable path, a full queue (8 pending per run), a request that arrives while no prompt runs: denied.
+- A pending request is denied after `FORJA_PERMISSION_TIMEOUT_SECS` (default 120), when the run is cancelled (ACP `cancelled` outcome) and when the run ends. A late answer gets `not_found`; a repeated one `conflict`.
+- `allow_always` is chosen only when the human answered with `once: false` and the agent offered it. It is never picked automatically. Options are matched by `kind`, never by id.
+- The idle timeout (`FORJA_AGENT_IDLE_SECS`) pauses while a request waits for the human; the overall limit (`FORJA_AGENT_MAX_SECS`) does not.
+- Decisions are journaled as `run_permission` events (tool title, kind, paths, options, decision, source) with the same bounds and redaction as other structured events. They share that budget, so a flood of events can drop them (counted in `run_events_truncated`).
+- Approvals are bound to the exact request (daemon-assigned `request_id`, per run). Answers are accepted only for the active run.
+
+Known limits: path proof is lexical plus canonicalization at decision time (a path can change between the decision and the write); 8.3 short names that differ from the canonical form ask instead of being allowed; the agent's own claim about which paths it touches is trusted for `auto_edits`.

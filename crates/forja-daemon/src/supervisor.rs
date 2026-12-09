@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use forja_core::paths::{ensure_inside, worktree_path};
 use forja_core::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, StoreHandle};
+use forja_protocol::PendingPermission;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
@@ -15,6 +16,7 @@ use crate::cleanup::Target;
 use crate::git;
 use crate::logging::Logger;
 use crate::output::Journal;
+use crate::permissions::{Answer, Mode};
 use crate::runtime::{End, EndReason, Event, FakeAgentRuntime, Runtime, Session, StartSpec};
 
 /// Longest prompt accepted from a client.
@@ -23,7 +25,11 @@ const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// What a run drives, validated before anything is created.
 enum Agent {
     Fake,
-    OpenCode { exe: PathBuf, prompt: String },
+    OpenCode {
+        exe: PathBuf,
+        prompt: String,
+        mode: Mode,
+    },
 }
 
 #[derive(Clone)]
@@ -69,18 +75,24 @@ impl Supervisor {
 
     /// With a `project_id` the agent runs in a fresh git worktree of that project (branch
     /// `forja/run-<id>`), never in the user's working tree. Runtime "opencode" needs a project
-    /// and a prompt; "fake" (the default) takes no prompt.
+    /// and a prompt; "fake" (the default) takes no prompt. `permission_mode` (default
+    /// "supervised") only applies to "opencode".
     pub(crate) async fn start(
         &self,
         scenario: Scenario,
         project_id: Option<u64>,
         prompt: Option<String>,
         runtime: Option<String>,
+        permission_mode: Option<String>,
     ) -> io::Result<Run> {
         scenario.validate()?;
         let invalid =
             |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
+        let mode = Mode::parse(permission_mode.as_deref())?;
         let agent = match (runtime.as_deref().unwrap_or("fake"), prompt) {
+            ("fake", _) if permission_mode.is_some() => {
+                return Err(invalid("the fake runtime has no permissions"));
+            }
             ("fake", None) => Agent::Fake,
             ("fake", Some(_)) => return Err(invalid("the fake runtime takes no prompt")),
             ("opencode", prompt) => {
@@ -96,6 +108,7 @@ impl Supervisor {
                 Agent::OpenCode {
                     exe: resolve_opencode()?,
                     prompt,
+                    mode,
                 }
             }
             _ => return Err(invalid("unknown runtime (use \"fake\" or \"opencode\")")),
@@ -231,6 +244,27 @@ impl Supervisor {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run not found"))
     }
 
+    /// The permission requests of the active run `id` that wait for a human.
+    pub(crate) async fn pending_permissions(&self, id: u64) -> io::Result<Vec<PendingPermission>> {
+        let slot = self.slot.lock().await;
+        Ok(active_run(&slot, id)?.session.pending_permissions())
+    }
+
+    /// Records a human's answer; the run acts on it within a moment. Unknown runs, unknown or
+    /// expired requests and repeated answers are errors, never guesses.
+    pub(crate) async fn answer_permission(
+        &self,
+        id: u64,
+        request_id: &str,
+        answer: Answer,
+    ) -> io::Result<()> {
+        let slot = self.slot.lock().await;
+        active_run(&slot, id)?
+            .session
+            .answer_permission(request_id, answer)
+            .map_err(io::Error::from)
+    }
+
     async fn launch(
         &self,
         id: u64,
@@ -250,7 +284,7 @@ impl Supervisor {
                 let (session, events) = FakeAgentRuntime.start(spec)?;
                 (Arc::new(session), events)
             }
-            Agent::OpenCode { exe, prompt } => {
+            Agent::OpenCode { exe, prompt, mode } => {
                 let cwd = cwd.ok_or_else(|| io::Error::other("no worktree for the agent"))?;
                 let spec = StartSpec {
                     executable: exe,
@@ -261,6 +295,7 @@ impl Supervisor {
                 let runtime = AcpRuntime {
                     model: model_from_env(),
                     limits: Limits::from_env(),
+                    mode,
                     prompt: Some(prompt),
                 };
                 let (session, events) = runtime.start(spec)?;
@@ -297,6 +332,13 @@ impl Supervisor {
     }
 }
 
+fn active_run(slot: &Slot, id: u64) -> io::Result<&Active> {
+    slot.active
+        .as_ref()
+        .filter(|active| active.id == id && !active.monitor.is_finished())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run is not active"))
+}
+
 impl Active {
     /// Cancelling kills the whole tree; the processes inside cannot intercept it.
     async fn stop(self, reason: &'static str) {
@@ -325,8 +367,7 @@ fn journal(id: u64, events: &Receiver<Event>, store: StoreHandle) -> Option<End>
                     input,
                 } => journal.tool_call(&name, &status, &input),
                 Event::Error(message) => journal.error(&message),
-                // ponytail: the permission flow is a later version's work.
-                Event::PermissionRequest { .. } => {}
+                Event::PermissionRequest(note) => journal.permission(&note),
             }
             match events.try_recv() {
                 Ok(next) if end.is_none() => event = next,

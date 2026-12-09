@@ -2,7 +2,7 @@ mod daemon;
 
 use daemon::{DaemonManager, DiagnosticsSnapshot};
 use forja_core::{AppPaths, Event, Project, Run, Scenario, sanitize_log_message};
-use forja_protocol::{Command, ResponseBody};
+use forja_protocol::{Command, PendingPermission, ResponseBody};
 use tauri::State;
 use tokio::sync::Mutex;
 
@@ -74,6 +74,7 @@ async fn start_run(
                 project_id,
                 prompt: None,
                 runtime: None,
+                permission_mode: None,
             },
         )
         .await?,
@@ -109,6 +110,39 @@ fn expect_project(body: ResponseBody) -> Result<Project, String> {
     }
 }
 
+/// Permission requests of an active run that wait for the human (FOR-33 builds the UI).
+#[tauri::command]
+async fn list_pending_permissions(
+    state: State<'_, SharedDaemon>,
+    run_id: u64,
+) -> Result<Vec<PendingPermission>, String> {
+    match request(state, Command::ListPendingPermissions { run_id }).await? {
+        ResponseBody::Permissions { permissions, .. } => Ok(permissions),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+/// `allow: false` denies. `once: true` allows or denies just this action.
+#[tauri::command]
+async fn answer_permission(
+    state: State<'_, SharedDaemon>,
+    run_id: u64,
+    request_id: String,
+    allow: bool,
+    once: bool,
+) -> Result<(), String> {
+    let command = Command::AnswerPermission {
+        run_id,
+        request_id,
+        allow,
+        once,
+    };
+    match request(state, command).await? {
+        ResponseBody::PermissionAnswered => Ok(()),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
 #[tauri::command]
 async fn cancel_run(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, String> {
     expect_run(request(state, Command::CancelRun { id }).await?)
@@ -133,6 +167,8 @@ pub fn run() {
             run_output,
             start_run,
             cancel_run,
+            list_pending_permissions,
+            answer_permission,
             add_project,
             list_projects,
             remove_project

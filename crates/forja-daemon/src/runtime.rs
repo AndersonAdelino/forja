@@ -19,8 +19,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use forja_protocol::{PendingPermission, PermissionOption};
+
 use crate::job::{Job, spawn_in_job};
 use crate::output::{MAX_EVENT_BYTES, decode};
+use crate::permissions::{Answer, AnswerError};
 
 /// Events buffered between a runtime and its consumer.
 pub(crate) const EVENT_QUEUE: usize = 64;
@@ -63,12 +66,26 @@ pub(crate) enum Event {
         /// Raw input or output, already capped.
         input: String,
     },
-    /// Placeholder: the permission flow itself is a later version's work.
-    PermissionRequest { id: String, action: String },
+    /// A tool call that needed a permission decision (pending, then decided), or a note
+    /// about the permission mode of the run. Journaled as `run_permission`.
+    PermissionRequest(PermissionNote),
     /// A problem that did not end the session (the end is always [`Event::End`]).
     Error(String),
     /// Always the last event, emitted once, after everything the agent wrote.
     End(End),
+}
+
+/// What the journal keeps about one permission request. `decision` is "pending", "allowed",
+/// "denied" or "mode" (a run started in a non-default mode); `source` says who or what decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PermissionNote {
+    pub(crate) request_id: String,
+    pub(crate) title: String,
+    pub(crate) kind: String,
+    pub(crate) paths: Vec<String>,
+    pub(crate) options: Vec<PermissionOption>,
+    pub(crate) decision: &'static str,
+    pub(crate) source: String,
 }
 
 pub(crate) trait Runtime {
@@ -83,6 +100,14 @@ pub(crate) trait Session: Send + Sync {
     fn process_ids(&self) -> io::Result<Vec<u32>>;
     /// `ErrorKind::Unsupported` for runtimes that take no input.
     fn send_prompt(&self, text: &str) -> io::Result<()>;
+    /// Permission requests waiting for a human. Runtimes without any have none.
+    fn pending_permissions(&self) -> Vec<PendingPermission> {
+        Vec::new()
+    }
+    /// Answers one pending request (the runtime acts on it shortly after).
+    fn answer_permission(&self, _request_id: &str, _answer: Answer) -> Result<(), AnswerError> {
+        Err(AnswerError::NotFound)
+    }
     /// Ends the run: the whole process tree dies (an ACP agent first gets a short grace after
     /// `session/cancel`; `shutdown` never waits). Idempotent; the stream still ends with `End`.
     fn cancel(&self);

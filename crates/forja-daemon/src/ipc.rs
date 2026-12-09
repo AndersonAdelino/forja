@@ -8,6 +8,7 @@ use forja_protocol::{
 };
 use tokio::sync::Semaphore;
 
+use crate::permissions::Answer;
 use crate::supervisor::Supervisor;
 use crate::{instance, metrics};
 
@@ -122,11 +123,52 @@ pub(crate) async fn serve(
                         project_id,
                         prompt,
                         runtime,
+                        permission_mode,
                     } => {
                         let result = supervisor
-                            .start(scenario, project_id, prompt, runtime)
+                            .start(scenario, project_id, prompt, runtime, permission_mode)
                             .await
                             .map(ResponseBody::Run);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::ListPendingPermissions { run_id } => {
+                        let result =
+                            supervisor
+                                .pending_permissions(run_id)
+                                .await
+                                .map(|permissions| ResponseBody::Permissions {
+                                    run_id,
+                                    permissions,
+                                });
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::AnswerPermission {
+                        run_id,
+                        request_id: permission_id,
+                        allow,
+                        once,
+                    } => {
+                        let answer = if allow {
+                            Answer::Allow { once }
+                        } else {
+                            Answer::Deny
+                        };
+                        let result = supervisor
+                            .answer_permission(run_id, &permission_id, answer)
+                            .await
+                            .map(|()| ResponseBody::PermissionAnswered);
                         if connection
                             .respond(&run_response(request_id, result))
                             .await

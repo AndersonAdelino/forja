@@ -1,6 +1,13 @@
 //! `fake-agent acp <mode>`: a tiny scripted ACP server (JSON-RPC 2.0, newline-delimited, over
 //! stdio) so the ACP runtime is tested with no network, LLM or credentials.
 //!
+//! Permission modes (the prompt phase; each sends one `session/request_permission` with the
+//! options allow_once "once", allow_always "always", reject_once "reject", reads the reply and
+//! says `perm=<optionId or outcome>`): permin (edit of <cwd>/inside.txt), permout (edit of a
+//! sibling of the cwd), permrel (edit of a relative path), permdotdot (edit of a `..` path
+//! that stays inside), permexec (kind execute, no paths), permcancel (like permin but outside
+//! the worktree; after the reply it waits for `session/cancel`), permtwo (two requests, one
+//! after the other; says the two picks).
 //! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, promptfail, big,
 //! toolsfail (message, tool call with a secret, tool update, then an error).
 //! Other modes: v2err (refuses protocolVersion 2), crash (exit 7 at initialize, noisy
@@ -177,6 +184,32 @@ fn prompting(
             let picked = outcome["optionId"].as_str().or(outcome["outcome"].as_str());
             chunk(&format!("perm={}", picked.unwrap_or("none")));
         }
+        "permin" | "permout" | "permrel" | "permdotdot" | "permexec" | "permcancel" | "permtwo" => {
+            let parent = cwd.rsplit_once('\\').map_or(cwd, |(parent, _)| parent);
+            let (kind, path) = match mode {
+                "permin" => ("edit", Some(format!("{cwd}\\inside.txt"))),
+                "permrel" => ("edit", Some("src/new.txt".to_owned())),
+                "permdotdot" => ("edit", Some("src/../a.txt".to_owned())),
+                "permexec" => ("execute", None),
+                _ => ("edit", Some(format!("{parent}\\outside.txt"))),
+            };
+            let first = ask(input, kind, path.as_deref());
+            if mode == "permtwo" {
+                let second = ask(input, "edit", path.as_deref());
+                chunk(&format!("perm={first},{second}"));
+            } else {
+                chunk(&format!("perm={first}"));
+            }
+            if mode == "permcancel" {
+                let mut line = String::new();
+                while input.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.contains("session/cancel") {
+                        return "cancelled";
+                    }
+                    line.clear();
+                }
+            }
+        }
         "tools" => {
             update(
                 json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}),
@@ -236,4 +269,28 @@ fn prompting(
         _ => {}
     }
     "end_turn"
+}
+
+/// Sends one permission request and returns what the client picked.
+fn ask(input: &mut impl BufRead, kind: &str, path: Option<&str>) -> String {
+    let locations: Vec<Value> = path.iter().map(|path| json!({"path": path})).collect();
+    send(
+        &json!({"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{
+        "sessionId":"s1",
+        "toolCall":{"title":format!("{kind} {}", path.unwrap_or("")),"kind":kind,
+                    "locations":locations,"rawInput":{"filepath":path},"status":"pending"},
+        "options":[
+            {"optionId":"once","kind":"allow_once"},
+            {"optionId":"always","kind":"allow_always"},
+            {"optionId":"reject","kind":"reject_once"}]}}),
+    );
+    let mut answer = String::new();
+    let _ = input.read_line(&mut answer);
+    let answer: Value = serde_json::from_str(&answer).unwrap_or_default();
+    let outcome = &answer["result"]["outcome"];
+    outcome["optionId"]
+        .as_str()
+        .or(outcome["outcome"].as_str())
+        .unwrap_or("none")
+        .to_owned()
 }
