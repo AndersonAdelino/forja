@@ -1,5 +1,6 @@
 //! Shared foundation for the Genesis daemon and desktop application.
 
+pub mod paths;
 mod runs;
 mod storage;
 
