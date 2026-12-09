@@ -11,7 +11,8 @@ use forja_core::{
     RunState, Scenario, Store,
 };
 use forja_protocol::{
-    Command as IpcCommand, ErrorCode, IpcClient, Request, ResponseBody, ResponsePayload,
+    Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request, ResponseBody,
+    ResponsePayload,
 };
 
 fn binary() -> &'static str {
@@ -132,6 +133,9 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
             IpcCommand::StartRun {
                 scenario: Scenario::Stream { lines: 1 },
                 project_id: None,
+                prompt: None,
+                runtime: None,
+                permission_mode: None,
             },
         )
         .await;
@@ -158,6 +162,9 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
                 IpcCommand::StartRun {
                     scenario: Scenario::Flood { bytes: u64::MAX },
                     project_id: None,
+                    prompt: None,
+                    runtime: None,
+                    permission_mode: None,
                 }
             )
             .await,
@@ -235,6 +242,9 @@ fn a_run_with_a_project_works_in_an_isolated_worktree() {
         let unknown = IpcCommand::StartRun {
             scenario: Scenario::Touch,
             project_id: Some(project.id + 99),
+            prompt: None,
+            runtime: None,
+            permission_mode: None,
         };
         assert_eq!(error_code(&mut client, unknown).await, ErrorCode::NotFound);
 
@@ -281,6 +291,9 @@ fn a_run_with_a_project_works_in_an_isolated_worktree() {
         let refused = IpcCommand::StartRun {
             scenario: Scenario::Touch,
             project_id: Some(project.id),
+            prompt: None,
+            runtime: None,
+            permission_mode: None,
         };
         assert_eq!(error_code(&mut client, refused).await, ErrorCode::Conflict);
         assert_eq!(
@@ -625,6 +638,9 @@ async fn heartbeat_benchmark() {
                         IpcCommand::StartRun {
                             scenario: Scenario::Hang,
                             project_id: None,
+                            prompt: None,
+                            runtime: None,
+                            permission_mode: None,
                         },
                     ))
                     .await
@@ -735,6 +751,9 @@ async fn workshop_benchmark() {
             .call(IpcCommand::StartRun {
                 scenario: Scenario::Hang,
                 project_id: Some(project.id),
+                prompt: None,
+                runtime: None,
+                permission_mode: None,
             })
             .await
             .unwrap()
@@ -798,7 +817,12 @@ async fn start_tree(client: &mut IpcClient) -> (Run, Vec<u32>) {
 }
 
 async fn cancel(client: &mut IpcClient, id: u64) -> Run {
-    match client.call(IpcCommand::CancelRun { id }).await.unwrap() {
+    let started = Instant::now();
+    match client
+        .call(IpcCommand::CancelRun { id })
+        .await
+        .unwrap_or_else(|error| panic!("CancelRun failed after {:?}: {error}", started.elapsed()))
+    {
         ResponseBody::Run(run) => run,
         other => panic!("unexpected cancel response: {other:?}"),
     }
@@ -900,6 +924,9 @@ async fn start_in(client: &mut IpcClient, scenario: Scenario, project_id: Option
     let command = IpcCommand::StartRun {
         scenario,
         project_id,
+        prompt: None,
+        runtime: None,
+        permission_mode: None,
     };
     match client.call(command).await.unwrap() {
         ResponseBody::Run(run) => run,
@@ -1134,6 +1161,172 @@ fn projects_are_added_listed_and_removed_over_ipc_without_touching_disk() {
 }
 
 /// A repository with one commit; returns its HEAD.
+#[test]
+fn the_opencode_runtime_runs_a_prompt_in_the_worktree_with_a_scripted_server() {
+    let directory = TestDirectory::new("acp");
+    let repository = TestDirectory::new("acp-repository");
+    let head = make_repository(repository.path());
+    // The fake agent answers `acp --cwd <dir>` like a scripted ACP server (no LLM, no network).
+    let fake = Path::new(binary()).with_file_name("fake-agent.exe");
+    let child = command(directory.path(), "run")
+        .env("FORJA_OPENCODE_PATH", &fake)
+        .env_remove("FORJA_OPENCODE_MODEL")
+        .spawn()
+        .expect("daemon should start");
+    let mut daemon = ChildGuard(Some(child));
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project_id = add_project(&mut client, repository.path()).await;
+        let opencode =
+            |project_id: Option<u64>, prompt: Option<&str>, runtime: &str| IpcCommand::StartRun {
+                scenario: Scenario::Hang,
+                project_id,
+                prompt: prompt.map(str::to_owned),
+                runtime: Some(runtime.to_owned()),
+                permission_mode: None,
+            };
+
+        // Bad requests are refused before any run exists.
+        for bad in [
+            opencode(None, Some("hi"), "opencode"),
+            opencode(Some(project_id), None, "opencode"),
+            opencode(Some(project_id), Some("  "), "opencode"),
+            opencode(Some(project_id), Some("hi"), "claude"),
+            opencode(Some(project_id), Some("hi"), "fake"),
+        ] {
+            assert_eq!(
+                error_code(&mut client, bad).await,
+                ErrorCode::InvalidRequest
+            );
+        }
+
+        let started = client
+            .call(opencode(Some(project_id), Some("say hello"), "opencode"))
+            .await
+            .unwrap();
+        let ResponseBody::Run(run) = started else {
+            panic!("unexpected start response: {started:?}")
+        };
+        assert_eq!(run.id, 1, "refused starts must not consume a run");
+        let done = wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+        assert_eq!(done.exit_code, Some(0));
+        let worktree = done.worktree_path.clone().unwrap();
+        let printed = text_of(&journal(&mut client).await, run.id, "stdout");
+        assert!(
+            printed.starts_with("model=opencode-go/deepseek-v4.1-flash;prompt=say hello;cwd="),
+            "{printed}"
+        );
+        assert!(
+            printed.to_lowercase().ends_with(&worktree.to_lowercase()),
+            "{printed} vs {worktree}"
+        );
+        assert_repository_clean(repository.path(), &head);
+    });
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn messages_tool_calls_and_errors_are_journaled_in_order_without_secrets() {
+    let directory = TestDirectory::new("events");
+    let repository = TestDirectory::new("events-repository");
+    make_repository(repository.path());
+    let fake = Path::new(binary()).with_file_name("fake-agent.exe");
+    let child = command(directory.path(), "run")
+        .env("FORJA_OPENCODE_PATH", &fake)
+        .env("FORJA_FAKE_ACP_MODE", "toolsfail")
+        .env_remove("FORJA_OPENCODE_MODEL")
+        .spawn()
+        .expect("daemon should start");
+    let mut daemon = ChildGuard(Some(child));
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project_id = add_project(&mut client, repository.path()).await;
+        let run = start_in_opencode(&mut client, project_id).await;
+        wait_for_state(&mut client, run.id, RunState::Failed).await;
+
+        // The run-scoped command lists the same events the journal holds, oldest first.
+        let listed = match client
+            .call(IpcCommand::RunOutput {
+                id: run.id,
+                after: 0,
+                limit: 100,
+            })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Replay { events } => events,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let seen: Vec<(String, serde_json::Value)> = listed
+            .iter()
+            .map(|event| (event.event_type.clone(), payload(event)))
+            .collect();
+        let kinds: Vec<&str> = seen.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "run_output",
+                "run_tool_call",
+                "run_tool_call",
+                "run_output",
+                "run_error"
+            ],
+            "{seen:?}"
+        );
+        assert_eq!(seen[0].1["text"], "before ");
+        assert_eq!(seen[1].1["title"], "Write hello.txt");
+        assert_eq!(seen[1].1["status"], "pending");
+        assert_eq!(seen[2].1["status"], "completed");
+        assert_eq!(seen[3].1["text"], "after");
+        assert!(seen[4].1["message"].as_str().unwrap().contains("boom"));
+        let stored = format!("{seen:?}");
+        assert!(!stored.contains("supersecret"), "{stored}");
+        assert!(stored.contains("[redacted]"), "{stored}");
+        let sequences: Vec<u64> = listed.iter().map(|event| event.seq).collect();
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        // Same events through the general journal, in the same order.
+        let journaled = journal(&mut client).await;
+        let in_journal: Vec<u64> = journaled
+            .iter()
+            .filter(|event| sequences.contains(&event.seq))
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(in_journal, sequences);
+    });
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+async fn start_in_opencode(client: &mut IpcClient, project_id: u64) -> Run {
+    let started = client
+        .call(IpcCommand::StartRun {
+            scenario: Scenario::Hang,
+            project_id: Some(project_id),
+            prompt: Some("go".to_owned()),
+            runtime: Some("opencode".to_owned()),
+            permission_mode: None,
+        })
+        .await
+        .unwrap();
+    let ResponseBody::Run(run) = started else {
+        panic!("unexpected start response: {started:?}")
+    };
+    run
+}
+
 fn make_repository(path: &Path) -> String {
     fs::create_dir_all(path).unwrap();
     git(path, &["init", "-q"]);
@@ -1312,4 +1505,595 @@ async fn a_killed_daemon_leaves_no_worktree_after_restart_and_only_run_folders_a
             .success()
     );
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// A daemon whose `opencode` is the scripted fake ACP server in `mode`, plus one project.
+struct AcpDaemon {
+    directory: TestDirectory,
+    repository: TestDirectory,
+    head: String,
+    daemon: ChildGuard,
+    client: IpcClient,
+    project: u64,
+}
+
+impl AcpDaemon {
+    async fn new(label: &str, mode: &str, env: &[(&str, &str)]) -> Self {
+        let directory = TestDirectory::new(label);
+        let repository = TestDirectory::new(&format!("{label}-repo"));
+        let head = make_repository(repository.path());
+        let fake = Path::new(binary()).with_file_name("fake-agent.exe");
+        let mut command = command(directory.path(), "run");
+        command
+            .env("FORJA_OPENCODE_PATH", &fake)
+            .env("FORJA_FAKE_ACP_MODE", mode);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let daemon = ChildGuard(Some(command.spawn().expect("daemon should start")));
+        wait_for_status(directory.path(), "running", Duration::from_secs(5));
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project = add_project(&mut client, repository.path()).await;
+        Self {
+            directory,
+            repository,
+            head,
+            daemon,
+            client,
+            project,
+        }
+    }
+
+    async fn start(&mut self) -> (Run, PathBuf) {
+        let started = self
+            .client
+            .call(IpcCommand::StartRun {
+                scenario: Scenario::Hang,
+                project_id: Some(self.project),
+                prompt: Some("do it".to_owned()),
+                runtime: Some("opencode".to_owned()),
+                permission_mode: None,
+            })
+            .await
+            .unwrap();
+        let ResponseBody::Run(run) = started else {
+            panic!("unexpected start response: {started:?}")
+        };
+        let path = PathBuf::from(wait_for_worktree(&mut self.client, run.id).await);
+        (run, path)
+    }
+
+    /// No agent, no worktree directory, no branch, nothing left in the repository.
+    fn assert_nothing_leaked(&self, run: &Run, worktree: &Path) {
+        let pid = run.pid.expect("the run recorded the agent pid");
+        assert!(!is_alive(pid), "agent {pid} survived");
+        assert!(!worktree.exists(), "{worktree:?} was left behind");
+        assert_repository_clean(self.repository.path(), &self.head);
+    }
+
+    async fn stop(mut self) {
+        drop(self.client);
+        let stop = command(self.directory.path(), "stop").output().unwrap();
+        assert!(stop.status.success(), "{}", stderr(&stop));
+        assert!(self.daemon.wait_timeout(Duration::from_secs(5)).success());
+    }
+}
+
+#[tokio::test]
+async fn acp_failures_end_failed_with_a_reason_and_leak_nothing() {
+    // (mode, extra env, what the reason must say)
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+    let cases: [Case; 8] = [
+        (
+            "hang",
+            &[("FORJA_AGENT_IDLE_SECS", "1")],
+            &["agent idle timeout"],
+        ),
+        (
+            "chatty",
+            &[
+                ("FORJA_AGENT_IDLE_SECS", "30"),
+                ("FORJA_AGENT_MAX_SECS", "2"),
+            ],
+            &["agent run timeout"],
+        ),
+        (
+            "inithang",
+            &[("FORJA_AGENT_STEP_SECS", "1")],
+            &["timed out waiting for initialize"],
+        ),
+        (
+            "crash",
+            &[],
+            &[
+                "during initialize",
+                "exit code: 7",
+                "cannot reach the model server",
+            ],
+        ),
+        (
+            "crashprompt",
+            &[],
+            &[
+                "during session/prompt",
+                "exit code: 9",
+                "the model process died",
+            ],
+        ),
+        ("garbage", &[], &["non-JSON lines"]),
+        ("longline", &[], &["a line over"]),
+        ("authfail", &[], &["not logged in", "opencode auth login"]),
+    ];
+    for (mode, env, expected) in cases {
+        let mut acp = AcpDaemon::new(&format!("acp-{mode}"), mode, env).await;
+        let (run, worktree) = acp.start().await;
+        let done = wait_for_state(&mut acp.client, run.id, RunState::Failed).await;
+        let reason = done.reason.clone().expect("a failed run has a reason");
+        for part in expected {
+            assert!(reason.contains(part), "{mode}: {reason}");
+        }
+        for secret in ["sk-should-never-show", "Bearer", "hunter2", "API_KEY"] {
+            assert!(!reason.contains(secret), "{mode}: {reason}");
+        }
+        acp.assert_nothing_leaked(&run, &worktree);
+        acp.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_an_acp_run_is_graceful_then_forceful() {
+    // waitcancel honours session/cancel; hang ignores it until the 3 s grace is over.
+    for (mode, slow) in [("waitcancel", false), ("hang", true)] {
+        let mut acp = AcpDaemon::new(&format!("acp-cancel-{mode}"), mode, &[]).await;
+        let (run, worktree) = acp.start().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !text_of(&journal(&mut acp.client).await, run.id, "stdout").contains("working") {
+            assert!(Instant::now() < deadline, "{mode} never started the prompt");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let started = Instant::now();
+        let done = cancel(&mut acp.client, run.id).await;
+        let took = started.elapsed();
+        eprintln!("{mode}: cancel answered after {took:?}");
+        assert_eq!(done.state, RunState::Cancelled, "{mode}: {done:?}");
+        assert_eq!(done.reason.as_deref(), Some("cancelled by user"));
+        if slow {
+            assert!(took >= Duration::from_millis(2800), "{mode}: {took:?}");
+        } else {
+            assert!(took < Duration::from_millis(2500), "{mode}: {took:?}");
+        }
+        acp.assert_nothing_leaked(&run, &worktree);
+        acp.stop().await;
+    }
+}
+
+// ---- FOR-32: permissions ----
+
+impl AcpDaemon {
+    async fn start_with(&mut self, permission_mode: Option<&str>) -> (Run, PathBuf) {
+        let started = self
+            .client
+            .call(IpcCommand::StartRun {
+                scenario: Scenario::Hang,
+                project_id: Some(self.project),
+                prompt: Some("do it".to_owned()),
+                runtime: Some("opencode".to_owned()),
+                permission_mode: permission_mode.map(str::to_owned),
+            })
+            .await
+            .unwrap();
+        let ResponseBody::Run(run) = started else {
+            panic!("unexpected start response: {started:?}")
+        };
+        let path = PathBuf::from(wait_for_worktree(&mut self.client, run.id).await);
+        (run, path)
+    }
+}
+
+async fn pending(client: &mut IpcClient, run_id: u64) -> Vec<PendingPermission> {
+    match client
+        .call(IpcCommand::ListPendingPermissions { run_id })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Permissions {
+            run_id: echoed,
+            permissions,
+        } => {
+            assert_eq!(echoed, run_id);
+            permissions
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+}
+
+async fn wait_pending(client: &mut IpcClient, run_id: u64, count: usize) -> Vec<PendingPermission> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = pending(client, run_id).await;
+        if found.len() >= count {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "no pending permission appeared");
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+async fn answer(client: &mut IpcClient, run_id: u64, request_id: &str, allow: bool, once: bool) {
+    let body = client
+        .call(IpcCommand::AnswerPermission {
+            run_id,
+            request_id: request_id.to_owned(),
+            allow,
+            once,
+        })
+        .await
+        .unwrap();
+    assert_eq!(body, ResponseBody::PermissionAnswered);
+}
+
+fn answer_command(run_id: u64, request_id: &str) -> IpcCommand {
+    IpcCommand::AnswerPermission {
+        run_id,
+        request_id: request_id.to_owned(),
+        allow: true,
+        once: true,
+    }
+}
+
+/// (decision, source) of the run's `run_permission` events, oldest first.
+fn decisions(events: &[Event], run_id: u64) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter(|event| event.event_type == "run_permission")
+        .map(payload)
+        .filter(|payload| payload["run_id"] == run_id)
+        .map(|payload| {
+            (
+                payload["decision"].as_str().unwrap().to_owned(),
+                payload["source"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn pair(decision: &str, source: &str) -> (String, String) {
+    (decision.to_owned(), source.to_owned())
+}
+
+#[tokio::test]
+async fn a_supervised_run_waits_for_the_human_who_allows_or_denies() {
+    // Supervised is the default (None) and also the explicit choice.
+    for (allow, mode, text, decision) in [
+        (true, None, "perm=once", "allowed"),
+        (false, Some("supervised"), "perm=reject", "denied"),
+    ] {
+        let mut acp = AcpDaemon::new(&format!("perm-sup-{allow}"), "permout", &[]).await;
+        let (run, worktree) = acp.start_with(mode).await;
+        let waiting = wait_pending(&mut acp.client, run.id, 1).await;
+        assert_eq!(waiting.len(), 1);
+        let request = &waiting[0];
+        assert_eq!(request.kind, "edit");
+        assert!(request.title.contains("outside.txt"), "{request:?}");
+        assert_eq!(request.paths.len(), 1);
+        assert_eq!(request.options.len(), 3);
+        assert!(request.expires_in_ms > 60_000 && request.expires_in_ms <= 120_000);
+
+        // It really waits: still running, the agent has not heard anything yet.
+        thread::sleep(Duration::from_millis(700));
+        let still = wait_for_state(&mut acp.client, run.id, RunState::Running).await;
+        assert!(still.reason.is_none());
+        assert!(!text_of(&journal(&mut acp.client).await, run.id, "stdout").contains("perm="));
+
+        // Typed errors for anything that is not this request.
+        let unknown = answer_command(run.id, "p99");
+        assert_eq!(
+            error_code(&mut acp.client, unknown).await,
+            ErrorCode::NotFound
+        );
+        let other_run = answer_command(run.id + 50, &request.request_id);
+        assert_eq!(
+            error_code(&mut acp.client, other_run).await,
+            ErrorCode::NotFound
+        );
+        let other_list = IpcCommand::ListPendingPermissions {
+            run_id: run.id + 50,
+        };
+        assert_eq!(
+            error_code(&mut acp.client, other_list).await,
+            ErrorCode::NotFound
+        );
+
+        answer(&mut acp.client, run.id, &request.request_id, allow, true).await;
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+        let events = journal(&mut acp.client).await;
+        assert_eq!(text_of(&events, run.id, "stdout"), text);
+        assert_eq!(
+            decisions(&events, run.id),
+            [pair("pending", "mode:ask"), pair(decision, "user")]
+        );
+        let first = events
+            .iter()
+            .find(|event| event.event_type == "run_permission")
+            .map(payload)
+            .unwrap();
+        assert_eq!(first["kind"], "edit");
+        assert_eq!(first["options"].as_array().unwrap().len(), 3);
+        // A finished run has nothing pending and takes no answers.
+        let late = answer_command(run.id, &request.request_id);
+        assert_eq!(error_code(&mut acp.client, late).await, ErrorCode::NotFound);
+        let after = IpcCommand::ListPendingPermissions { run_id: run.id };
+        assert_eq!(
+            error_code(&mut acp.client, after).await,
+            ErrorCode::NotFound
+        );
+        acp.assert_nothing_leaked(&run, &worktree);
+        acp.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn several_requests_wait_separately_and_are_answered_one_by_one() {
+    let mut acp = AcpDaemon::new("perm-two", "permtwo", &[]).await;
+    let (run, _worktree) = acp.start_with(None).await;
+    let first = wait_pending(&mut acp.client, run.id, 1).await;
+    answer(&mut acp.client, run.id, &first[0].request_id, true, true).await;
+    // Answering twice is refused: Conflict while the run still holds it, NotFound after.
+    let again = error_code(
+        &mut acp.client,
+        answer_command(run.id, &first[0].request_id),
+    )
+    .await;
+    assert!(
+        matches!(again, ErrorCode::Conflict | ErrorCode::NotFound),
+        "{again:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let second = loop {
+        let found = pending(&mut acp.client, run.id).await;
+        if let Some(next) = found
+            .into_iter()
+            .find(|p| p.request_id != first[0].request_id)
+        {
+            break next;
+        }
+        assert!(Instant::now() < deadline, "second request never came");
+        thread::sleep(Duration::from_millis(30));
+    };
+    answer(&mut acp.client, run.id, &second.request_id, false, true).await;
+    wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    let events = journal(&mut acp.client).await;
+    assert_eq!(text_of(&events, run.id, "stdout"), "perm=once,reject");
+    assert_eq!(
+        decisions(&events, run.id),
+        [
+            pair("pending", "mode:ask"),
+            pair("allowed", "user"),
+            pair("pending", "mode:ask"),
+            pair("denied", "user")
+        ]
+    );
+    acp.stop().await;
+}
+
+#[tokio::test]
+async fn an_unanswered_request_is_denied_after_the_timeout() {
+    let mut acp = AcpDaemon::new(
+        "perm-timeout",
+        "permout",
+        &[("FORJA_PERMISSION_TIMEOUT_SECS", "2")],
+    )
+    .await;
+    let (run, worktree) = acp.start_with(None).await;
+    let started = Instant::now();
+    let waiting = wait_pending(&mut acp.client, run.id, 1).await;
+    assert!(waiting[0].expires_in_ms <= 2000);
+    wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(1800),
+        "{:?}",
+        started.elapsed()
+    );
+    let events = journal(&mut acp.client).await;
+    assert_eq!(text_of(&events, run.id, "stdout"), "perm=reject");
+    assert_eq!(
+        decisions(&events, run.id),
+        [pair("pending", "mode:ask"), pair("denied", "timeout")]
+    );
+    acp.assert_nothing_leaked(&run, &worktree);
+    acp.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_while_a_request_waits_denies_it_and_cancels_the_run() {
+    let mut acp = AcpDaemon::new("perm-cancel", "permcancel", &[]).await;
+    let (run, worktree) = acp.start_with(None).await;
+    let waiting = wait_pending(&mut acp.client, run.id, 1).await;
+    let done = cancel(&mut acp.client, run.id).await;
+    assert_eq!(done.state, RunState::Cancelled, "{done:?}");
+    let events = journal(&mut acp.client).await;
+    assert_eq!(text_of(&events, run.id, "stdout"), "perm=cancelled");
+    assert_eq!(
+        decisions(&events, run.id),
+        [pair("pending", "mode:ask"), pair("denied", "cancel")]
+    );
+    let late = answer_command(run.id, &waiting[0].request_id);
+    assert_eq!(error_code(&mut acp.client, late).await, ErrorCode::NotFound);
+    acp.assert_nothing_leaked(&run, &worktree);
+    acp.stop().await;
+}
+
+#[tokio::test]
+async fn auto_edits_allows_provable_inside_edits_and_asks_for_everything_else() {
+    // (fake mode, waits for a human)
+    let cases = [
+        ("permin", false),
+        ("permrel", false),
+        ("permout", true),
+        ("permdotdot", true),
+        ("permexec", true),
+    ];
+    for (mode, asks) in cases {
+        let mut acp = AcpDaemon::new(&format!("perm-auto-{mode}"), mode, &[]).await;
+        let (run, worktree) = acp.start_with(Some("auto_edits")).await;
+        if asks {
+            let waiting = wait_pending(&mut acp.client, run.id, 1).await;
+            answer(&mut acp.client, run.id, &waiting[0].request_id, false, true).await;
+        }
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+        let events = journal(&mut acp.client).await;
+        let expected = if asks {
+            vec![
+                pair("mode", "auto_edits"),
+                pair("pending", "mode:ask"),
+                pair("denied", "user"),
+            ]
+        } else {
+            vec![
+                pair("mode", "auto_edits"),
+                pair("allowed", "mode:auto_edits"),
+            ]
+        };
+        assert_eq!(decisions(&events, run.id), expected, "{mode}");
+        let reply = if asks { "perm=reject" } else { "perm=once" };
+        assert_eq!(text_of(&events, run.id, "stdout"), reply, "{mode}");
+        acp.assert_nothing_leaked(&run, &worktree);
+        acp.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn full_access_allows_everything_and_says_so_in_the_journal() {
+    for mode in ["permout", "permexec"] {
+        let mut acp = AcpDaemon::new(&format!("perm-full-{mode}"), mode, &[]).await;
+        let (run, worktree) = acp.start_with(Some("full_access")).await;
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+        let events = journal(&mut acp.client).await;
+        assert_eq!(text_of(&events, run.id, "stdout"), "perm=once", "{mode}");
+        assert_eq!(
+            decisions(&events, run.id),
+            [
+                pair("mode", "full_access"),
+                pair("allowed", "mode:full_access")
+            ]
+        );
+        acp.assert_nothing_leaked(&run, &worktree);
+        acp.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn bad_permission_modes_are_refused_before_any_run_exists() {
+    let mut acp = AcpDaemon::new("perm-invalid", "permout", &[]).await;
+    let start = |runtime: &str, project_id: Option<u64>, mode: &str| IpcCommand::StartRun {
+        scenario: Scenario::Hang,
+        project_id,
+        prompt: (runtime == "opencode").then(|| "go".to_owned()),
+        runtime: Some(runtime.to_owned()),
+        permission_mode: Some(mode.to_owned()),
+    };
+    for bad in [
+        start("opencode", Some(acp.project), "yolo"),
+        start("opencode", Some(acp.project), "Supervised"),
+        start("opencode", Some(acp.project), ""),
+        start("fake", None, "full_access"),
+    ] {
+        assert_eq!(
+            error_code(&mut acp.client, bad).await,
+            ErrorCode::InvalidRequest
+        );
+    }
+    let (run, _) = acp.start_with(Some("full_access")).await;
+    assert_eq!(run.id, 1, "refused starts must not consume a run");
+    wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    acp.stop().await;
+}
+
+// ---- FOR-33: Intelligence benchmark ----
+
+/// First output event of a run: StartRun sent until the first journaled event is readable.
+async fn first_event_after_start(client: &mut IpcClient, command: IpcCommand) -> (Run, Duration) {
+    let started = Instant::now();
+    let ResponseBody::Run(run) = client.call(command).await.unwrap() else {
+        panic!("unexpected start response");
+    };
+    loop {
+        let ResponseBody::Replay { events } = client
+            .call(IpcCommand::RunOutput {
+                id: run.id,
+                after: 0,
+                limit: 1,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected output response");
+        };
+        if !events.is_empty() {
+            return (run, started.elapsed());
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "no output");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+async fn private_bytes(client: &mut IpcClient) -> u64 {
+    let ResponseBody::Diagnostics(metrics) = client.call(IpcCommand::GetDiagnostics).await.unwrap()
+    else {
+        panic!("unexpected diagnostics response");
+    };
+    metrics.private_bytes
+}
+
+/// Intelligence release measurements (FOR-33), fake ACP server, no LLM: daemon overhead only.
+/// `cargo test --release -p forja-daemon --test lifecycle intelligence_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn intelligence_benchmark() {
+    let mut acp = AcpDaemon::new("bench-intelligence", "ok", &[]).await;
+    eprintln!(
+        "daemon private bytes, idle: {}",
+        private_bytes(&mut acp.client).await
+    );
+    let project = acp.project;
+    let (mut fake, mut agent) = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        // Same project and worktree for both runtimes, so only the runtime differs.
+        let command = IpcCommand::StartRun {
+            scenario: Scenario::Stream { lines: 1 },
+            project_id: Some(project),
+            prompt: None,
+            runtime: None,
+            permission_mode: None,
+        };
+        let (run, took) = first_event_after_start(&mut acp.client, command).await;
+        fake.push(took);
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+        let command = IpcCommand::StartRun {
+            scenario: Scenario::Hang,
+            project_id: Some(project),
+            prompt: Some("do it".to_owned()),
+            runtime: Some("opencode".to_owned()),
+            permission_mode: None,
+        };
+        let (run, took) = first_event_after_start(&mut acp.client, command).await;
+        agent.push(took);
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    }
+    report("first event, fake runtime with worktree", fake);
+    report(
+        "first event, opencode runtime (fake ACP) with worktree",
+        agent,
+    );
+    acp.stop().await;
+
+    let mut acp = AcpDaemon::new("bench-intelligence-active", "waitcancel", &[]).await;
+    let (run, _) = acp.start().await;
+    thread::sleep(Duration::from_millis(500));
+    eprintln!(
+        "daemon private bytes with an active ACP run: {}",
+        private_bytes(&mut acp.client).await
+    );
+    cancel(&mut acp.client, run.id).await;
+    acp.stop().await;
 }

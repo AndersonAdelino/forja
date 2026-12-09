@@ -2,7 +2,7 @@ mod daemon;
 
 use daemon::{DaemonManager, DiagnosticsSnapshot};
 use forja_core::{AppPaths, Event, Project, Run, Scenario, sanitize_log_message};
-use forja_protocol::{Command, ResponseBody};
+use forja_protocol::{Command, PendingPermission, ResponseBody};
 use tauri::State;
 use tokio::sync::Mutex;
 
@@ -65,6 +65,9 @@ async fn start_run(
     state: State<'_, SharedDaemon>,
     scenario: Scenario,
     project_id: Option<u64>,
+    prompt: Option<String>,
+    runtime: Option<String>,
+    permission_mode: Option<String>,
 ) -> Result<Run, String> {
     expect_run(
         request(
@@ -72,10 +75,23 @@ async fn start_run(
             Command::StartRun {
                 scenario,
                 project_id,
+                prompt,
+                runtime,
+                permission_mode,
             },
         )
         .await?,
     )
+}
+
+/// The model the opencode runtime uses (read-only in the UI). Same rule as the daemon: the
+/// daemon inherits this process's environment.
+#[tauri::command]
+fn opencode_model() -> String {
+    std::env::var("FORJA_OPENCODE_MODEL")
+        .ok()
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| "opencode-go/deepseek-v4.1-flash".to_owned())
 }
 
 #[tauri::command]
@@ -107,6 +123,39 @@ fn expect_project(body: ResponseBody) -> Result<Project, String> {
     }
 }
 
+/// Permission requests of an active run that wait for the human .
+#[tauri::command]
+async fn list_pending_permissions(
+    state: State<'_, SharedDaemon>,
+    run_id: u64,
+) -> Result<Vec<PendingPermission>, String> {
+    match request(state, Command::ListPendingPermissions { run_id }).await? {
+        ResponseBody::Permissions { permissions, .. } => Ok(permissions),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+/// `allow: false` denies. `once: true` allows or denies just this action.
+#[tauri::command]
+async fn answer_permission(
+    state: State<'_, SharedDaemon>,
+    run_id: u64,
+    request_id: String,
+    allow: bool,
+    once: bool,
+) -> Result<(), String> {
+    let command = Command::AnswerPermission {
+        run_id,
+        request_id,
+        allow,
+        once,
+    };
+    match request(state, command).await? {
+        ResponseBody::PermissionAnswered => Ok(()),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
 #[tauri::command]
 async fn cancel_run(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, String> {
     expect_run(request(state, Command::CancelRun { id }).await?)
@@ -130,7 +179,10 @@ pub fn run() {
             list_runs,
             run_output,
             start_run,
+            opencode_model,
             cancel_run,
+            list_pending_permissions,
+            answer_permission,
             add_project,
             list_projects,
             remove_project

@@ -7,8 +7,12 @@
 //!   tree <depth>     spawn a descendant chain of that depth, print every pid, then sleep
 //!   crash <code>     print one line to stdout and one to stderr, then exit with that code
 //!   hang             print "ready" and sleep forever
-//!   touch            write forja-agent-was-here.txt in the current directory, print that
+//!   acp <mode>       scripted ACP server over stdio (see fake_agent/acp.rs)
+//!   touch           write forja-agent-was-here.txt in the current directory, print that
 //!                    directory, then exit 0
+#[path = "fake_agent/acp.rs"]
+mod acp;
+
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};
 use std::thread::sleep;
@@ -22,6 +26,9 @@ fn main() -> ExitCode {
         .as_deref()
         .and_then(|value| value.parse::<u64>().ok());
 
+    if scenario == "acp" {
+        return acp::run(argument.as_deref().unwrap_or("ok"));
+    }
     match (scenario.as_str(), number) {
         ("stream", Some(lines)) => {
             let mut out = io::stdout().lock();

@@ -7,8 +7,8 @@ mod storage;
 
 pub use projects::{MAX_LIST_PROJECTS, MAX_PROJECT_NAME_CHARS, Project};
 pub use runs::{
-    MAX_LIST_RUNS, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run, RunState,
-    RunUpdate, Scenario,
+    ERROR_EVENT, EVENTS_TRUNCATED_EVENT, MAX_LIST_RUNS, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT,
+    PERMISSION_EVENT, RECOVERED_REASON, Run, RunState, RunUpdate, Scenario, TOOL_CALL_EVENT,
 };
 pub use storage::{DaemonStatus, Event, StatusRecord, Store, StoreHandle};
 
@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn version_tracks_the_workspace_package() {
-        assert_eq!(VERSION, "0.0.3");
+        assert_eq!(VERSION, "0.0.4");
     }
 
     #[test]

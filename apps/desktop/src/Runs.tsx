@@ -2,6 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { DaemonEvent } from "./App";
 import Projects, { readable, type Project } from "./Projects";
+import {
+  PERMISSION_EVENT, answerPermission, listPendingPermissions,
+  type PendingPermission, type PermissionEventPayload, type PermissionMode,
+} from "./permissions";
 
 type RunState = "starting" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -18,7 +22,7 @@ type Run = {
   worktree_path: string | null;
 };
 
-type Chunk = { seq: number; kind: "stdout" | "stderr" | "note"; text: string };
+type Chunk = { seq: number; kind: "stdout" | "stderr" | "note" | "tool" | "error" | "perm"; text: string };
 
 const SCENARIOS: { label: string; scenario: { name: string; [key: string]: unknown }; needsProject?: boolean }[] = [
   { label: "Print 200 lines", scenario: { name: "stream", lines: 200 } },
@@ -28,6 +32,19 @@ const SCENARIOS: { label: string; scenario: { name: string; [key: string]: unkno
   { label: "Large output (4 MiB)", scenario: { name: "flood", bytes: 4_194_304 } },
   { label: "Write a file (needs a project)", scenario: { name: "touch" }, needsProject: true },
 ];
+
+// Mirrors the daemon's limit (supervisor.rs MAX_PROMPT_BYTES); the daemon enforces it anyway.
+const MAX_PROMPT_BYTES = 64 * 1024;
+// Only recorded by the daemon for the opencode runtime; it has no effect on what runs.
+const AGENT_SCENARIO = { name: "silent", ms: 0 };
+
+const MODES: { value: PermissionMode; label: string; help: string }[] = [
+  { value: "supervised", label: "Supervised (ask for every request)", help: "Every permission request waits for you." },
+  { value: "auto_edits", label: "Auto edits (allow edits inside the worktree)", help: "Edits the agent says are inside the worktree are allowed; everything else asks." },
+  { value: "full_access", label: "Full access (allow everything)", help: "" },
+];
+
+const promptBytes = (text: string) => new TextEncoder().encode(text).length;
 
 const NAMES: Record<string, string> = {
   stream: "Lines", hang: "Long running", tree: "Process tree", crash: "Crash", flood: "Large output", silent: "Silent", touch: "Write a file",
@@ -40,7 +57,28 @@ const STATES: Record<RunState, string> = {
 const active = (run: Run) => run.state === "starting" || run.state === "running";
 
 function toChunk(event: DaemonEvent): Chunk {
-  const payload = JSON.parse(event.payload_json) as { stream: string; text?: string; dropped_bytes?: number };
+  const payload = JSON.parse(event.payload_json) as {
+    stream: string; text?: string; dropped_bytes?: number; dropped_events?: number;
+    title?: string; status?: string; message?: string;
+  };
+  // Normalized agent events; kinds an older UI does not know fall through to plain output.
+  if (event.event_type === "run_tool_call") {
+    return { seq: event.seq, kind: "tool", text: `\n[tool] ${payload.title ?? "tool"} (${payload.status ?? "?"})\n` };
+  }
+  if (event.event_type === "run_error") {
+    return { seq: event.seq, kind: "error", text: `\n[error] ${payload.message ?? "unknown error"}\n` };
+  }
+  if (event.event_type === PERMISSION_EVENT) {
+    const note = JSON.parse(event.payload_json) as PermissionEventPayload;
+    const text = note.decision === "mode"
+      ? `\n[permission mode: ${note.source.replace("mode:", "")}]\n`
+      : `\n[permission ${note.decision}] ${note.title}${note.paths.length ? ` (${note.paths.join(", ")})` : ""}${note.decision === "pending" ? "" : ` by ${note.source}`}\n`;
+    return { seq: event.seq, kind: "perm", text };
+  }
+  if (event.event_type === "run_events_truncated") {
+    const text = `\n[limit reached: ${payload.dropped_events} tool or error events were not stored]\n`;
+    return { seq: event.seq, kind: "note", text };
+  }
   if (event.event_type === "run_output_truncated") {
     const text = `\n[limit reached: ${payload.dropped_bytes} bytes of ${payload.stream} were not stored]\n`;
     return { seq: event.seq, kind: "note", text };
@@ -55,6 +93,15 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   const [choice, setChoice] = useState(0);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectChoice, setProjectChoice] = useState("");
+  const [runtime, setRuntime] = useState<"fake" | "opencode">("fake");
+  const [prompt, setPrompt] = useState("");
+  const [mode, setMode] = useState<PermissionMode>("supervised");
+  const [model, setModel] = useState("");
+  const [pending, setPending] = useState<{ runId: number; at: number; items: PendingPermission[] }>({ runId: 0, at: 0, items: [] });
+  const [now, setNow] = useState(() => Date.now());
+  const [answering, setAnswering] = useState(false);
+  const [permError, setPermError] = useState("");
+  const agentRuns = useRef(new Set<number>());
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(false);
   const [error, setError] = useState("");
@@ -91,8 +138,28 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
       cursor.current.seq = after;
       setOutput((current) => ({ id, chunks: [...current.chunks, ...fresh] }));
     }
+    // Permission requests only exist while the run is active; a failure here is not "offline".
+    const chosen = next.find((run) => run.id === id);
+    if (chosen && active(chosen)) {
+      const items = await listPendingPermissions(id).catch(() => [] as PendingPermission[]);
+      setPending({ runId: id, at: Date.now(), items });
+    } else {
+      setPending((current) => (current.items.length === 0 ? current : { runId: id, at: Date.now(), items: [] }));
+    }
     return next.some(active) || fresh.length > 0;
   }, [selected]);
+
+  useEffect(() => {
+    invoke<string>("opencode_model").then(setModel).catch(() => setModel("unknown"));
+  }, []);
+
+  // The countdown only ticks while something waits for the human.
+  const waiting = pending.items.length > 0;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [waiting]);
 
   // Polls only while the window exists and is visible; closing the window ends the process.
   useEffect(() => {
@@ -134,11 +201,25 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
     if (element && pinned.current) element.scrollTop = element.scrollHeight;
   }, [output]);
 
+  const decide = async (item: PendingPermission, allow: boolean) => {
+    setAnswering(true);
+    setPermError("");
+    try {
+      await answerPermission(pending.runId, item.request_id, allow, true);
+      setPending((current) => ({ ...current, items: current.items.filter((other) => other.request_id !== item.request_id) }));
+    } catch (failure) {
+      const text = String(failure);
+      setPermError(/NotFound|Conflict/.test(text) ? "That request is no longer waiting (it was answered or timed out)." : readable(text));
+    }
+    setAnswering(false);
+  };
+
   const act = async (work: () => Promise<Run>) => {
     setBusy(true);
     setError("");
     try {
       const run = await work();
+      if (runtime === "opencode") agentRuns.current.add(run.id);
       setRuns((current) => [run, ...current.filter((other) => other.id !== run.id)].sort((a, b) => b.id - a.id));
       setSelected(run.id);
     } catch (failure) {
@@ -153,7 +234,14 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   const refreshProjects = async () => setProjects(await invoke<Project[]>("list_projects"));
   // A removed project falls back to "No project".
   const projectId = projects.some((project) => String(project.id) === projectChoice) ? Number(projectChoice) : null;
-  const missingProject = Boolean(SCENARIOS[choice].needsProject) && projectId === null;
+  const agent = runtime === "opencode";
+  const missingProject = (agent || Boolean(SCENARIOS[choice].needsProject)) && projectId === null;
+  const bytes = promptBytes(prompt);
+  const promptProblem = !agent ? "" : prompt.trim() === "" ? "Write a prompt for the agent." : bytes > MAX_PROMPT_BYTES ? `The prompt is ${bytes} bytes; the limit is ${MAX_PROMPT_BYTES} bytes (64 KiB).` : "";
+  const startRun = () => invoke<Run>("start_run", agent
+    ? { scenario: AGENT_SCENARIO, projectId, prompt, runtime: "opencode", permissionMode: mode }
+    : { scenario: SCENARIOS[choice].scenario, projectId });
+  const seconds = (item: PendingPermission) => Math.max(0, Math.ceil((item.expires_in_ms - Math.max(0, now - pending.at)) / 1000));
   const runProject = current?.project_id == null ? undefined : projects.find((project) => project.id === current.project_id);
 
   return (
@@ -166,10 +254,19 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
           <h2 id="runs-title">Runs</h2>
         </div>
         <div className="run-controls">
-          <label htmlFor="scenario">Scenario</label>
-          <select id="scenario" value={choice} onChange={(event) => setChoice(Number(event.target.value))}>
-            {SCENARIOS.map((item, index) => <option key={item.label} value={index}>{item.label}</option>)}
+          <label htmlFor="runtime">Runtime</label>
+          <select id="runtime" value={runtime} onChange={(event) => setRuntime(event.target.value as "fake" | "opencode")}>
+            <option value="fake">Test agent (fake)</option>
+            <option value="opencode">OpenCode (real agent)</option>
           </select>
+          {!agent && (
+            <>
+              <label htmlFor="scenario">Scenario</label>
+              <select id="scenario" value={choice} onChange={(event) => setChoice(Number(event.target.value))}>
+                {SCENARIOS.map((item, index) => <option key={item.label} value={index}>{item.label}</option>)}
+              </select>
+            </>
+          )}
           <label htmlFor="project">Project</label>
           <select id="project" value={projectId ?? ""} onChange={(event) => setProjectChoice(event.target.value)}>
             <option value="">No project</option>
@@ -178,17 +275,53 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
           <button
             type="button"
             className="refresh-button primary-button"
-            disabled={busy || !online || hasActive || missingProject}
+            disabled={busy || !online || hasActive || missingProject || promptProblem !== ""}
             aria-describedby={missingProject ? "start-hint" : undefined}
             title={hasActive ? "Only one run at a time" : undefined}
-            onClick={() => void act(() => invoke<Run>("start_run", { scenario: SCENARIOS[choice].scenario, projectId }))}
+            onClick={() => void act(startRun)}
           >
             Start
           </button>
         </div>
       </div>
 
-      {missingProject && <p id="start-hint" className="run-hint">This scenario writes into a project. Choose a project first.</p>}
+      {agent && (
+        <div className="agent-form">
+          <label htmlFor="prompt">Prompt</label>
+          <textarea
+            id="prompt"
+            rows={4}
+            value={prompt}
+            required
+            aria-invalid={promptProblem !== "" && prompt !== ""}
+            aria-describedby="prompt-hint"
+            onChange={(event) => setPrompt(event.target.value)}
+            placeholder="What should the agent do in the project's worktree?"
+          />
+          <p id="prompt-hint" className="run-hint">
+            {promptProblem || "Required. Up to 64 KiB."} {bytes} / {MAX_PROMPT_BYTES} bytes.
+          </p>
+          <div className="agent-row">
+            <label htmlFor="permission-mode">Permissions</label>
+            <select id="permission-mode" value={mode} aria-describedby="mode-help" onChange={(event) => setMode(event.target.value as PermissionMode)}>
+              {MODES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+            </select>
+            <label htmlFor="model">Model</label>
+            <input id="model" className="path-input model-input" value={model} readOnly />
+          </div>
+          {mode === "full_access" ? (
+            <p id="mode-help" className="run-warning" role="note">
+              Warning: full access allows every request without asking. A worktree is not a sandbox: the agent can read or change anything your user account can. Do not use it with untrusted prompts or repositories.
+            </p>
+          ) : (
+            <p id="mode-help" className="run-hint">
+              {MODES.find((item) => item.value === mode)?.help} A worktree is not a sandbox, and the agent edits inside its folder without asking.
+            </p>
+          )}
+        </div>
+      )}
+
+      {missingProject && <p id="start-hint" className="run-hint">{agent ? "The agent works in a project's worktree." : "This scenario writes into a project."} Choose a project first.</p>}
 
       {error && <p className="run-error" role="alert">{error}</p>}
 
@@ -209,7 +342,7 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
                   onClick={() => setSelected(run.id)}
                 >
                   <span>#{run.id}</span>
-                  <span className="run-name">{NAMES[run.scenario.name] ?? run.scenario.name}</span>
+                  <span className="run-name">{agentRuns.current.has(run.id) ? "OpenCode" : (NAMES[run.scenario.name] ?? run.scenario.name)}</span>
                   <span className={`badge badge--${run.state}`}>{STATES[run.state]}</span>
                 </button>
               </li>
@@ -244,6 +377,38 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
                 {current.worktree_path && (<><dt>Worktree</dt><dd>{current.worktree_path}</dd></>)}
               </dl>
             )}
+            {pending.runId === current.id && pending.items.length > 0 && (
+              <section className="permissions" aria-labelledby="perm-title">
+                <h3 id="perm-title">
+                  <span className="waiting-badge">Waiting for you</span>{" "}
+                  {pending.items.length} permission {pending.items.length === 1 ? "request" : "requests"}
+                </h3>
+                <p className="sr-only" role="alert">
+                  The agent is waiting for you: {pending.items.length} permission {pending.items.length === 1 ? "request" : "requests"} pending.
+                </p>
+                <ul>
+                  {pending.items.map((item) => (
+                    <li key={item.request_id} className="permission">
+                      <div className="permission-info">
+                        <strong>{item.title}</strong>
+                        <span className="permission-kind">kind: {item.kind}</span>
+                        {item.paths.length > 0 && <span className="permission-paths">{item.paths.join(", ")}</span>}
+                        <span className="permission-timer">Denied automatically in {seconds(item)} s</span>
+                      </div>
+                      <div className="permission-actions">
+                        <button type="button" className="refresh-button primary-button" disabled={answering} onClick={() => void decide(item, true)}>
+                          Allow once
+                        </button>
+                        <button type="button" className="refresh-button danger-button" disabled={answering} onClick={() => void decide(item, false)}>
+                          Deny
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {permError && <p className="run-error" role="alert">{permError}</p>}
             <pre
               ref={log}
               className="log"

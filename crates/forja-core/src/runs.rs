@@ -19,6 +19,13 @@ pub const RECOVERED_REASON: &str = "daemon exited before recording the outcome; 
 pub const OUTPUT_EVENT: &str = "run_output";
 /// Journal event recording how many bytes of a stream were drained but not stored.
 pub const OUTPUT_TRUNCATED_EVENT: &str = "run_output_truncated";
+/// Normalized agent events. Agent messages stay `run_output`; the rest is below.
+pub const TOOL_CALL_EVENT: &str = "run_tool_call";
+pub const ERROR_EVENT: &str = "run_error";
+/// A tool call that needed a permission decision, and how it was decided.
+pub const PERMISSION_EVENT: &str = "run_permission";
+/// How many structured events were dropped after the per-run budget.
+pub const EVENTS_TRUNCATED_EVENT: &str = "run_events_truncated";
 const MAX_STREAM_LINES: u64 = 100_000;
 const MAX_FLOOD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SILENT_MS: u64 = 60_000;
@@ -326,7 +333,7 @@ pub(crate) fn output(
     let mut statement = connection
         .prepare(
             "SELECT seq, event_type, payload_json, created_at FROM events
-             WHERE seq > ?1 AND event_type IN (?2, ?3)
+             WHERE seq > ?1 AND event_type IN (?2, ?3, ?6, ?7, ?8, ?9)
                  AND json_extract(payload_json, '$.run_id') = ?4
              ORDER BY seq LIMIT ?5",
         )
@@ -338,7 +345,11 @@ pub(crate) fn output(
                 OUTPUT_EVENT,
                 OUTPUT_TRUNCATED_EVENT,
                 to_sql(id)?,
-                limit as i64
+                limit as i64,
+                TOOL_CALL_EVENT,
+                ERROR_EVENT,
+                EVENTS_TRUNCATED_EVENT,
+                PERMISSION_EVENT
             ],
             row_to_event,
         )
@@ -473,6 +484,74 @@ mod tests {
             assert_eq!(bad.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
         }
         assert!(Scenario::Crash { code: 255 }.validate().is_ok());
+    }
+
+    #[test]
+    fn run_output_lists_messages_tool_calls_and_errors_of_one_run_in_order() {
+        let connection = database();
+        let add = |kind: &str, payload: &str| {
+            connection
+                .execute(
+                    "INSERT INTO events (event_type, payload_json, created_at) VALUES (?1, ?2, 1)",
+                    params![kind, payload],
+                )
+                .unwrap();
+        };
+        add(
+            OUTPUT_EVENT,
+            r#"{"run_id":1,"stream":"stdout","text":"hi"}"#,
+        );
+        add(
+            TOOL_CALL_EVENT,
+            r#"{"run_id":1,"title":"Write","status":"pending","input":"{}"}"#,
+        );
+        add(
+            OUTPUT_EVENT,
+            r#"{"run_id":2,"stream":"stdout","text":"other run"}"#,
+        );
+        add("run_state", r#"{"run_id":1,"state":"running"}"#);
+        add(ERROR_EVENT, r#"{"run_id":1,"message":"boom"}"#);
+        add(
+            EVENTS_TRUNCATED_EVENT,
+            r#"{"run_id":1,"dropped_events":3,"dropped_bytes":9}"#,
+        );
+        let kinds = |after, limit| {
+            output(&connection, 1, after, limit)
+                .unwrap()
+                .into_iter()
+                .map(|event| (event.seq, event.event_type))
+                .collect::<Vec<_>>()
+        };
+        let all = kinds(0, 10);
+        assert_eq!(
+            all.iter()
+                .map(|(_, kind)| kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                OUTPUT_EVENT,
+                TOOL_CALL_EVENT,
+                ERROR_EVENT,
+                EVENTS_TRUNCATED_EVENT
+            ]
+        );
+        // Paging by cursor continues exactly where it stopped.
+        assert_eq!(kinds(all[1].0, 10), all[2..]);
+        assert_eq!(kinds(0, 2), all[..2]);
+    }
+
+    #[test]
+    fn run_output_includes_permission_events_of_that_run_only() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate(&mut connection).unwrap();
+        for (run, kind) in [(1, PERMISSION_EVENT), (2, PERMISSION_EVENT)] {
+            connection
+                .execute(
+                    "INSERT INTO events (event_type, payload_json, created_at) VALUES (?1, ?2, 1)",
+                    params![kind, format!(r#"{{"run_id":{run},"decision":"pending"}}"#)],
+                )
+                .unwrap();
+        }
+        assert_eq!(output(&connection, 1, 0, 10).unwrap().len(), 1);
     }
 
     #[test]

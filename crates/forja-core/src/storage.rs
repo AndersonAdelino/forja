@@ -700,6 +700,44 @@ mod tests {
     }
 
     #[test]
+    fn a_v4_database_keeps_its_data_and_takes_the_normalized_event_kinds_without_migrating() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        migrate(&mut connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO runs (state, scenario_json, created_at, updated_at)
+                     VALUES ('succeeded', '{\"name\":\"hang\"}', 1, 1);
+                 INSERT INTO events (event_type, payload_json, created_at)
+                     VALUES ('run_output', '{\"run_id\":1,\"stream\":\"stdout\",\"text\":\"old\"}', 1);",
+            )
+            .unwrap();
+
+        // Re-opening a v4 database is a no-op: same version, data intact.
+        migrate(&mut connection).unwrap();
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        connection
+            .execute(
+                "INSERT INTO events (event_type, payload_json, created_at)
+                 VALUES ('run_tool_call', '{\"run_id\":1,\"title\":\"t\",\"status\":\"completed\",\"input\":\"\"}', 2)",
+                [],
+            )
+            .unwrap();
+        let events = crate::runs::output(&connection, 1, 0, 10).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            ["run_output", "run_tool_call"]
+        );
+        assert!(events[0].payload_json.contains("old"));
+    }
+
+    #[test]
     fn store_survives_restart_paginates_replay_and_backs_up() {
         let directory = TestDirectory::new();
         let runtime = tokio::runtime::Builder::new_current_thread()

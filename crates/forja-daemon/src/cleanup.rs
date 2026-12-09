@@ -1,7 +1,7 @@
 //! Removes a run's git worktree when the run ends (FOR-22) and sweeps leftovers at startup
 //! (FOR-23). One idempotent function serves both.
 //!
-//! The branch `forja/run-<id>` is deleted together with the worktree: v0.0.3 agents have no way
+//! The branch `forja/run-<id>` is deleted together with the worktree: agents (v0.0.4 included) have no way
 //! to publish their commits, so nothing on that branch is preserved.
 //!
 //! Nothing outside `AppPaths::worktrees_dir()` is ever deleted: the path must be exactly
