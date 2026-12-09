@@ -2,6 +2,7 @@
 
 pub mod paths;
 mod projects;
+pub mod roles;
 mod runs;
 mod storage;
 
