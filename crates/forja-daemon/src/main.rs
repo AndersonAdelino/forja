@@ -1,3 +1,4 @@
+mod git;
 mod instance;
 mod ipc;
 mod job;
