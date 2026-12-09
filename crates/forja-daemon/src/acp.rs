@@ -206,12 +206,15 @@ impl Runtime for AcpRuntime {
         };
         let waiter = {
             let (job, cancel_at) = (job.clone(), cancel_at.clone());
-            let grace = self.limits.grace;
+            let Limits { grace, max, .. } = self.limits;
+            // Past the driver's own overall deadline: only a driver stuck outside its loop.
+            let overdue_at = Instant::now() + max + grace;
             thread::Builder::new()
                 .name("forja-acp-wait".to_owned())
                 .spawn(move || {
-                    let (status, forced) =
-                        wait_for_exit(&mut child, &job, &driver, &cancel_at, &kill_now, grace);
+                    let (status, forced, overdue) = wait_for_exit(
+                        &mut child, &job, &driver, &cancel_at, &kill_now, grace, overdue_at,
+                    );
                     let stopped = cancel_at.lock().is_ok_and(|at| at.is_some());
                     let leftover = count_leftover(&job);
                     // Also closes pipes inherited by descendants, so the readers finish.
@@ -223,6 +226,15 @@ impl Runtime for AcpRuntime {
                     let outcome = driver
                         .join()
                         .unwrap_or_else(|_| Outcome::Failed("the ACP driver panicked".to_owned()));
+                    // The driver's own message would only be the broken pipe the kill caused.
+                    let outcome = if overdue {
+                        Outcome::Failed(format!(
+                            "agent run timeout: still running after {} s",
+                            max.as_secs()
+                        ))
+                    } else {
+                        outcome
+                    };
                     let tail = tail.lock().map(|tail| tail.redacted()).unwrap_or_default();
                     let end = end_of(status, outcome, leftover, stopped, forced, &tail);
                     let _ = events.send(Event::End(end));
@@ -241,8 +253,9 @@ impl Runtime for AcpRuntime {
 }
 
 /// Waits for the agent to exit. The tree is killed (the flag says so) when the driver gave
-/// up on the run, when the cancel grace ran out, or when a process outstays [`EXIT_GRACE`]
-/// after the driver finished (stdin closed).
+/// up on the run, when the cancel grace ran out, when a process outstays [`EXIT_GRACE`]
+/// after the driver finished (stdin closed), or when the driver is still busy at `overdue_at`
+/// (it can block writing to an agent that stopped reading; the second flag says so).
 fn wait_for_exit(
     child: &mut std::process::Child,
     job: &Job,
@@ -250,15 +263,22 @@ fn wait_for_exit(
     cancel_at: &Mutex<Option<Instant>>,
     kill_now: &AtomicBool,
     grace: Duration,
-) -> (io::Result<ExitStatus>, bool) {
+    overdue_at: Instant,
+) -> (io::Result<ExitStatus>, bool, bool) {
     let mut done_at: Option<Instant> = None;
     let mut gave_up_at: Option<Instant> = None;
     let mut forced = false;
+    let mut overdue = false;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return (Ok(status), forced),
+            Ok(Some(status)) => return (Ok(status), forced, overdue),
             Ok(None) => {}
-            Err(error) => return (Err(error), forced),
+            Err(error) => return (Err(error), forced, overdue),
+        }
+        if !forced && !driver.is_finished() && Instant::now() >= overdue_at {
+            overdue = true;
+            forced = true;
+            job.terminate();
         }
         let grace_over = cancel_at
             .lock()
@@ -805,9 +825,11 @@ fn note(id: &str, ask: &Ask, decision: &'static str, source: &str) -> Permission
     }
 }
 
+/// The agent's error text ends up in the run's reason, which is stored and shown unmasked.
 fn failure(method: &str, error: &Value) -> String {
     let message = error["message"].as_str().unwrap_or("unknown error");
-    format!("{method} failed: {}", cap(message, MAX_TOOL_BYTES))
+    let message = crate::output::redact(&cap(message, MAX_TOOL_BYTES));
+    format!("{method} failed: {message}")
 }
 
 fn cap(text: &str, max: usize) -> String {
@@ -1185,6 +1207,10 @@ mod tests {
                 .any(|e| matches!(e, Event::Error(m) if m.contains("boom")))
         );
         assert_eq!(end(&seen).reason, EndReason::Failed);
+        // The agent's error text becomes the run's reason, which is shown and stored as is.
+        let detail = end(&seen).detail.clone().unwrap_or_default();
+        assert!(detail.contains("boom"), "{detail}");
+        assert!(!detail.contains("promptfailsecret"), "{detail}");
     }
 
     #[test]
@@ -1246,6 +1272,31 @@ mod tests {
         };
         let detail = failed_detail("chatty", limits);
         assert!(detail.contains("agent run timeout"), "{detail}");
+    }
+
+    #[test]
+    fn an_agent_that_stops_reading_still_hits_the_overall_timeout() {
+        // The prompt is far larger than the pipe buffer: the driver blocks in the write.
+        let runtime = AcpRuntime {
+            mode: Mode::Supervised,
+            model: "test/model".to_owned(),
+            limits: Limits {
+                max: secs(2),
+                ..Limits::default()
+            },
+            // 64 KiB that JSON escaping doubles.
+            prompt: Some("\"".repeat(64 * 1024)),
+        };
+        let started = Instant::now();
+        let (session, events) = runtime.start(spec("deaf")).unwrap();
+        let seen = drain(&events);
+        session.shutdown();
+        assert!(session.process_ids().unwrap_or_default().is_empty());
+        let end = end(&seen);
+        assert_eq!(end.reason, EndReason::Failed, "{end:?}");
+        let detail = end.detail.clone().unwrap_or_default();
+        assert!(detail.contains("agent run timeout"), "{detail}");
+        assert!(started.elapsed() < secs(15));
     }
 
     #[test]

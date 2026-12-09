@@ -130,8 +130,9 @@ impl Ask {
 
 /// Strings under path-like keys, at any depth up to 4. A non-string path value is unprovable.
 fn collect_paths(value: &Value, depth: u8, named: bool, out: &mut Vec<String>, bad: &mut bool) {
+    // Whatever is left unexamined proves nothing, even if deduplication later shrinks `out`.
     if depth > 4 || out.len() > MAX_PROOF_PATHS {
-        *bad |= depth > 4;
+        *bad = true;
         return;
     }
     match value {
@@ -228,7 +229,16 @@ pub(crate) fn inside(worktree: &Path, raw: &str) -> bool {
     } else {
         base.join(path)
     };
-    resolve(&absolute).is_ok_and(|resolved| ensure_inside(&base, &resolved).is_ok())
+    // `.git` is the worktree's link to the user's repository, not the agent's work: rewriting
+    // it points later git commands at the user's checkout. Checked after resolution, so an 8.3
+    // alias of an existing `.git` is caught too.
+    resolve(&absolute).is_ok_and(|resolved| {
+        ensure_inside(&base, &resolved).is_ok()
+            && !resolved
+                .components()
+                .skip(base.components().count())
+                .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    })
 }
 
 fn plain_name(name: &str) -> bool {
@@ -690,6 +700,10 @@ mod tests {
         let many: Vec<String> = (0..70).map(|n| format!("f{n}.txt")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert_eq!(verdict(Mode::AutoEdits, &wt, &edit(&many)), Verdict::Ask);
+        // Repeated inside paths must not hide an outside one that was never examined.
+        let mut padded = edit(&["src\\a.txt"; MAX_PROOF_PATHS + 1]);
+        padded["toolCall"]["rawInput"] = json!({"path": "..\\outside\\x.txt"});
+        assert_eq!(verdict(Mode::AutoEdits, &wt, &padded), Verdict::Ask);
     }
 
     #[test]
@@ -709,6 +723,20 @@ mod tests {
         }
         assert!(!inside(&wt, &link.join("x.txt").to_string_lossy()));
         assert!(inside(&wt, "src\\a.txt"));
+    }
+
+    #[test]
+    fn the_worktrees_git_link_is_never_an_auto_edit() {
+        let t = Tmp::new();
+        let wt = t.wt();
+        fs::write(wt.join(".git"), "gitdir: elsewhere\n").unwrap();
+        for path in [".git", ".GIT", "src\\.git", ".git\\hooks\\pre-commit"] {
+            assert!(!inside(&wt, path), "{path}");
+        }
+        let absolute = wt.join(".git").to_string_lossy().into_owned();
+        assert!(!inside(&wt, &absolute));
+        assert!(inside(&wt, ".github\\workflows\\ci.yml"));
+        assert!(inside(&wt, ".gitignore"));
     }
 
     #[test]
