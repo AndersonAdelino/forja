@@ -130,8 +130,9 @@ impl Ask {
 
 /// Strings under path-like keys, at any depth up to 4. A non-string path value is unprovable.
 fn collect_paths(value: &Value, depth: u8, named: bool, out: &mut Vec<String>, bad: &mut bool) {
+    // Whatever is left unexamined proves nothing, even if deduplication later shrinks `out`.
     if depth > 4 || out.len() > MAX_PROOF_PATHS {
-        *bad |= depth > 4;
+        *bad = true;
         return;
     }
     match value {
@@ -690,6 +691,10 @@ mod tests {
         let many: Vec<String> = (0..70).map(|n| format!("f{n}.txt")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert_eq!(verdict(Mode::AutoEdits, &wt, &edit(&many)), Verdict::Ask);
+        // Repeated inside paths must not hide an outside one that was never examined.
+        let mut padded = edit(&["src\\a.txt"; MAX_PROOF_PATHS + 1]);
+        padded["toolCall"]["rawInput"] = json!({"path": "..\\outside\\x.txt"});
+        assert_eq!(verdict(Mode::AutoEdits, &wt, &padded), Verdict::Ask);
     }
 
     #[test]
