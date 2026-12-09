@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { DaemonEvent } from "./App";
+import Projects, { readable, type Project } from "./Projects";
 
 type RunState = "starting" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -12,20 +13,24 @@ type Run = {
   reason: string | null;
   created_at: number;
   updated_at: number;
+  project_id: number | null;
+  branch: string | null;
+  worktree_path: string | null;
 };
 
 type Chunk = { seq: number; kind: "stdout" | "stderr" | "note"; text: string };
 
-const SCENARIOS = [
+const SCENARIOS: { label: string; scenario: { name: string; [key: string]: unknown }; needsProject?: boolean }[] = [
   { label: "Print 200 lines", scenario: { name: "stream", lines: 200 } },
   { label: "Keep running (to cancel)", scenario: { name: "hang" } },
   { label: "Tree of 4 processes", scenario: { name: "tree", depth: 3 } },
   { label: "Fail on purpose", scenario: { name: "crash", code: 1 } },
   { label: "Large output (4 MiB)", scenario: { name: "flood", bytes: 4_194_304 } },
+  { label: "Write a file (needs a project)", scenario: { name: "touch" }, needsProject: true },
 ];
 
 const NAMES: Record<string, string> = {
-  stream: "Lines", hang: "Long running", tree: "Process tree", crash: "Crash", flood: "Large output", silent: "Silent",
+  stream: "Lines", hang: "Long running", tree: "Process tree", crash: "Crash", flood: "Large output", silent: "Silent", touch: "Write a file",
 };
 
 const STATES: Record<RunState, string> = {
@@ -48,6 +53,8 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   const [selected, setSelected] = useState<number | null>(null);
   const [output, setOutput] = useState<{ id: number | null; chunks: Chunk[] }>({ id: null, chunks: [] });
   const [choice, setChoice] = useState(0);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectChoice, setProjectChoice] = useState("");
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(false);
   const [error, setError] = useState("");
@@ -61,6 +68,7 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
     // The state is read before the output: a finished run has all of its output journaled.
     const next = await invoke<Run[]>("list_runs");
     setRuns(next);
+    setProjects(await invoke<Project[]>("list_projects"));
     const id = selected ?? next[0]?.id ?? null;
     if (id === null) return false;
     if (cursor.current.id !== id) {
@@ -135,15 +143,22 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
       setSelected(run.id);
     } catch (failure) {
       const text = String(failure);
-      setError(text.startsWith("Conflict") ? "A run is already active. Cancel it or wait for it to finish." : text);
+      setError(text.startsWith("Conflict") ? "A run is already active. Cancel it or wait for it to finish." : readable(text));
     }
     setBusy(false);
   };
 
   const current = runs.find((run) => run.id === (selected ?? runs[0]?.id));
   const hasActive = runs.some(active);
+  const refreshProjects = async () => setProjects(await invoke<Project[]>("list_projects"));
+  // A removed project falls back to "No project".
+  const projectId = projects.some((project) => String(project.id) === projectChoice) ? Number(projectChoice) : null;
+  const missingProject = Boolean(SCENARIOS[choice].needsProject) && projectId === null;
+  const runProject = current?.project_id == null ? undefined : projects.find((project) => project.id === current.project_id);
 
   return (
+    <>
+    <Projects projects={projects} online={online} onChange={refreshProjects} />
     <section className="runs" aria-labelledby="runs-title">
       <div className="section-heading">
         <div>
@@ -155,17 +170,25 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
           <select id="scenario" value={choice} onChange={(event) => setChoice(Number(event.target.value))}>
             {SCENARIOS.map((item, index) => <option key={item.label} value={index}>{item.label}</option>)}
           </select>
+          <label htmlFor="project">Project</label>
+          <select id="project" value={projectId ?? ""} onChange={(event) => setProjectChoice(event.target.value)}>
+            <option value="">No project</option>
+            {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+          </select>
           <button
             type="button"
             className="refresh-button primary-button"
-            disabled={busy || !online || hasActive}
+            disabled={busy || !online || hasActive || missingProject}
+            aria-describedby={missingProject ? "start-hint" : undefined}
             title={hasActive ? "Only one run at a time" : undefined}
-            onClick={() => void act(() => invoke<Run>("start_run", { scenario: SCENARIOS[choice].scenario }))}
+            onClick={() => void act(() => invoke<Run>("start_run", { scenario: SCENARIOS[choice].scenario, projectId }))}
           >
             Start
           </button>
         </div>
       </div>
+
+      {missingProject && <p id="start-hint" className="run-hint">This scenario writes into a project. Choose a project first.</p>}
 
       {error && <p className="run-error" role="alert">{error}</p>}
 
@@ -211,6 +234,16 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
                 </button>
               )}
             </div>
+            {current.project_id === null ? (
+              <p className="run-meta">This run used no project (it ran in the daemon's own directory).</p>
+            ) : (
+              <dl className="run-meta">
+                <dt>Project</dt>
+                <dd>{runProject?.name ?? `#${current.project_id} (removed)`}</dd>
+                {current.branch && (<><dt>Branch</dt><dd>{current.branch}</dd></>)}
+                {current.worktree_path && (<><dt>Worktree</dt><dd>{current.worktree_path}</dd></>)}
+              </dl>
+            )}
             <pre
               ref={log}
               className="log"
@@ -229,5 +262,6 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
         </div>
       )}
     </section>
+    </>
   );
 }

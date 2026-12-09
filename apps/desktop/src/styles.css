@@ -156,6 +156,21 @@ h1 {
 .run-controls select:focus-visible, .run-item:focus-visible, .log:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .primary-button { border-color: var(--accent); color: var(--bg); background: var(--accent); font-weight: 700; }
 .refresh-button.primary-button:hover:not(:disabled) { color: var(--bg); filter: brightness(1.1); }
+.projects { margin-bottom: 38px; }
+.path-input { width: 280px; padding: 7px 10px; border: 1px solid var(--line); color: var(--text); background: var(--panel); font-family: var(--mono); font-size: 11px; }
+.path-input:focus-visible, .run-controls select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); background: #191916a8; }
+.project-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.project-row:last-child { border-bottom: 0; }
+.project-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 13px; }
+.project-path { color: var(--muted); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
+.project-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 12px; }
+.danger-button { border-color: var(--bad); color: var(--bad); }
+.run-hint { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+.run-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; margin: 0; padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+p.run-meta { display: block; }
+.run-meta dt { font-family: var(--mono); font-size: 10px; }
+.run-meta dd { margin: 0; color: var(--text); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .run-error { margin: 0 0 12px; padding: 10px 14px; border-left: 2px solid var(--bad); font-size: 12px; background: var(--panel); }
 .run-grid { display: grid; grid-template-columns: 260px minmax(0, 1fr); border: 1px solid var(--line); background: #191916a8; }
 .run-list { margin: 0; padding: 0; max-height: 340px; overflow: auto; list-style: none; border-right: 1px solid var(--line); }

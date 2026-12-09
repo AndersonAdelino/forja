@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
 const option = (name) => {
@@ -34,6 +34,15 @@ async function until(what, probe, timeout = 20_000) {
     await sleep(100);
   }
 }
+
+// A throwaway repository for the project steps; removed in `finally`.
+const repo = mkdtempSync(join(tmpdir(), "forja-project-smoke-"));
+const git = (...args) => {
+  const done = spawnSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", ...args], { cwd: repo, encoding: "utf8" });
+  assert.equal(done.status, 0, done.stderr);
+};
+git("init", "-q");
+git("commit", "-q", "--allow-empty", "-m", "initial");
 
 const ui = spawn(join(release, "forja.exe"), { env, stdio: "ignore" });
 let daemon;
@@ -76,6 +85,19 @@ try {
     })()`);
     await click("Start");
   };
+  const choose = (selector, label) =>
+    evaluate(`(() => {
+      const select = document.querySelector(${JSON.stringify(selector)});
+      const index = [...select.options].findIndex((option) => option.text === ${JSON.stringify(label)});
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, select.options[index].value);
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  const type = (selector, value) =>
+    evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(selector)});
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
   dump = () => evaluate(`location.href + " " + document.readyState + " " + document.documentElement?.outerHTML.slice(0, 2500)`);
   const checks = [];
   const passed = (name) => checks.push(name);
@@ -101,6 +123,29 @@ try {
   await shows(".run-summary", "Succeeded");
   await shows(".log-note", "limit reached");
   passed("truncation is visible");
+
+  // Projects: a bad path is explained, a good one is listed, a run in it shows its branch.
+  await type("#project-path", join(repo, "missing"));
+  await click("Add project");
+  await shows(".run-error", "cannot be used");
+  await type("#project-path", repo);
+  await click("Add project");
+  await shows(".project-list", basename(repo));
+  await choose("#scenario", "Write a file (needs a project)");
+  await choose("#project", "No project");
+  await shows("#start-hint", "Choose a project");
+  assert(await evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Start").disabled`));
+  await choose("#project", basename(repo));
+  await click("Start");
+  await shows(".run-summary", "Succeeded");
+  await shows(".run-meta", "forja/run-");
+  await shows(".run-meta", basename(repo));
+  passed("project added, run shows branch and worktree");
+  await click("Remove");
+  await shows(".project-confirm", "Files on disk are not deleted");
+  await click("Remove");
+  await shows(".empty-state", "No projects yet");
+  passed("project removed after confirmation");
 
   if (option("--screenshot")) {
     await start("Tree of 4 processes");
@@ -137,6 +182,11 @@ try {
   forjad("stop");
   daemon?.kill();
   await sleep(1000);
+  try {
+    rmSync(repo, { recursive: true, force: true });
+  } catch {
+    console.error(`left behind: ${repo}`);
+  }
   try {
     rmSync(data, { recursive: true, force: true });
   } catch {
