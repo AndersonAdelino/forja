@@ -260,7 +260,9 @@ pub(crate) fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
     for (start, end) in masked {
+        // Overlapping ranges merge: the longer one must not be dropped.
         if start < done {
+            done = done.max(end);
             continue;
         }
         out.push_str(&text[done..start]);
@@ -310,6 +312,10 @@ mod tests {
             "{out}"
         );
         assert_eq!(redact("héllo wörld"), "héllo wörld");
+        // A token shape inside a longer secret value must not leave the rest in clear.
+        let out = redact("password=sk-abcdefghijklmnopqrstuvwx+tailofthesecret next");
+        assert!(!out.contains("tailofthesecret"), "{out}");
+        assert!(out.ends_with(" next"), "{out}");
     }
 
     #[test]
