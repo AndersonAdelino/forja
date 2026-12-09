@@ -817,7 +817,12 @@ async fn start_tree(client: &mut IpcClient) -> (Run, Vec<u32>) {
 }
 
 async fn cancel(client: &mut IpcClient, id: u64) -> Run {
-    match client.call(IpcCommand::CancelRun { id }).await.unwrap() {
+    let started = Instant::now();
+    match client
+        .call(IpcCommand::CancelRun { id })
+        .await
+        .unwrap_or_else(|error| panic!("CancelRun failed after {:?}: {error}", started.elapsed()))
+    {
         ResponseBody::Run(run) => run,
         other => panic!("unexpected cancel response: {other:?}"),
     }
@@ -2000,5 +2005,94 @@ async fn bad_permission_modes_are_refused_before_any_run_exists() {
     let (run, _) = acp.start_with(Some("full_access")).await;
     assert_eq!(run.id, 1, "refused starts must not consume a run");
     wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    acp.stop().await;
+}
+
+// ---- FOR-33: Intelligence benchmark ----
+
+/// First output event of a run: StartRun sent until the first journaled event is readable.
+async fn first_event_after_start(client: &mut IpcClient, command: IpcCommand) -> (Run, Duration) {
+    let started = Instant::now();
+    let ResponseBody::Run(run) = client.call(command).await.unwrap() else {
+        panic!("unexpected start response");
+    };
+    loop {
+        let ResponseBody::Replay { events } = client
+            .call(IpcCommand::RunOutput {
+                id: run.id,
+                after: 0,
+                limit: 1,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected output response");
+        };
+        if !events.is_empty() {
+            return (run, started.elapsed());
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "no output");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+async fn private_bytes(client: &mut IpcClient) -> u64 {
+    let ResponseBody::Diagnostics(metrics) = client.call(IpcCommand::GetDiagnostics).await.unwrap()
+    else {
+        panic!("unexpected diagnostics response");
+    };
+    metrics.private_bytes
+}
+
+/// Intelligence release measurements (FOR-33), fake ACP server, no LLM: daemon overhead only.
+/// `cargo test --release -p forja-daemon --test lifecycle intelligence_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn intelligence_benchmark() {
+    let mut acp = AcpDaemon::new("bench-intelligence", "ok", &[]).await;
+    eprintln!(
+        "daemon private bytes, idle: {}",
+        private_bytes(&mut acp.client).await
+    );
+    let project = acp.project;
+    let (mut fake, mut agent) = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        // Same project and worktree for both runtimes, so only the runtime differs.
+        let command = IpcCommand::StartRun {
+            scenario: Scenario::Stream { lines: 1 },
+            project_id: Some(project),
+            prompt: None,
+            runtime: None,
+            permission_mode: None,
+        };
+        let (run, took) = first_event_after_start(&mut acp.client, command).await;
+        fake.push(took);
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+        let command = IpcCommand::StartRun {
+            scenario: Scenario::Hang,
+            project_id: Some(project),
+            prompt: Some("do it".to_owned()),
+            runtime: Some("opencode".to_owned()),
+            permission_mode: None,
+        };
+        let (run, took) = first_event_after_start(&mut acp.client, command).await;
+        agent.push(took);
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    }
+    report("first event, fake runtime with worktree", fake);
+    report(
+        "first event, opencode runtime (fake ACP) with worktree",
+        agent,
+    );
+    acp.stop().await;
+
+    let mut acp = AcpDaemon::new("bench-intelligence-active", "waitcancel", &[]).await;
+    let (run, _) = acp.start().await;
+    thread::sleep(Duration::from_millis(500));
+    eprintln!(
+        "daemon private bytes with an active ACP run: {}",
+        private_bytes(&mut acp.client).await
+    );
+    cancel(&mut acp.client, run.id).await;
     acp.stop().await;
 }
