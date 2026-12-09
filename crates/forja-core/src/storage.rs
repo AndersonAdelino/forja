@@ -206,6 +206,10 @@ impl StoreHandle {
             .await
     }
 
+    pub async fn recover_runs(&self) -> io::Result<Option<Run>> {
+        self.with(runs::recover).await
+    }
+
     pub async fn transition_run(
         &self,
         id: u64,

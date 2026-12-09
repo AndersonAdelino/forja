@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forja_core::{
-    AppPaths, DaemonStatus, Event, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, Run, RunState, Scenario,
-    Store,
+    AppPaths, DaemonStatus, Event, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run,
+    RunState, Scenario, Store,
 };
 use forja_protocol::{
     Command as IpcCommand, ErrorCode, IpcClient, Request, ResponseBody, ResponsePayload,
@@ -322,21 +322,7 @@ async fn cancel_ends_the_whole_tree_and_is_idempotent() {
     wait_for_status(directory.path(), "running", Duration::from_secs(5));
     let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
 
-    let run = start(&mut client, Scenario::Tree { depth: 3 }).await;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let pids = loop {
-        let text = text_of(&journal(&mut client).await, run.id, "stdout");
-        let pids: Vec<u32> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("pid ")?.parse().ok())
-            .collect();
-        if pids.len() == 4 {
-            break pids;
-        }
-        assert!(Instant::now() < deadline, "tree never started: {text}");
-        thread::sleep(Duration::from_millis(25));
-    };
-    assert!(pids.iter().all(|pid| is_alive(*pid)), "{pids:?}");
+    let (run, pids) = start_tree(&mut client).await;
 
     let started = Instant::now();
     let cancelled = cancel(&mut client, run.id).await;
@@ -368,6 +354,65 @@ async fn cancel_ends_the_whole_tree_and_is_idempotent() {
             .success()
     );
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[tokio::test]
+async fn a_killed_daemon_leaves_no_agent_and_recovers_without_relaunching() {
+    let directory = TestDirectory::new("recovery");
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let (run, pids) = start_tree(&mut client).await;
+
+    drop((client, daemon)); // hard kill, no shutdown path runs
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pids.iter().any(|pid| is_alive(*pid)) {
+        assert!(Instant::now() < deadline, "agents survived: {pids:?}");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let ResponseBody::Runs { runs } = client
+        .call(IpcCommand::ListRuns { limit: 10 })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected list response");
+    };
+    assert_eq!(runs.len(), 1, "recovery must not create a run: {runs:?}");
+    assert_eq!((runs[0].id, runs[0].state), (run.id, RunState::Failed));
+    assert_eq!(runs[0].reason.as_deref(), Some(RECOVERED_REASON));
+
+    let next = start(&mut client, Scenario::Silent { ms: 1 }).await;
+    wait_for_state(&mut client, next.id, RunState::Succeeded).await;
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Starts a four-process tree and returns once every process has reported its pid.
+async fn start_tree(client: &mut IpcClient) -> (Run, Vec<u32>) {
+    let run = start(client, Scenario::Tree { depth: 3 }).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = text_of(&journal(client).await, run.id, "stdout");
+        let pids: Vec<u32> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("pid ")?.parse().ok())
+            .collect();
+        if pids.len() == 4 {
+            assert!(pids.iter().all(|pid| is_alive(*pid)), "{pids:?}");
+            return (run, pids);
+        }
+        assert!(Instant::now() < deadline, "tree never started: {text}");
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 async fn cancel(client: &mut IpcClient, id: u64) -> Run {

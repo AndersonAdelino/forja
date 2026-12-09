@@ -14,6 +14,7 @@ use crate::sanitize_log_message;
 use crate::storage::{sql_error, sqlite_u64, unix_timestamp};
 
 pub const MAX_LIST_RUNS: usize = 50;
+pub const RECOVERED_REASON: &str = "daemon exited before recording the outcome; not retried";
 /// Journal event carrying one chunk of agent output.
 pub const OUTPUT_EVENT: &str = "run_output";
 /// Journal event recording how many bytes of a stream were drained but not stored.
@@ -228,6 +229,28 @@ pub(crate) fn transition(
     let run = read(&transaction, id)?.ok_or_else(|| io::Error::other("run vanished"))?;
     transaction.commit().map_err(sql_error)?;
     Ok(run)
+}
+
+/// Closes the run a previous daemon left active. Call only at startup, as the single instance.
+///
+/// Nothing is relaunched: the agent may already have had effects. No process is killed by pid
+/// either, since pids are reused; the kill-on-close job ended the tree when the daemon died.
+pub(crate) fn recover(connection: &mut Connection) -> io::Result<Option<Run>> {
+    let orphan: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM runs WHERE state IN ('starting', 'running')",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let Some(id) = orphan else { return Ok(None) };
+    let id = u64::try_from(id).map_err(|_| io::Error::other("negative run id in SQLite"))?;
+    let update = RunUpdate {
+        reason: Some(RECOVERED_REASON.to_owned()),
+        ..RunUpdate::default()
+    };
+    transition(connection, id, RunState::Failed, update).map(Some)
 }
 
 pub(crate) fn get(connection: &Connection, id: u64) -> io::Result<Option<Run>> {
@@ -480,6 +503,23 @@ mod tests {
             get(&connection, run.id).unwrap().unwrap().state,
             RunState::Running
         );
+    }
+
+    #[test]
+    fn recovery_closes_an_orphan_once_and_frees_the_slot() {
+        let mut connection = database();
+        assert!(recover(&mut connection).unwrap().is_none());
+        for running in [false, true] {
+            let run = start(&mut connection, &silent()).unwrap();
+            if running {
+                let update = RunUpdate::default();
+                transition(&mut connection, run.id, RunState::Running, update).unwrap();
+            }
+            let recovered = recover(&mut connection).unwrap().unwrap();
+            assert_eq!((recovered.id, recovered.state), (run.id, RunState::Failed));
+            assert_eq!(recovered.reason.as_deref(), Some(RECOVERED_REASON));
+            assert!(recover(&mut connection).unwrap().is_none());
+        }
     }
 
     #[test]

@@ -157,6 +157,10 @@ async fn run_daemon() -> io::Result<ExitCode> {
         "daemon started; version={VERSION}; pid={}",
         std::process::id()
     ));
+    // Before serving IPC, so no client sees or collides with a run nobody is supervising.
+    if let Some(run) = store.handle().recover_runs().await? {
+        logger.info(&format!("recovered orphan run {}; marked failed", run.id));
+    }
 
     let raw_handle = guard.wait_handle();
     let mut shutdown_wait =

@@ -4,7 +4,8 @@ mod runs;
 mod storage;
 
 pub use runs::{
-    MAX_LIST_RUNS, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, Run, RunState, RunUpdate, Scenario,
+    MAX_LIST_RUNS, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run, RunState,
+    RunUpdate, Scenario,
 };
 pub use storage::{DaemonStatus, Event, StatusRecord, Store, StoreHandle};
 
