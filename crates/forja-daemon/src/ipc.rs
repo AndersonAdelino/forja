@@ -164,6 +164,42 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
+                    Command::AddProject { path, name } => {
+                        let result = store
+                            .add_project(path, name)
+                            .await
+                            .map(ResponseBody::Project);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::ListProjects { limit } => {
+                        let result = store
+                            .list_projects(limit as usize)
+                            .await
+                            .map(|projects| ResponseBody::Projects { projects });
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::RemoveProject { id } => {
+                        let result = store.remove_project(id).await.map(ResponseBody::Project);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Command::Shutdown => {
                         let response =
                             Response::success(request_id, ResponseBody::ShutdownAccepted);
@@ -179,7 +215,7 @@ pub(crate) async fn serve(
     }
 }
 
-/// Maps run errors to typed protocol errors; unexpected failures stay generic.
+/// Maps run and project errors to typed protocol errors; unexpected failures stay generic.
 fn run_response(request_id: String, result: io::Result<ResponseBody>) -> Response {
     match result {
         Ok(body) => Response::success(request_id, body),
@@ -188,7 +224,7 @@ fn run_response(request_id: String, result: io::Result<ResponseBody>) -> Respons
                 io::ErrorKind::AlreadyExists => (ErrorCode::Conflict, error.to_string()),
                 io::ErrorKind::InvalidInput => (ErrorCode::InvalidRequest, error.to_string()),
                 io::ErrorKind::NotFound => (ErrorCode::NotFound, error.to_string()),
-                _ => (ErrorCode::Internal, "run operation failed".to_owned()),
+                _ => (ErrorCode::Internal, "operation failed".to_owned()),
             };
             Response::error(request_id, ErrorInfo::new(code, message))
         }

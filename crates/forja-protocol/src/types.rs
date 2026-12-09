@@ -1,4 +1,4 @@
-use forja_core::{Event, Run, Scenario};
+use forja_core::{Event, Project, Run, Scenario};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -15,6 +15,9 @@ pub enum Command {
     ListRuns { limit: u32 },
     CancelRun { id: u64 },
     RunOutput { id: u64, after: u64, limit: u32 },
+    AddProject { path: String, name: Option<String> },
+    ListProjects { limit: u32 },
+    RemoveProject { id: u64 },
     Shutdown,
 }
 
@@ -99,6 +102,8 @@ pub enum ResponseBody {
     Replay { events: Vec<Event> },
     Run(Run),
     Runs { runs: Vec<Run> },
+    Project(Project),
+    Projects { projects: Vec<Project> },
     ShutdownAccepted,
 }
 
