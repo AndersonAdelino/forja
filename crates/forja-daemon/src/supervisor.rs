@@ -6,7 +6,9 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 
 use forja_core::paths::{ensure_inside, worktree_path};
-use forja_core::{AppPaths, Project, Run, RunResult, RunState, RunUpdate, Scenario, StoreHandle};
+use forja_core::{
+    AppPaths, Project, Run, RunResult, RunState, RunUpdate, Scenario, StoreHandle, roles,
+};
 use forja_protocol::PendingPermission;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -115,14 +117,65 @@ impl Supervisor {
         };
         // Held across the spawn so shutdown cannot miss a run that is still starting.
         let mut slot = self.slot.lock().await;
-        if slot.closed {
-            return Err(io::Error::other("daemon is stopping"));
-        }
         let project = match project_id {
             Some(id) => Some(self.store.get_project(id).await?),
             None => None,
         };
-        let run = self.store.start_run(scenario).await?;
+        self.begin(&mut slot, scenario, agent, project, None).await
+    }
+
+    /// Runs a work item: the prompt comes from the employee's role pack, memory notes and the
+    /// task, and the role limits the permission mode. Everything is validated before a run exists.
+    pub(crate) async fn start_work_item(
+        &self,
+        id: u64,
+        permission_mode: Option<String>,
+    ) -> io::Result<Run> {
+        let mut slot = self.slot.lock().await;
+        let item = self.store.get_work_item(id).await?;
+        let employee = self.store.get_employee(item.employee_id).await?;
+        let pack = roles::lookup(&employee.role_id, employee.role_version).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this version of Forja does not have the employee's role",
+            )
+        })?;
+        let mode = Mode::parse(Some(pack.permission_mode(permission_mode.as_deref())?))?;
+        let notes: Vec<String> = self
+            .store
+            .list_memory_notes(employee.id)
+            .await?
+            .into_iter()
+            .map(|note| note.content)
+            .collect();
+        let prompt = roles::compose(pack, &notes, &item.title, &item.description)?;
+        let agent = Agent::OpenCode {
+            exe: resolve_opencode()?,
+            prompt,
+            mode,
+        };
+        let project = self.store.get_project(item.project_id).await?;
+        // `scenario` is only recorded for opencode runs.
+        self.begin(&mut slot, Scenario::Hang, agent, Some(project), Some(id))
+            .await
+    }
+
+    /// Records the run, creates its worktree and launches the agent.
+    async fn begin(
+        &self,
+        slot: &mut Slot,
+        scenario: Scenario,
+        agent: Agent,
+        project: Option<Project>,
+        work_item: Option<u64>,
+    ) -> io::Result<Run> {
+        if slot.closed {
+            return Err(io::Error::other("daemon is stopping"));
+        }
+        let run = match work_item {
+            Some(item) => self.store.start_work_item_run(scenario, item).await?,
+            None => self.store.start_run(scenario).await?,
+        };
 
         let target = match &project {
             Some(project) => match self.create_worktree(run.id, project).await {

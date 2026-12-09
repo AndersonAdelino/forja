@@ -41,6 +41,26 @@ pub fn lookup(id: &str, version: u32) -> Option<&'static RolePack> {
         .find(|pack| pack.id == id && pack.version == version)
 }
 
+/// Refuses, at write time, text that [`compose`] would refuse when the work is started.
+pub(crate) fn check_text(what: &str, text: &str, max_bytes: usize) -> io::Result<()> {
+    let reason = if text.len() > max_bytes {
+        "is too long"
+    } else if text.contains(MARKER) {
+        "contains a reserved section delimiter"
+    } else if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        "contains control characters"
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{what} {reason}"),
+    ))
+}
+
 impl RolePack {
     /// Resolves a requested permission mode. A role only restricts: `None` becomes the
     /// pack's default and a mode outside the pack is refused, not replaced.

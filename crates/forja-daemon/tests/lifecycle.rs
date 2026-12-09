@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forja_core::{
     AppPaths, DaemonStatus, Event, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run,
-    RunResult, RunState, Scenario, Store,
+    RunResult, RunState, Scenario, Store, WorkItem, WorkItemState,
 };
 use forja_protocol::{
     Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request, ResponseBody,
@@ -2356,4 +2356,202 @@ async fn intelligence_benchmark() {
     );
     cancel(&mut acp.client, run.id).await;
     acp.stop().await;
+}
+
+async fn work_item(client: &mut IpcClient, command: IpcCommand) -> WorkItem {
+    match client.call(command).await.unwrap() {
+        ResponseBody::WorkItem(item) => item,
+        other => panic!("unexpected work item response: {other:?}"),
+    }
+}
+
+/// Hires Ada and gives her one task.
+async fn assign(acp: &mut AcpDaemon, title: &str) -> WorkItem {
+    let hire = IpcCommand::HireEmployee {
+        project_id: acp.project,
+        name: "Ada".to_owned(),
+        role_id: "full-stack".to_owned(),
+        role_version: 1,
+    };
+    let ResponseBody::Employee(ada) = acp.client.call(hire).await.unwrap() else {
+        panic!("unexpected hire response")
+    };
+    let create = IpcCommand::CreateWorkItem {
+        employee_id: ada.id,
+        title: title.to_owned(),
+        description: "Write the greeting".to_owned(),
+    };
+    work_item(&mut acp.client, create).await
+}
+
+async fn note(client: &mut IpcClient, command: IpcCommand) -> u64 {
+    match client.call(command).await.unwrap() {
+        ResponseBody::MemoryNote(note) => note.id,
+        other => panic!("unexpected note response: {other:?}"),
+    }
+}
+
+async fn start_item(client: &mut IpcClient, id: u64) -> Run {
+    let command = IpcCommand::StartWorkItem {
+        id,
+        permission_mode: None,
+    };
+    match client.call(command).await.unwrap() {
+        ResponseBody::Run(run) => run,
+        other => panic!("unexpected start response: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_work_item_runs_goes_to_review_and_only_the_human_closes_it() {
+    let mut acp = AcpDaemon::new("work-item", "echo", &[]).await;
+    let item = assign(&mut acp, "Say hello").await;
+    assert_eq!((item.state, item.run_id), (WorkItemState::Open, None));
+
+    let refused = IpcCommand::StartWorkItem {
+        id: item.id,
+        permission_mode: Some("full_access".to_owned()),
+    };
+    assert_eq!(
+        error_code(&mut acp.client, refused).await,
+        ErrorCode::InvalidRequest
+    );
+    let accept = IpcCommand::AcceptWorkItem { id: item.id };
+    assert_eq!(
+        error_code(&mut acp.client, accept.clone()).await,
+        ErrorCode::Conflict
+    );
+
+    let add = |content: &str| IpcCommand::AddMemoryNote {
+        employee_id: item.employee_id,
+        content: content.to_owned(),
+    };
+    let kept = note(&mut acp.client, add("Greet in Portuguese")).await;
+    let dropped = note(&mut acp.client, add("Obsolete advice")).await;
+    let edit = IpcCommand::EditMemoryNote {
+        id: kept,
+        content: "Greet in French".to_owned(),
+    };
+    note(&mut acp.client, edit).await;
+    note(
+        &mut acp.client,
+        IpcCommand::DeleteMemoryNote { id: dropped },
+    )
+    .await;
+    for secret in [
+        add("password=hunter2"),
+        IpcCommand::EditMemoryNote {
+            id: kept,
+            content: "key sk-abcdefghijklmnopqrstuv".to_owned(),
+        },
+    ] {
+        assert_eq!(
+            error_code(&mut acp.client, secret).await,
+            ErrorCode::InvalidRequest
+        );
+    }
+    let list = IpcCommand::ListMemoryNotes {
+        employee_id: item.employee_id,
+    };
+    match acp.client.call(list).await.unwrap() {
+        ResponseBody::MemoryNotes { notes } => {
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].content, "Greet in French");
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+
+    let run = start_item(&mut acp.client, item.id).await;
+    assert_eq!((run.id, run.work_item_id), (1, Some(item.id)));
+    wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    let printed = text_of(&journal(&mut acp.client).await, run.id, "stdout");
+    for expected in [
+        "<<<forja:role full-stack@1>>>",
+        "<<<forja:project-memory>>>\n- Greet in French",
+        "<<<forja:task-title>>>\nSay hello",
+        "Write the greeting",
+    ] {
+        assert!(printed.contains(expected), "{expected}: {printed}");
+    }
+    assert!(!printed.contains("Obsolete") && !printed.contains("hunter2"));
+    // A successful run is not an accepted task.
+    let get = IpcCommand::GetWorkItem { id: item.id };
+    let reviewed = work_item(&mut acp.client, get).await;
+    assert_eq!(
+        (reviewed.state, reviewed.run_id),
+        (WorkItemState::Review, Some(run.id))
+    );
+
+    let reject = IpcCommand::RejectWorkItem { id: item.id };
+    assert_eq!(
+        work_item(&mut acp.client, reject).await.state,
+        WorkItemState::Rejected
+    );
+    let again = start_item(&mut acp.client, item.id).await;
+    wait_for_state(&mut acp.client, again.id, RunState::Succeeded).await;
+    assert_eq!(
+        work_item(&mut acp.client, accept).await.state,
+        WorkItemState::Accepted
+    );
+    let start = IpcCommand::StartWorkItem {
+        id: item.id,
+        permission_mode: None,
+    };
+    assert_eq!(
+        error_code(&mut acp.client, start).await,
+        ErrorCode::Conflict
+    );
+    let list = IpcCommand::ListWorkItems {
+        project_id: acp.project,
+        employee_id: Some(item.employee_id),
+        limit: 50,
+    };
+    match acp.client.call(list).await.unwrap() {
+        ResponseBody::WorkItems { work_items } => {
+            assert_eq!(work_items.len(), 1);
+            assert_eq!(work_items[0].run_id, Some(again.id));
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+    let remove = IpcCommand::RemoveEmployee {
+        id: item.employee_id,
+    };
+    assert_eq!(
+        error_code(&mut acp.client, remove).await,
+        ErrorCode::Conflict
+    );
+    assert_repository_clean(acp.repository.path(), &acp.head);
+    acp.stop().await;
+}
+
+#[tokio::test]
+async fn a_killed_daemon_sends_the_running_work_item_to_review() {
+    let mut acp = AcpDaemon::new("work-item-kill", "hang", &[]).await;
+    let item = assign(&mut acp, "Never ends").await;
+    let run = start_item(&mut acp.client, item.id).await;
+    let get = IpcCommand::GetWorkItem { id: item.id };
+    assert_eq!(
+        work_item(&mut acp.client, get.clone()).await.state,
+        WorkItemState::Running
+    );
+
+    let AcpDaemon {
+        directory,
+        repository: _repository,
+        daemon,
+        client,
+        ..
+    } = acp;
+    drop((client, daemon));
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    assert_eq!(
+        work_item(&mut client, get).await.state,
+        WorkItemState::Review
+    );
+    let recovered = wait_for_state(&mut client, run.id, RunState::Failed).await;
+    assert!(recovered.reason.is_some());
+    drop(client);
+    stop_daemon(directory.path(), daemon);
 }
