@@ -23,7 +23,7 @@ use crate::job::{Job, spawn_in_job};
 use crate::output::{MAX_EVENT_BYTES, decode};
 
 /// Events buffered between a runtime and its consumer.
-const EVENT_QUEUE: usize = 64;
+pub(crate) const EVENT_QUEUE: usize = 64;
 
 /// How to start an agent. Nothing here is interpreted by a shell.
 pub(crate) struct StartSpec {
@@ -51,8 +51,6 @@ pub(crate) struct End {
     pub(crate) detail: Option<String>,
 }
 
-// Only the process runtime exists so far; the other variants are for FOR-29's adapter.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     /// Text from the agent. `stream` is "stdout" or "stderr" for process runtimes.
@@ -199,7 +197,7 @@ fn read_pipe(mut pipe: Pipe, stream: &'static str, sender: &SyncSender<Event>) {
 
 /// Processes still in the job shortly after the agent exited. The wait matters: the agent's
 /// console host is a job member that exits a moment later and is not a leftover.
-fn count_leftover(job: &Job) -> usize {
+pub(crate) fn count_leftover(job: &Job) -> usize {
     let deadline = Instant::now() + Duration::from_millis(200);
     loop {
         let count = job.process_ids().map_or(0, |ids| ids.len());

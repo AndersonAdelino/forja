@@ -72,6 +72,8 @@ async fn start_run(
             Command::StartRun {
                 scenario,
                 project_id,
+                prompt: None,
+                runtime: None,
             },
         )
         .await?,

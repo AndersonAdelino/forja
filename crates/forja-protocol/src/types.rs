@@ -20,6 +20,13 @@ pub enum Command {
         /// Run inside an isolated worktree of this project; `None` keeps the daemon's directory.
         #[serde(default)]
         project_id: Option<u64>,
+        /// Sent to the agent once its session is ready. Required for runtime "opencode".
+        #[serde(default)]
+        prompt: Option<String>,
+        /// "fake" (default) or "opencode". "opencode" needs `project_id` and `prompt`;
+        /// `scenario` is then only recorded.
+        #[serde(default)]
+        runtime: Option<String>,
     },
     GetRun {
         id: u64,

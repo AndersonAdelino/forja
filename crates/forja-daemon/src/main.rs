@@ -1,3 +1,4 @@
+mod acp;
 mod cleanup;
 mod git;
 mod instance;

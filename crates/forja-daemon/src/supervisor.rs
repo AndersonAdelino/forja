@@ -10,13 +10,21 @@ use forja_core::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, StoreHan
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::acp::{AcpRuntime, model_from_env, resolve_opencode};
 use crate::cleanup::Target;
 use crate::git;
 use crate::logging::Logger;
 use crate::output::Journal;
-use crate::runtime::{
-    End, EndReason, Event, FakeAgentRuntime, FakeAgentSession, Runtime, Session, StartSpec,
-};
+use crate::runtime::{End, EndReason, Event, FakeAgentRuntime, Runtime, Session, StartSpec};
+
+/// Longest prompt accepted from a client.
+const MAX_PROMPT_BYTES: usize = 64 * 1024;
+
+/// What a run drives, validated before anything is created.
+enum Agent {
+    Fake,
+    OpenCode { exe: PathBuf, prompt: String },
+}
 
 #[derive(Clone)]
 pub(crate) struct Supervisor {
@@ -35,7 +43,7 @@ struct Slot {
 
 struct Active {
     id: u64,
-    session: Arc<FakeAgentSession>,
+    session: Arc<dyn Session>,
     /// Set before terminating the job, so the monitor records why the run ended.
     stop_reason: Arc<OnceLock<&'static str>>,
     monitor: JoinHandle<()>,
@@ -60,13 +68,38 @@ impl Supervisor {
     }
 
     /// With a `project_id` the agent runs in a fresh git worktree of that project (branch
-    /// `forja/run-<id>`), never in the user's working tree.
+    /// `forja/run-<id>`), never in the user's working tree. Runtime "opencode" needs a project
+    /// and a prompt; "fake" (the default) takes no prompt.
     pub(crate) async fn start(
         &self,
         scenario: Scenario,
         project_id: Option<u64>,
+        prompt: Option<String>,
+        runtime: Option<String>,
     ) -> io::Result<Run> {
         scenario.validate()?;
+        let invalid =
+            |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
+        let agent = match (runtime.as_deref().unwrap_or("fake"), prompt) {
+            ("fake", None) => Agent::Fake,
+            ("fake", Some(_)) => return Err(invalid("the fake runtime takes no prompt")),
+            ("opencode", prompt) => {
+                if project_id.is_none() {
+                    return Err(invalid("the opencode runtime needs a project_id"));
+                }
+                let prompt = prompt.filter(|prompt| !prompt.trim().is_empty());
+                let prompt =
+                    prompt.ok_or_else(|| invalid("the opencode runtime needs a prompt"))?;
+                if prompt.len() > MAX_PROMPT_BYTES {
+                    return Err(invalid("the prompt is too long"));
+                }
+                Agent::OpenCode {
+                    exe: resolve_opencode()?,
+                    prompt,
+                }
+            }
+            _ => return Err(invalid("unknown runtime (use \"fake\" or \"opencode\")")),
+        };
         // Held across the spawn so shutdown cannot miss a run that is still starting.
         let mut slot = self.slot.lock().await;
         if slot.closed {
@@ -91,7 +124,10 @@ impl Supervisor {
         };
         let cwd = target.as_ref().map(|target| target.path.clone());
 
-        match self.launch(run.id, scenario, cwd, target.clone()).await {
+        match self
+            .launch(run.id, scenario, agent, cwd, target.clone())
+            .await
+        {
             Ok((running, active)) => {
                 slot.active = Some(active);
                 Ok(running)
@@ -199,16 +235,37 @@ impl Supervisor {
         &self,
         id: u64,
         scenario: Scenario,
+        agent: Agent,
         cwd: Option<PathBuf>,
         target: Option<Target>,
     ) -> io::Result<(Run, Active)> {
-        let spec = StartSpec {
-            executable: self.agent.clone(),
-            args: scenario.args().into_iter().map(Into::into).collect(),
-            cwd,
-            env: Vec::new(),
+        let (session, events): (Arc<dyn Session>, Receiver<Event>) = match agent {
+            Agent::Fake => {
+                let spec = StartSpec {
+                    executable: self.agent.clone(),
+                    args: scenario.args().into_iter().map(Into::into).collect(),
+                    cwd,
+                    env: Vec::new(),
+                };
+                let (session, events) = FakeAgentRuntime.start(spec)?;
+                (Arc::new(session), events)
+            }
+            Agent::OpenCode { exe, prompt } => {
+                let cwd = cwd.ok_or_else(|| io::Error::other("no worktree for the agent"))?;
+                let spec = StartSpec {
+                    executable: exe,
+                    args: vec!["acp".into(), "--cwd".into(), cwd.clone().into_os_string()],
+                    cwd: Some(cwd),
+                    env: Vec::new(),
+                };
+                let runtime = AcpRuntime {
+                    model: model_from_env(),
+                    prompt: Some(prompt),
+                };
+                let (session, events) = runtime.start(spec)?;
+                (Arc::new(session), events)
+            }
         };
-        let (session, events) = FakeAgentRuntime.start(spec)?;
 
         let update = RunUpdate {
             pid: Some(session.pid()),
@@ -220,7 +277,6 @@ impl Supervisor {
             .transition_run(id, RunState::Running, update)
             .await?;
 
-        let session = Arc::new(session);
         let stop_reason = Arc::new(OnceLock::new());
         let monitor = tokio::spawn(monitor(
             self.store.clone(),
@@ -280,7 +336,7 @@ fn journal(id: u64, events: &Receiver<Event>, store: StoreHandle) -> Option<End>
 async fn monitor(
     store: StoreHandle,
     id: u64,
-    session: Arc<FakeAgentSession>,
+    session: Arc<dyn Session>,
     events: Receiver<Event>,
     stop_reason: Arc<OnceLock<&'static str>>,
     cleanup: Option<(Target, Arc<Logger>)>,
