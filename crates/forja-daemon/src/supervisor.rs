@@ -2,9 +2,8 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
 
 use forja_core::paths::{ensure_inside, worktree_path};
 use forja_core::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, StoreHandle};
@@ -13,9 +12,11 @@ use tokio::task::JoinHandle;
 
 use crate::cleanup::Target;
 use crate::git;
-use crate::job::{Job, spawn_in_job};
 use crate::logging::Logger;
-use crate::output::{Budget, spawn_pump};
+use crate::output::Journal;
+use crate::runtime::{
+    End, EndReason, Event, FakeAgentRuntime, FakeAgentSession, Runtime, Session, StartSpec,
+};
 
 #[derive(Clone)]
 pub(crate) struct Supervisor {
@@ -34,7 +35,7 @@ struct Slot {
 
 struct Active {
     id: u64,
-    job: Arc<Job>,
+    session: Arc<FakeAgentSession>,
     /// Set before terminating the job, so the monitor records why the run ended.
     stop_reason: Arc<OnceLock<&'static str>>,
     monitor: JoinHandle<()>,
@@ -201,61 +202,37 @@ impl Supervisor {
         cwd: Option<PathBuf>,
         target: Option<Target>,
     ) -> io::Result<(Run, Active)> {
-        let mut command = Command::new(&self.agent);
-        command
-            .args(scenario.args())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        let (mut child, job) = spawn_in_job(&mut command)?;
+        let spec = StartSpec {
+            executable: self.agent.clone(),
+            args: scenario.args().into_iter().map(Into::into).collect(),
+            cwd,
+            env: Vec::new(),
+        };
+        let (session, events) = FakeAgentRuntime.start(spec)?;
 
         let update = RunUpdate {
-            pid: Some(child.id()),
+            pid: Some(session.pid()),
             ..RunUpdate::default()
         };
+        // On failure the dropped session kills the tree.
         let running = self
             .store
             .transition_run(id, RunState::Running, update)
             .await?;
 
-        // Readers drain the pipes even after the storage budget is spent, so the agent never
-        // blocks on a full pipe.
-        let budget = Arc::new(Budget::default());
-        let runtime = tokio::runtime::Handle::current();
-        let mut readers = Vec::new();
-        if let Some(pipe) = child.stdout.take() {
-            let (store, runtime) = (self.store.clone(), runtime.clone());
-            readers.push(spawn_pump(
-                pipe,
-                "stdout",
-                id,
-                budget.clone(),
-                store,
-                runtime,
-            )?);
-        }
-        if let Some(pipe) = child.stderr.take() {
-            let store = self.store.clone();
-            readers.push(spawn_pump(pipe, "stderr", id, budget, store, runtime)?);
-        }
-
-        let job = Arc::new(job);
+        let session = Arc::new(session);
         let stop_reason = Arc::new(OnceLock::new());
         let monitor = tokio::spawn(monitor(
             self.store.clone(),
             id,
-            child,
-            job.clone(),
-            readers,
+            session.clone(),
+            events,
             stop_reason.clone(),
             target.map(|target| (target, self.logger.clone())),
         ));
         let active = Active {
             id,
-            job,
+            session,
             stop_reason,
             monitor,
         };
@@ -264,69 +241,75 @@ impl Supervisor {
 }
 
 impl Active {
-    /// Job termination cannot be intercepted or ignored by the processes inside it.
+    /// Cancelling kills the whole tree; the processes inside cannot intercept it.
     async fn stop(self, reason: &'static str) {
         if !self.monitor.is_finished() {
             let _ = self.stop_reason.set(reason);
-            self.job.terminate();
+            self.session.cancel();
         }
         let _ = self.monitor.await;
     }
 }
 
-/// Processes still in the job shortly after the agent exited. The wait matters: the agent's
-/// console host is a job member that exits a moment later and is not a leftover.
-fn count_leftover(job: &Job) -> usize {
-    let deadline = Instant::now() + Duration::from_millis(200);
-    loop {
-        let count = job.process_ids().map_or(0, |ids| ids.len());
-        if count == 0 || Instant::now() >= deadline {
-            return count;
+/// Journals the agent's output until its `End`. Blocking.
+fn journal(id: u64, events: &Receiver<Event>, store: StoreHandle) -> Option<End> {
+    let mut journal = Journal::new(id, store, tokio::runtime::Handle::current());
+    let mut end = None;
+    // Queue order is output order, so `End` is only seen after all output was journaled.
+    while end.is_none() {
+        let Ok(mut event) = events.recv() else { break };
+        loop {
+            match event {
+                Event::Message { stream, text } => journal.message(stream, text),
+                Event::End(last) => end = Some(last),
+                // ponytail: tool calls, permission requests and errors are not persisted
+                // yet (new event kinds are a later issue).
+                Event::ToolCall { .. } | Event::PermissionRequest { .. } | Event::Error(_) => {}
+            }
+            match events.try_recv() {
+                Ok(next) if end.is_none() => event = next,
+                _ => break,
+            }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        journal.flush();
     }
+    journal.finish();
+    end
 }
 
 async fn monitor(
     store: StoreHandle,
     id: u64,
-    mut child: Child,
-    job: Arc<Job>,
-    readers: Vec<std::thread::JoinHandle<()>>,
+    session: Arc<FakeAgentSession>,
+    events: Receiver<Event>,
     stop_reason: Arc<OnceLock<&'static str>>,
     cleanup: Option<(Target, Arc<Logger>)>,
 ) {
-    let waited = tokio::task::spawn_blocking(move || {
-        let status = child.wait();
-        // Read now: a stop requested after the agent exited on its own did not cause the exit.
-        let stopped = stop_reason.get().copied();
-        let leftover = count_leftover(&job);
-        // Kills descendants that outlived the agent, which also closes the pipes they
-        // inherited, so the readers always reach end of stream.
-        job.terminate();
-        // Output must be fully journaled before the run is declared finished.
-        for reader in readers {
-            let _ = reader.join();
+    let waited = tokio::task::spawn_blocking({
+        let store = store.clone();
+        move || {
+            let end = journal(id, &events, store);
+            session.shutdown();
+            end
         }
-        (status, leftover, stopped)
     })
     .await;
 
     let (state, mut update) = match waited {
-        Ok((Ok(status), leftover, stopped)) => {
-            let note = (leftover > 0)
-                .then(|| format!("{leftover} descendant process(es) terminated at exit"));
-            let (state, reason) = if let Some(reason) = stopped {
-                (RunState::Cancelled, Some(reason.to_owned()))
-            } else if status.success() {
-                (RunState::Succeeded, note)
-            } else {
-                let exit = format!("agent exited with {status}");
-                let reason = note.map_or(exit.clone(), |note| format!("{exit}; {note}"));
-                (RunState::Failed, Some(reason))
+        Ok(Some(end)) => {
+            let (state, reason) = match end.reason {
+                EndReason::Cancelled => (
+                    RunState::Cancelled,
+                    stop_reason
+                        .get()
+                        .map(|reason| (*reason).to_owned())
+                        .or(end.detail),
+                ),
+                EndReason::Completed => (RunState::Succeeded, end.detail),
+                EndReason::Failed => (RunState::Failed, end.detail),
             };
             let update = RunUpdate {
-                exit_code: status.code(),
+                exit_code: end.exit_code,
                 reason,
                 ..RunUpdate::default()
             };
