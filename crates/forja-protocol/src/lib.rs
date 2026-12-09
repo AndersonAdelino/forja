@@ -11,8 +11,8 @@ pub use auth::AuthToken;
 pub use client::IpcClient;
 pub use server::{IncomingConnection, IpcConnection, IpcServer};
 pub use types::{
-    Command, DaemonMetrics, ErrorCode, ErrorInfo, PROTOCOL_VERSION, Request, Response,
-    ResponseBody, ResponsePayload,
+    Command, DaemonMetrics, ErrorCode, ErrorInfo, PROTOCOL_VERSION, PendingPermission,
+    PermissionOption, Request, Response, ResponseBody, ResponsePayload,
 };
 
 /// Maximum serialized frame size, including handshake and error payloads.

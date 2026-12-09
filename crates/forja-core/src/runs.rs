@@ -22,6 +22,8 @@ pub const OUTPUT_TRUNCATED_EVENT: &str = "run_output_truncated";
 /// Normalized agent events. Agent messages stay `run_output`; the rest is below.
 pub const TOOL_CALL_EVENT: &str = "run_tool_call";
 pub const ERROR_EVENT: &str = "run_error";
+/// A tool call that needed a permission decision, and how it was decided.
+pub const PERMISSION_EVENT: &str = "run_permission";
 /// How many structured events were dropped after the per-run budget.
 pub const EVENTS_TRUNCATED_EVENT: &str = "run_events_truncated";
 const MAX_STREAM_LINES: u64 = 100_000;
@@ -331,7 +333,7 @@ pub(crate) fn output(
     let mut statement = connection
         .prepare(
             "SELECT seq, event_type, payload_json, created_at FROM events
-             WHERE seq > ?1 AND event_type IN (?2, ?3, ?6, ?7, ?8)
+             WHERE seq > ?1 AND event_type IN (?2, ?3, ?6, ?7, ?8, ?9)
                  AND json_extract(payload_json, '$.run_id') = ?4
              ORDER BY seq LIMIT ?5",
         )
@@ -346,7 +348,8 @@ pub(crate) fn output(
                 limit as i64,
                 TOOL_CALL_EVENT,
                 ERROR_EVENT,
-                EVENTS_TRUNCATED_EVENT
+                EVENTS_TRUNCATED_EVENT,
+                PERMISSION_EVENT
             ],
             row_to_event,
         )
@@ -534,6 +537,21 @@ mod tests {
         // Paging by cursor continues exactly where it stopped.
         assert_eq!(kinds(all[1].0, 10), all[2..]);
         assert_eq!(kinds(0, 2), all[..2]);
+    }
+
+    #[test]
+    fn run_output_includes_permission_events_of_that_run_only() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate(&mut connection).unwrap();
+        for (run, kind) in [(1, PERMISSION_EVENT), (2, PERMISSION_EVENT)] {
+            connection
+                .execute(
+                    "INSERT INTO events (event_type, payload_json, created_at) VALUES (?1, ?2, 1)",
+                    params![kind, format!(r#"{{"run_id":{run},"decision":"pending"}}"#)],
+                )
+                .unwrap();
+        }
+        assert_eq!(output(&connection, 1, 0, 10).unwrap().len(), 1);
     }
 
     #[test]

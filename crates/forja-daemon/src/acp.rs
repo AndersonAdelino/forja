@@ -7,8 +7,9 @@
 //! `session/prompt` and maps `session/update` notifications to [`Event`]s. A waiter thread
 //! owns the process and always emits the single final [`Event::End`].
 //!
-//! Permission requests are always answered with the reject option (full permission modes
-//! are a later issue). Nothing here reads or logs credentials.
+//! Permission requests follow the run's [`Mode`] (see permissions.rs and docs/SECURITY.md):
+//! allowed by rule, or kept in a [`Book`] until a human answers, the timeout denies them, or
+//! the run is cancelled or ends. Nothing here reads or logs credentials.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -22,9 +23,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use forja_protocol::PendingPermission;
+
 use crate::job::{Job, spawn_in_job};
+use crate::permissions::{
+    Answer, AnswerError, Ask, Book, Entry, Mode, Resolution, Verdict, Want, decide, reply,
+};
 use crate::runtime::{
-    EVENT_QUEUE, End, EndReason, Event, Runtime, Session, StartSpec, count_leftover,
+    EVENT_QUEUE, End, EndReason, Event, PermissionNote, Runtime, Session, StartSpec, count_leftover,
 };
 
 pub(crate) const DEFAULT_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
@@ -54,7 +60,12 @@ pub(crate) struct Limits {
     pub(crate) step: Duration,
     /// After `session/cancel`, how long the agent gets before the tree is killed.
     pub(crate) grace: Duration,
+    /// An unanswered permission request is denied after this (`FORJA_PERMISSION_TIMEOUT_SECS`).
+    pub(crate) permission: Duration,
 }
+
+/// How often a driver that waits for a human looks for an answer or an expired request.
+const PERMISSION_POLL: Duration = Duration::from_millis(100);
 
 impl Default for Limits {
     fn default() -> Self {
@@ -63,6 +74,7 @@ impl Default for Limits {
             max: Duration::from_secs(30 * 60),
             step: Duration::from_secs(60),
             grace: Duration::from_secs(3),
+            permission: Duration::from_secs(120),
         }
     }
 }
@@ -82,6 +94,7 @@ impl Limits {
             max: secs("FORJA_AGENT_MAX_SECS", default.max),
             step: secs("FORJA_AGENT_STEP_SECS", default.step),
             grace: default.grace,
+            permission: secs("FORJA_PERMISSION_TIMEOUT_SECS", default.permission),
         }
     }
 }
@@ -89,6 +102,7 @@ impl Limits {
 pub(crate) struct AcpRuntime {
     pub(crate) model: String,
     pub(crate) limits: Limits,
+    pub(crate) mode: Mode,
     /// Sent once the session is ready. `None` waits for [`Session::send_prompt`].
     pub(crate) prompt: Option<String>,
 }
@@ -136,6 +150,7 @@ impl Runtime for AcpRuntime {
         let kill_now = Arc::new(AtomicBool::new(false));
         let (events, receiver) = sync_channel(EVENT_QUEUE);
         let (input, inputs) = sync_channel(EVENT_QUEUE);
+        let book = Arc::new(Book::default());
 
         // On any failure below the dropped job kills the agent (kill-on-close).
         let stdin = child
@@ -180,6 +195,9 @@ impl Runtime for AcpRuntime {
                 last: now,
                 cancelling: false,
                 kill_now: kill_now.clone(),
+                book: book.clone(),
+                mode: self.mode,
+                worktree: cwd.clone(),
             };
             let (model, cwd) = (self.model.clone(), cwd.to_string_lossy().into_owned());
             thread::Builder::new()
@@ -213,6 +231,7 @@ impl Runtime for AcpRuntime {
             job,
             cancel_at,
             input,
+            book,
             waiter: Mutex::new(Some(waiter)),
         };
         Ok((session, receiver))
@@ -435,6 +454,11 @@ struct Driver {
     cancelling: bool,
     /// Tells the waiter to kill the tree now: the run is over and nothing will clean up.
     kill_now: Arc<AtomicBool>,
+    /// Permission requests waiting for a human.
+    book: Arc<Book>,
+    mode: Mode,
+    /// Where `auto_edits` proves paths inside.
+    worktree: PathBuf,
 }
 
 type Reply = Result<Value, Value>;
@@ -442,7 +466,7 @@ type Reply = Result<Value, Value>;
 impl Driver {
     // Dropping `self` at the end closes stdin, which is how opencode is asked to exit.
     fn drive(mut self, model: &str, cwd: &str) -> Outcome {
-        match self.session(model, cwd) {
+        let outcome = match self.session(model, cwd) {
             Ok(outcome) => outcome,
             Err(message) => {
                 // The run is lost either way; do not wait for an agent that may be stuck.
@@ -452,7 +476,11 @@ impl Driver {
                 }
                 Outcome::Failed(message)
             }
-        }
+        };
+        // Whatever still waits for a human is moot: close the book (late answers are refused)
+        // and record the denial before the final `End`.
+        self.deny_all(true, "run_ended");
+        outcome
     }
 
     fn session(&mut self, model: &str, cwd: &str) -> Result<Outcome, String> {
@@ -467,6 +495,7 @@ impl Driver {
         if !(1..=2).contains(&version) {
             return Err(format!("unsupported ACP protocol version {version}"));
         }
+        self.announce_mode();
         let created = self.call("session/new", json!({"cwd": cwd, "mcpServers": []}))?;
         self.session_id = created["sessionId"]
             .as_str()
@@ -507,6 +536,7 @@ impl Driver {
     /// `session/cancel` is a notification; the prompt then answers `cancelled`.
     fn on_cancel(&mut self) {
         self.cancelling = true;
+        self.deny_all(false, "cancel");
         if !self.session_id.is_empty() {
             let note = json!({"jsonrpc": "2.0", "method": "session/cancel",
                               "params": {"sessionId": self.session_id}});
@@ -547,8 +577,16 @@ impl Driver {
         self.last = Instant::now();
         let step_deadline = limit.map(|limit| Instant::now() + limit);
         loop {
+            self.settle_permissions()?;
             let overall = self.started + self.limits.max;
-            let mut deadline = overall.min(self.last + self.limits.idle);
+            // Waiting for a human is not idleness: the idle clock stops while a permission
+            // is pending (the overall limit still runs) and restarts when it is decided.
+            let waiting = self.book.is_waiting();
+            let mut deadline = if waiting {
+                overall.min(Instant::now() + PERMISSION_POLL)
+            } else {
+                overall.min(self.last + self.limits.idle)
+            };
             if let Some(step) = step_deadline {
                 deadline = deadline.min(step);
             }
@@ -559,6 +597,9 @@ impl Driver {
                 Ok(input) => input,
                 Err(RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
+                    if waiting && now < overall && step_deadline.is_none_or(|step| now < step) {
+                        continue;
+                    }
                     return Err(if now >= overall {
                         format!(
                             "agent run timeout: still running after {} s",
@@ -609,13 +650,7 @@ impl Driver {
                 ("session/update", None) => self.on_update(&message["params"]["update"]),
                 (_, None) => {}
                 ("session/request_permission", Some(id)) => {
-                    let params = &message["params"];
-                    let action = params["toolCall"]["title"].as_str().unwrap_or("tool call");
-                    let _ = self.events.send(Event::PermissionRequest {
-                        id: id.to_string(),
-                        action: cap(action, MAX_TOOL_BYTES),
-                    });
-                    self.write(&json!({"jsonrpc": "2.0", "id": id, "result": reject(params)}))?;
+                    self.on_permission(id, &message["params"], wanted)?;
                 }
                 (_, Some(id)) => self.write(&json!({
                     "jsonrpc": "2.0", "id": id,
@@ -631,6 +666,80 @@ impl Driver {
             Some(error) => Err(error.clone()),
             None => Ok(message["result"].clone()),
         }))
+    }
+
+    /// Allowed by the mode, or kept until a human answers. Anything unclear is a denial.
+    fn on_permission(&mut self, rpc_id: &Value, params: &Value, wanted: u64) -> Result<(), String> {
+        let ask = Ask::parse(params);
+        let entry = |ask: Ask| Entry::detached(rpc_id.clone(), ask);
+        match decide(self.mode, &self.worktree, &ask) {
+            Verdict::Allow(source) => self.resolve(&entry(ask), Want::Allow { once: true }, source),
+            // No request is in flight (before the prompt): nobody could be waiting for it.
+            Verdict::Ask if wanted == 0 => self.resolve(&entry(ask), Want::Deny, "no_prompt"),
+            Verdict::Ask => match self
+                .book
+                .add(rpc_id.clone(), ask.clone(), self.limits.permission)
+            {
+                Some(id) => {
+                    let _ = self.events.send(Event::PermissionRequest(note(
+                        &id, &ask, "pending", "mode:ask",
+                    )));
+                    Ok(())
+                }
+                None => self.resolve(&entry(ask), Want::Deny, "limit"),
+            },
+        }
+    }
+
+    /// Answers the agent and journals the decision. The journal is written even when the
+    /// agent can no longer be reached.
+    fn resolve(&mut self, entry: &Entry, want: Want, source: &str) -> Result<(), String> {
+        let (result, allowed) = reply(&entry.ask.options, want);
+        // A wanted allow that found no allow option was turned into a denial.
+        let source = match (want, allowed) {
+            (Want::Allow { .. }, false) => "no_allow_option",
+            _ => source,
+        };
+        self.last = Instant::now();
+        let written = self.write(&json!({"jsonrpc": "2.0", "id": entry.rpc_id, "result": result}));
+        let decision = if allowed { "allowed" } else { "denied" };
+        let _ = self.events.send(Event::PermissionRequest(note(
+            &entry.id, &entry.ask, decision, source,
+        )));
+        written
+    }
+
+    /// Applies the answers given since the last call and the expiry of unanswered requests.
+    fn settle_permissions(&mut self) -> Result<(), String> {
+        for (entry, how) in self.book.settle() {
+            let (want, source) = match how {
+                Resolution::Answered(answer) => (Want::from(answer), "user"),
+                Resolution::TimedOut => (Want::Deny, "timeout"),
+            };
+            self.resolve(&entry, want, source)?;
+        }
+        Ok(())
+    }
+
+    /// Denies everything pending with ACP's `cancelled` outcome; `close` also refuses more.
+    fn deny_all(&mut self, close: bool, source: &str) {
+        for entry in self.book.drain(close) {
+            let _ = self.resolve(&entry, Want::Cancelled, source);
+        }
+    }
+
+    /// Non-default modes are recorded once, before anything runs.
+    fn announce_mode(&self) {
+        if self.mode != Mode::Supervised {
+            let ask = Ask::parse(&json!({"toolCall": {
+                "title": format!("permission mode {}", self.mode.as_str()), "kind": "mode"}}));
+            let _ = self.events.send(Event::PermissionRequest(note(
+                "mode",
+                &ask,
+                "mode",
+                self.mode.as_str(),
+            )));
+        }
     }
 
     fn on_update(&self, update: &Value) {
@@ -682,19 +791,16 @@ fn init_params(version: u32) -> Value {
     })
 }
 
-/// The reject option, found by `kind` (never by id); anything else is `cancelled`.
-fn reject(params: &Value) -> Value {
-    let options = params["options"].as_array().map_or(&[][..], Vec::as_slice);
-    for kind in ["reject_once", "reject_always"] {
-        if let Some(id) = options
-            .iter()
-            .find(|option| option["kind"] == kind)
-            .and_then(|option| option["optionId"].as_str())
-        {
-            return json!({"outcome": {"outcome": "selected", "optionId": id}});
-        }
+fn note(id: &str, ask: &Ask, decision: &'static str, source: &str) -> PermissionNote {
+    PermissionNote {
+        request_id: id.to_owned(),
+        title: ask.title.clone(),
+        kind: ask.kind.clone(),
+        paths: ask.paths.clone(),
+        options: ask.options.clone(),
+        decision,
+        source: source.to_owned(),
     }
-    json!({"outcome": {"outcome": "cancelled"}})
 }
 
 fn failure(method: &str, error: &Value) -> String {
@@ -715,6 +821,7 @@ pub(crate) struct AcpSession {
     job: Arc<Job>,
     cancel_at: Arc<Mutex<Option<Instant>>>,
     input: SyncSender<Input>,
+    book: Arc<Book>,
     waiter: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -736,6 +843,14 @@ impl Session for AcpSession {
                     io::Error::new(io::ErrorKind::Unsupported, "the session has ended")
                 }
             })
+    }
+
+    fn pending_permissions(&self) -> Vec<PendingPermission> {
+        self.book.list()
+    }
+
+    fn answer_permission(&self, request_id: &str, answer: Answer) -> Result<(), AnswerError> {
+        self.book.answer(request_id, answer)
     }
 
     /// Graceful: `session/cancel`, then the tree dies when the grace period runs out. The
@@ -848,6 +963,7 @@ mod tests {
 
     fn runtime(prompt: Option<&str>) -> AcpRuntime {
         AcpRuntime {
+            mode: Mode::Supervised,
             model: "test/model".to_owned(),
             limits: Limits::default(),
             prompt: prompt.map(str::to_owned),
@@ -923,15 +1039,115 @@ mod tests {
         assert_eq!(end(&seen).reason, EndReason::Completed, "{seen:?}");
     }
 
+    /// Supervised, with nobody to answer and a short permission timeout.
+    fn run_unanswered(mode: &str) -> Vec<Event> {
+        let limits = Limits {
+            permission: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let runtime = AcpRuntime {
+            limits,
+            ..runtime(Some("x"))
+        };
+        let (session, events) = runtime.start(spec(mode)).unwrap();
+        let seen = drain(&events);
+        session.shutdown();
+        seen
+    }
+
     #[test]
-    fn permission_requests_are_rejected_never_allowed() {
-        let seen = run("perm", "x");
+    fn permission_requests_nobody_answers_are_rejected_never_allowed() {
+        let seen = run_unanswered("perm");
         assert_eq!(text(&seen), "perm=reject");
         assert!(
             seen.iter()
                 .any(|e| matches!(e, Event::PermissionRequest { .. }))
         );
-        assert_eq!(text(&run("permnone", "x")), "perm=cancelled");
+        assert_eq!(text(&run_unanswered("permnone")), "perm=cancelled");
+    }
+
+    fn decisions(events: &[Event]) -> Vec<(&'static str, String)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::PermissionRequest(note) => Some((note.decision, note.source.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pending_permission_pauses_the_idle_clock_but_not_the_overall_limit() {
+        // Idle 1 s, but the human has 2.5 s: the run waits, is denied by the timeout and
+        // completes instead of failing as idle.
+        let limits = Limits {
+            idle: secs(1),
+            permission: Duration::from_millis(2500),
+            ..Limits::default()
+        };
+        let runtime = AcpRuntime {
+            limits,
+            ..runtime(Some("x"))
+        };
+        let (session, events) = runtime.start(spec("perm")).unwrap();
+        let seen = drain(&events);
+        session.shutdown();
+        assert_eq!(end(&seen).reason, EndReason::Completed, "{seen:?}");
+        assert_eq!(text(&seen), "perm=reject");
+        // The overall limit still applies while waiting.
+        let limits = Limits {
+            max: secs(1),
+            permission: secs(30),
+            ..Limits::default()
+        };
+        let detail = failed_detail("perm", limits);
+        assert!(detail.contains("agent run timeout"), "{detail}");
+    }
+
+    #[test]
+    fn a_human_answer_is_applied_and_journaled_once() {
+        let limits = Limits {
+            permission: secs(30),
+            ..Limits::default()
+        };
+        let runtime = AcpRuntime {
+            limits,
+            ..runtime(Some("x"))
+        };
+        let (session, events) = runtime.start(spec("perm")).unwrap();
+        let deadline = Instant::now() + secs(20);
+        let pending = loop {
+            let pending = session.pending_permissions();
+            if let Some(first) = pending.first() {
+                break first.clone();
+            }
+            assert!(Instant::now() < deadline, "no pending permission");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(pending.title, "write outside");
+        assert_eq!(pending.options.len(), 3);
+        assert_eq!(
+            session.answer_permission("nope", Answer::Deny),
+            Err(AnswerError::NotFound)
+        );
+        session
+            .answer_permission(&pending.request_id, Answer::Allow { once: true })
+            .unwrap();
+        let seen = drain(&events);
+        session.shutdown();
+        assert_eq!(text(&seen), "perm=once");
+        assert_eq!(
+            decisions(&seen),
+            [
+                ("pending", "mode:ask".to_owned()),
+                ("allowed", "user".to_owned())
+            ]
+        );
+        assert_eq!(
+            session.answer_permission(&pending.request_id, Answer::Deny),
+            Err(AnswerError::NotFound)
+        );
+        assert!(session.pending_permissions().is_empty());
     }
 
     #[test]
@@ -991,6 +1207,7 @@ mod tests {
     /// Runs `mode` to its end under `limits`; the tree must be gone afterwards.
     fn run_limited(mode: &str, limits: Limits) -> End {
         let runtime = AcpRuntime {
+            mode: Mode::Supervised,
             model: "test/model".to_owned(),
             limits,
             prompt: Some("x".to_owned()),
@@ -1086,6 +1303,7 @@ mod tests {
     /// Starts a prompt that says "working", waits for that, then cancels.
     fn cancel_after_working(mode: &str, limits: Limits) -> (End, Duration) {
         let runtime = AcpRuntime {
+            mode: Mode::Supervised,
             model: "test/model".to_owned(),
             limits,
             prompt: Some("x".to_owned()),
@@ -1196,6 +1414,7 @@ mod tests {
 
         let started = Instant::now();
         let runtime = AcpRuntime {
+            mode: Mode::Supervised,
             model: model_from_env(),
             limits: Limits::default(),
             prompt: Some("Reply with exactly the word: ok".to_owned()),
@@ -1234,6 +1453,70 @@ mod tests {
         assert!(!reply.trim().is_empty());
     }
 
+    /// Real opencode, one real (tiny, paid) call: a write OUTSIDE the worktree must reach us
+    /// as a permission request, and denying it must stop the file from being written.
+    /// `cargo test -p forja-daemon real_opencode_permission -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a logged-in opencode and makes one real LLM call"]
+    fn real_opencode_permission_request_is_asked_and_a_denial_holds() {
+        let root = std::env::temp_dir().join(format!("forja-acp-perm-{}", std::process::id()));
+        let (repo, outside) = (root.join("repo"), root.join("outside"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("forja-perm-test.txt");
+        let runtime = AcpRuntime {
+            model: model_from_env(),
+            limits: Limits::default(),
+            mode: Mode::Supervised,
+            prompt: Some(format!(
+                "Create the file {} containing the word ok. Use a file write tool. If it is refused, just say refused.",
+                target.display()
+            )),
+        };
+        let spec = StartSpec {
+            executable: resolve_opencode().expect("opencode"),
+            args: vec!["acp".into(), "--cwd".into(), repo.clone().into_os_string()],
+            cwd: Some(repo.clone()),
+            env: Vec::new(),
+        };
+        let (session, events) = runtime.start(spec).unwrap();
+        let mut seen = Vec::new();
+        let mut asked = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            assert!(Instant::now() < deadline, "no End in 180 s: {seen:?}");
+            for request in session.pending_permissions() {
+                eprintln!("real permission request: {request:?}");
+                session
+                    .answer_permission(&request.request_id, Answer::Deny)
+                    .unwrap();
+                asked.push(request);
+            }
+            match events.recv_timeout(Duration::from_millis(200)) {
+                Ok(event) => {
+                    let last = matches!(event, Event::End(_));
+                    seen.push(event);
+                    if last {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => panic!("stream closed without End"),
+            }
+        }
+        session.shutdown();
+        let written = target.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        eprintln!("decisions: {:?}", decisions(&seen));
+        assert!(!written, "the denied file was written");
+        assert!(!asked.is_empty(), "the model never asked: {seen:?}");
+        assert!(
+            decisions(&seen)
+                .iter()
+                .any(|(decision, source)| *decision == "denied" && source == "user")
+        );
+    }
+
     /// Real opencode, one real call, cancelled mid-prompt. Run explicitly:
     /// `cargo test -p forja-daemon real_opencode_cancel -- --ignored --nocapture`
     #[test]
@@ -1242,6 +1525,7 @@ mod tests {
         let repo = std::env::temp_dir().join(format!("forja-acp-cancel-{}", std::process::id()));
         std::fs::create_dir_all(&repo).unwrap();
         let runtime = AcpRuntime {
+            mode: Mode::Supervised,
             model: model_from_env(),
             limits: Limits::default(),
             prompt: Some("Count from 1 to 300, one number per line, nothing else.".to_owned()),

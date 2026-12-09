@@ -7,6 +7,7 @@ mod job;
 mod logging;
 mod metrics;
 mod output;
+mod permissions;
 mod runtime;
 mod supervisor;
 

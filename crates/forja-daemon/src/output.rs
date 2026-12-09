@@ -7,8 +7,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forja_core::{
-    ERROR_EVENT, EVENTS_TRUNCATED_EVENT, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, StoreHandle,
-    TOOL_CALL_EVENT,
+    ERROR_EVENT, EVENTS_TRUNCATED_EVENT, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, PERMISSION_EVENT,
+    StoreHandle, TOOL_CALL_EVENT,
 };
 use tokio::runtime::Handle;
 
@@ -94,6 +94,22 @@ impl Journal {
             "input": clean(input),
         });
         self.structured(TOOL_CALL_EVENT, payload);
+    }
+
+    /// One `run_permission` event: bounded and redacted like every structured event.
+    pub(crate) fn permission(&mut self, note: &crate::runtime::PermissionNote) {
+        let payload = serde_json::json!({
+            "run_id": self.run_id,
+            "request_id": clean(&note.request_id),
+            "title": clean(&note.title),
+            "kind": clean(&note.kind),
+            "paths": note.paths.iter().map(|path| clean(path)).collect::<Vec<_>>(),
+            "options": note.options.iter().map(|option| serde_json::json!({
+                "id": clean(&option.id), "kind": clean(&option.kind)})).collect::<Vec<_>>(),
+            "decision": note.decision,
+            "source": clean(&note.source),
+        });
+        self.structured(PERMISSION_EVENT, payload);
     }
 
     pub(crate) fn error(&mut self, message: &str) {
