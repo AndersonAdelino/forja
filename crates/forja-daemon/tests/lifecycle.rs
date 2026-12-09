@@ -1174,6 +1174,84 @@ fn projects_are_added_listed_and_removed_over_ipc_without_touching_disk() {
 
 /// A repository with one commit; returns its HEAD.
 #[test]
+fn employees_survive_a_restart_and_block_project_removal_until_removed() {
+    let directory = TestDirectory::new("employees");
+    let repository = TestDirectory::new("employees-repo");
+    fs::create_dir_all(repository.path().join(".git")).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hire = |project_id: u64, name: &str, role_id: &str| IpcCommand::HireEmployee {
+        project_id,
+        name: name.to_owned(),
+        role_id: role_id.to_owned(),
+        role_version: 1,
+    };
+    let stop = |daemon: &mut ChildGuard| {
+        let stop = command(directory.path(), "stop").output().unwrap();
+        assert!(stop.status.success(), "{}", stderr(&stop));
+        assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+    };
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let (project_id, hired) = runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project_id = add_project(&mut client, repository.path()).await;
+        let command = hire(project_id, "Ada", "full-stack");
+        let hired = match client.call(command).await.unwrap() {
+            ResponseBody::Employee(employee) => employee,
+            other => panic!("unexpected hire response: {other:?}"),
+        };
+        for (command, code) in [
+            (hire(project_id, "ADA", "full-stack"), ErrorCode::Conflict),
+            (
+                hire(project_id, " ", "full-stack"),
+                ErrorCode::InvalidRequest,
+            ),
+            (hire(project_id, "Bob", "qa"), ErrorCode::InvalidRequest),
+            (hire(999, "Bob", "full-stack"), ErrorCode::NotFound),
+            (
+                IpcCommand::RemoveProject { id: project_id },
+                ErrorCode::Conflict,
+            ),
+        ] {
+            assert_eq!(error_code(&mut client, command).await, code);
+        }
+        (project_id, hired)
+    });
+    stop(&mut daemon);
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let list = IpcCommand::ListEmployees {
+            project_id,
+            limit: 10,
+        };
+        match client.call(list).await.unwrap() {
+            ResponseBody::Employees { employees } => {
+                assert_eq!(employees, std::slice::from_ref(&hired))
+            }
+            other => panic!("unexpected list response: {other:?}"),
+        }
+        let remove = IpcCommand::RemoveEmployee { id: hired.id };
+        match client.call(remove.clone()).await.unwrap() {
+            ResponseBody::Employee(removed) => assert_eq!(removed, hired),
+            other => panic!("unexpected remove response: {other:?}"),
+        }
+        assert_eq!(error_code(&mut client, remove).await, ErrorCode::NotFound);
+        client
+            .call(IpcCommand::RemoveProject { id: project_id })
+            .await
+            .unwrap();
+    });
+    stop(&mut daemon);
+}
+
+#[test]
 fn the_opencode_runtime_runs_a_prompt_in_the_worktree_with_a_scripted_server() {
     let directory = TestDirectory::new("acp");
     let repository = TestDirectory::new("acp-repository");
