@@ -10,10 +10,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{AppPaths, Project, Run, RunResult, RunState, RunUpdate, Scenario, projects, runs};
+use crate::{
+    AppPaths, Employee, Project, Run, RunResult, RunState, RunUpdate, Scenario, employees,
+    projects, runs,
+};
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -289,9 +292,37 @@ impl StoreHandle {
             .await
     }
 
-    /// Forgets the project. Files on disk are never touched.
+    /// Forgets the project. Files on disk are never touched. `AlreadyExists` while it has
+    /// employees.
     pub async fn remove_project(&self, id: u64) -> io::Result<Project> {
         self.with(move |connection| projects::remove(connection, id))
+            .await
+    }
+
+    /// `NotFound` for an unknown project, `AlreadyExists` for a name taken in it,
+    /// `InvalidInput` for a bad name or unknown role.
+    pub async fn hire_employee(
+        &self,
+        project_id: u64,
+        name: String,
+        role_id: String,
+        role_version: u32,
+    ) -> io::Result<Employee> {
+        self.with(move |connection| {
+            employees::hire(connection, project_id, &name, &role_id, role_version)
+        })
+        .await
+    }
+
+    /// Newest first. `NotFound` for an unknown project.
+    pub async fn list_employees(&self, project_id: u64, limit: usize) -> io::Result<Vec<Employee>> {
+        self.with(move |connection| employees::list(connection, project_id, limit))
+            .await
+    }
+
+    /// `NotFound` for an unknown id.
+    pub async fn remove_employee(&self, id: u64) -> io::Result<Employee> {
+        self.with(move |connection| employees::remove(connection, id))
             .await
     }
 
@@ -445,6 +476,11 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
                 "ALTER TABLE runs ADD COLUMN base_commit TEXT;
                  ALTER TABLE runs ADD COLUMN result_json TEXT;",
             )
+            .map_err(sql_error)?;
+    }
+    if current < 6 {
+        transaction
+            .execute_batch(employees::SCHEMA)
             .map_err(sql_error)?;
     }
     transaction
@@ -754,6 +790,46 @@ mod tests {
         crate::runs::set_result(&connection, 1, &result).unwrap();
         let run = crate::runs::get(&connection, 1).unwrap().unwrap();
         assert_eq!(run.result, Some(result));
+    }
+
+    #[test]
+    fn a_v5_database_upgrades_to_v6_keeping_projects_runs_and_events() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::projects::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN project_id INTEGER;
+                 ALTER TABLE runs ADD COLUMN branch TEXT;
+                 ALTER TABLE runs ADD COLUMN worktree_path TEXT;
+                 ALTER TABLE runs ADD COLUMN base_commit TEXT;
+                 ALTER TABLE runs ADD COLUMN result_json TEXT;
+                 INSERT INTO projects (name, path, created_at) VALUES ('p', 'C:\\p', 1);
+                 INSERT INTO runs (state, scenario_json, created_at, updated_at, project_id,
+                         base_commit)
+                     VALUES ('succeeded', '{\"name\":\"hang\"}', 1, 1, 1, 'abc');
+                 INSERT INTO events (event_type, payload_json, created_at)
+                     VALUES ('run_state', '{}', 1);",
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 5).unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        assert_eq!(crate::projects::list(&connection, 5).unwrap()[0].name, "p");
+        let run = crate::runs::get(&connection, 1).unwrap().unwrap();
+        assert_eq!(run.base_commit.as_deref(), Some("abc"));
+        let events: i64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+        crate::employees::hire(&mut connection, 1, "Ada", "full-stack", 1).unwrap();
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use forja_core::{Event, Project, Run, Scenario};
+use forja_core::{Employee, Event, Project, Run, Scenario};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -58,6 +58,20 @@ pub enum Command {
         limit: u32,
     },
     RemoveProject {
+        id: u64,
+    },
+    /// Gives a project a new employee with a built-in role at an exact version.
+    HireEmployee {
+        project_id: u64,
+        name: String,
+        role_id: String,
+        role_version: u32,
+    },
+    ListEmployees {
+        project_id: u64,
+        limit: u32,
+    },
+    RemoveEmployee {
         id: u64,
     },
     /// Permission requests of the active run that wait for a human answer.
@@ -191,6 +205,10 @@ pub enum ResponseBody {
     Projects {
         projects: Vec<Project>,
     },
+    Employee(Employee),
+    Employees {
+        employees: Vec<Employee>,
+    },
     Permissions {
         run_id: u64,
         permissions: Vec<PendingPermission>,
@@ -268,7 +286,8 @@ pub(crate) enum HandshakeResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientHello, Command, ErrorCode, Request};
+    use super::{ClientHello, Command, ErrorCode, Request, ResponseBody};
+    use forja_core::Employee;
 
     #[test]
     fn request_ids_and_versions_are_validated() {
@@ -312,6 +331,36 @@ mod tests {
         // `once` has no default: an ambiguous answer is refused, not guessed.
         let missing = r#"{"answer_permission":{"run_id":3,"request_id":"p1","allow":true}}"#;
         assert!(serde_json::from_str::<Command>(missing).is_err());
+    }
+
+    #[test]
+    fn employee_messages_are_additive_to_protocol_v1() {
+        // Messages an older client sends keep their meaning.
+        let old = r#"{"remove_project":{"id":2}}"#;
+        assert_eq!(
+            serde_json::from_str::<Command>(old).unwrap(),
+            Command::RemoveProject { id: 2 }
+        );
+
+        let hire = r#"{"hire_employee":{"project_id":1,"name":"Ada","role_id":"full-stack","role_version":1}}"#;
+        let command = serde_json::from_str::<Command>(hire).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), hire);
+        // The role version is explicit: there is no "latest".
+        let unversioned =
+            r#"{"hire_employee":{"project_id":1,"name":"Ada","role_id":"full-stack"}}"#;
+        assert!(serde_json::from_str::<Command>(unversioned).is_err());
+
+        let body = ResponseBody::Employee(Employee {
+            id: 3,
+            project_id: 1,
+            name: "Ada".to_owned(),
+            role_id: "full-stack".to_owned(),
+            role_version: 1,
+            created_at: 9,
+        });
+        let json = serde_json::to_string(&body).unwrap();
+        assert!(json.starts_with(r#"{"kind":"employee","id":3,"#), "{json}");
+        assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Project records: local Git repositories the user registered.
 //!
-//! Removing a project only deletes its row; files on disk are never touched.
+//! Removing a project only deletes its row; files on disk are never touched. A project that
+//! still has employees is not removed.
 
 use std::io;
 use std::path::PathBuf;
@@ -50,18 +51,21 @@ fn validate_repository(path: &str) -> io::Result<PathBuf> {
     Ok(canonical)
 }
 
-fn validate_name(name: &str) -> io::Result<String> {
+/// `what` names the record in the error: projects and employees share these rules.
+pub(crate) fn validate_name(what: &str, name: &str) -> io::Result<String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err(invalid("project name must not be empty"));
+        return Err(invalid(format!("{what} name must not be empty")));
     }
     if name.chars().count() > MAX_PROJECT_NAME_CHARS {
         return Err(invalid(format!(
-            "project name must have at most {MAX_PROJECT_NAME_CHARS} characters"
+            "{what} name must have at most {MAX_PROJECT_NAME_CHARS} characters"
         )));
     }
     if name.chars().any(char::is_control) {
-        return Err(invalid("project name must not contain control characters"));
+        return Err(invalid(format!(
+            "{what} name must not contain control characters"
+        )));
     }
     Ok(name.to_owned())
 }
@@ -73,8 +77,9 @@ pub(crate) fn add(
 ) -> io::Result<Project> {
     let canonical = validate_repository(path)?;
     let name = match name {
-        Some(name) => validate_name(name)?,
+        Some(name) => validate_name("project", name)?,
         None => validate_name(
+            "project",
             &canonical
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -133,6 +138,20 @@ pub(crate) fn remove(connection: &mut Connection, id: u64) -> io::Result<Project
     let transaction = connection.transaction().map_err(sql_error)?;
     let project = read(&transaction, id)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))?;
+    // Employees are persistent identities: never dropped as a side effect.
+    let staffed: bool = transaction
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM employees WHERE project_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if staffed {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "project has employees; remove them first",
+        ));
+    }
     transaction
         .execute("DELETE FROM projects WHERE id = ?1", params![id])
         .map_err(sql_error)?;

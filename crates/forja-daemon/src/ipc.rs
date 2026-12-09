@@ -265,6 +265,47 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
+                    Command::HireEmployee {
+                        project_id,
+                        name,
+                        role_id,
+                        role_version,
+                    } => {
+                        let result = store
+                            .hire_employee(project_id, name, role_id, role_version)
+                            .await
+                            .map(ResponseBody::Employee);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::ListEmployees { project_id, limit } => {
+                        let result = store
+                            .list_employees(project_id, limit as usize)
+                            .await
+                            .map(|employees| ResponseBody::Employees { employees });
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::RemoveEmployee { id } => {
+                        let result = store.remove_employee(id).await.map(ResponseBody::Employee);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Command::Shutdown => {
                         let response =
                             Response::success(request_id, ResponseBody::ShutdownAccepted);
@@ -280,7 +321,7 @@ pub(crate) async fn serve(
     }
 }
 
-/// Maps run and project errors to typed protocol errors; unexpected failures stay generic.
+/// Maps run, project and employee errors to typed protocol errors; unexpected failures stay generic.
 fn run_response(request_id: String, result: io::Result<ResponseBody>) -> Response {
     match result {
         Ok(body) => Response::success(request_id, body),

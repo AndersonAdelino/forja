@@ -1,7 +1,7 @@
 mod daemon;
 
 use daemon::{DaemonManager, DiagnosticsSnapshot};
-use forja_core::{AppPaths, Event, Project, Run, Scenario, sanitize_log_message};
+use forja_core::{AppPaths, Employee, Event, Project, Run, Scenario, sanitize_log_message};
 use forja_protocol::{Command, PendingPermission, ResponseBody};
 use tauri::State;
 use tokio::sync::Mutex;
@@ -11,6 +11,7 @@ struct SharedDaemon(Mutex<DaemonManager>);
 const RUN_LIST_LIMIT: u32 = 10;
 const OUTPUT_PAGE: u32 = 100;
 const PROJECT_LIST_LIMIT: u32 = 100;
+const EMPLOYEE_LIST_LIMIT: u32 = 100;
 
 fn data_paths() -> Result<AppPaths, String> {
     AppPaths::discover().map_err(|error| {
@@ -123,6 +124,50 @@ fn expect_project(body: ResponseBody) -> Result<Project, String> {
     }
 }
 
+#[tauri::command]
+async fn hire_employee(
+    state: State<'_, SharedDaemon>,
+    project_id: u64,
+    name: String,
+    role_id: String,
+    role_version: u32,
+) -> Result<Employee, String> {
+    let command = Command::HireEmployee {
+        project_id,
+        name,
+        role_id,
+        role_version,
+    };
+    expect_employee(request(state, command).await?)
+}
+
+#[tauri::command]
+async fn list_employees(
+    state: State<'_, SharedDaemon>,
+    project_id: u64,
+) -> Result<Vec<Employee>, String> {
+    let command = Command::ListEmployees {
+        project_id,
+        limit: EMPLOYEE_LIST_LIMIT,
+    };
+    match request(state, command).await? {
+        ResponseBody::Employees { employees } => Ok(employees),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn remove_employee(state: State<'_, SharedDaemon>, id: u64) -> Result<Employee, String> {
+    expect_employee(request(state, Command::RemoveEmployee { id }).await?)
+}
+
+fn expect_employee(body: ResponseBody) -> Result<Employee, String> {
+    match body {
+        ResponseBody::Employee(employee) => Ok(employee),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
 /// Permission requests of an active run that wait for the human .
 #[tauri::command]
 async fn list_pending_permissions(
@@ -199,7 +244,10 @@ pub fn run() {
             answer_permission,
             add_project,
             list_projects,
-            remove_project
+            remove_project,
+            hire_employee,
+            list_employees,
+            remove_employee
         ])
         .run(tauri::generate_context!())
         .expect("error while running Forja desktop");
