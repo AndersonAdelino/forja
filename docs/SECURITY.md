@@ -21,7 +21,7 @@ Each run has one permission mode, set at `StartRun` (`permission_mode`, default 
 Rules that hold in every mode:
 
 - Never allow because of an error. Unparseable requests, a missing allow option, an unreadable path, a full queue (8 pending per run), a request that arrives while no prompt runs: denied.
-- A pending request is denied after `FORJA_PERMISSION_TIMEOUT_SECS` (default 120), when the run is cancelled (ACP `cancelled` outcome) and when the run ends. A late answer gets `not_found`; a repeated one `conflict`.
+- A pending request is denied after `FORJA_PERMISSION_TIMEOUT_SECS` (default 120), when the run is cancelled (ACP `cancelled` outcome) and when the run ends. Once a cancel was requested, every new request is denied the same way, in every mode. A late answer gets `not_found`; a repeated one `conflict`.
 - `allow_always` is chosen only when the human answered with `once: false` and the agent offered it. It is never picked automatically. Options are matched by `kind`, never by id.
 - The idle timeout (`FORJA_AGENT_IDLE_SECS`) pauses while a request waits for the human; the overall limit (`FORJA_AGENT_MAX_SECS`) does not.
 - Decisions are journaled as `run_permission` events (tool title, kind, paths, options, decision, source) with the same bounds and redaction as other structured events. They share that budget, so a flood of events can drop them (counted in `run_events_truncated`).
@@ -31,7 +31,7 @@ Known limits: path proof is lexical plus canonicalization at decision time (a pa
 
 ## Run results (v0.0.5, FOR-34)
 
-When a run on a project ends, its changes (untracked files included, `.gitignore` respected) are committed to the local branch `forja/run-<id>` as `Forja <forja@localhost>`, without a shell, hooks, fsmonitor or signing. The commit is built through the repository's own worktree metadata, not the `.git` file the agent can edit; HEAD and other branches are never moved, and nothing is pushed. The worktree folder is removed only after the result is recorded. If committing fails, folder and branch stay. The branch is deleted only when nothing changed, or when the user discards the result (which can delete only that run's own branch).
+When a run on a project ends, its changes (untracked files included, `.gitignore` respected) are committed to the local branch `forja/run-<id>` as `Forja <forja@localhost>`, without a shell, hooks, fsmonitor or signing. The commit is built through the repository's own worktree metadata, not the `.git` file the agent can edit; HEAD and other branches are never moved, and nothing is pushed. Creating the run's worktree runs no hook either (checkout filters such as Git LFS still do). The worktree folder is removed only after the result is recorded. If committing fails, folder and branch stay. The branch is deleted only when nothing changed, or when the user discards the result (which can delete only that run's own branch).
 
 Limits: ignored files are lost with the worktree; clean filters configured by the user (for example Git LFS) still run during the commit; Git may follow junctions the agent created and store their contents in the local branch; whatever the agent writes, secrets included, stays in the local repository until discarded.
 

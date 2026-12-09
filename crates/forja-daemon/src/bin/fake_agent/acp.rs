@@ -7,8 +7,10 @@
 //! sibling of the cwd), permrel (edit of a relative path), permdotdot (edit of a `..` path
 //! that stays inside), permexec (kind execute, no paths), permcancel (like permin but outside
 //! the worktree; after the reply it waits for `session/cancel`), permtwo (two requests, one
-//! after the other; says the two picks).
-//! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, promptfail, big,
+//! after the other; says the two picks), permaftercancel (an edit request inside the cwd sent
+//! only after `session/cancel`).
+//! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, oddstop (an unknown
+//! stop reason holding a credential), promptfail, big,
 //! toolsfail (message, tool call with a secret, tool update, then an error).
 //! Other modes: v2err (refuses protocolVersion 2), crash (exit 7 at initialize, noisy
 //! stderr with credential-looking lines), inithang (never answers initialize), authfail
@@ -242,10 +244,24 @@ fn prompting(
             return "refusal";
         }
         "cancelled" => return "cancelled",
+        "oddstop" => return "rejected: api_key=sk-oddstopsecret1234567890",
         "hang" => {
             chunk("working");
             loop {
                 sleep(Duration::from_secs(3600));
+            }
+        }
+        // Asks for an edit inside its cwd only after `session/cancel`, then says what it got.
+        "permaftercancel" => {
+            chunk("working");
+            let mut line = String::new();
+            while input.read_line(&mut line).unwrap_or(0) > 0 {
+                if line.contains("session/cancel") {
+                    let picked = ask(input, "edit", Some(&format!("{cwd}\\late.txt")));
+                    chunk(&format!("perm={picked}"));
+                    return "cancelled";
+                }
+                line.clear();
             }
         }
         "waitcancel" => {

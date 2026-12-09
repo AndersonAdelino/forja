@@ -537,9 +537,10 @@ impl Driver {
         Ok(match result["stopReason"].as_str() {
             Some("end_turn") => Outcome::Completed,
             Some("cancelled") => Outcome::Cancelled("the agent reported cancelled".to_owned()),
+            // Agent text, like an error message: bounded and masked before it is a reason.
             other => Outcome::Failed(format!(
                 "agent stopped: {}",
-                other.unwrap_or("no stopReason")
+                crate::output::redact(&cap(other.unwrap_or("no stopReason"), MAX_TOOL_BYTES))
             )),
         })
     }
@@ -694,6 +695,10 @@ impl Driver {
     fn on_permission(&mut self, rpc_id: &Value, params: &Value, wanted: u64) -> Result<(), String> {
         let ask = Ask::parse(params);
         let entry = |ask: Ask| Entry::detached(rpc_id.clone(), ask);
+        // The run is ending: nothing it asks for from now on is needed, whatever the mode.
+        if self.cancelling {
+            return self.resolve(&entry(ask), Want::Cancelled, "cancel");
+        }
         match decide(self.mode, &self.worktree, &ask) {
             Verdict::Allow(source) => self.resolve(&entry(ask), Want::Allow { once: true }, source),
             // No request is in flight (before the prompt): nobody could be waiting for it.
@@ -1194,6 +1199,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_stop_reason_is_a_failure_with_a_redacted_reason() {
+        let seen = run("oddstop", "x");
+        let end = end(&seen);
+        assert_eq!(end.reason, EndReason::Failed);
+        let detail = end.detail.clone().unwrap_or_default();
+        assert!(detail.starts_with("agent stopped: rejected"), "{detail}");
+        assert!(!detail.contains("oddstopsecret"), "{detail}");
+    }
+
+    #[test]
     fn cancelled_stop_reason_is_a_cancelled_end() {
         let seen = run("cancelled", "x");
         assert_eq!(end(&seen).reason, EndReason::Cancelled);
@@ -1355,8 +1370,14 @@ mod tests {
 
     /// Starts a prompt that says "working", waits for that, then cancels.
     fn cancel_after_working(mode: &str, limits: Limits) -> (End, Duration) {
+        let (seen, took) = cancel_in(Mode::Supervised, mode, limits);
+        (end(&seen).clone(), took)
+    }
+
+    /// Starts `mode`, cancels once it says "working" and returns everything up to `End`.
+    fn cancel_in(permissions: Mode, mode: &str, limits: Limits) -> (Vec<Event>, Duration) {
         let runtime = AcpRuntime {
-            mode: Mode::Supervised,
+            mode: permissions,
             model: "test/model".to_owned(),
             limits,
             prompt: Some("x".to_owned()),
@@ -1376,7 +1397,30 @@ mod tests {
         let took = started.elapsed();
         session.shutdown();
         assert!(session.process_ids().unwrap_or_default().is_empty());
-        (end(&seen).clone(), took)
+        (seen, took)
+    }
+
+    #[test]
+    fn nothing_is_allowed_once_a_cancel_was_requested() {
+        // Even modes that allow on their own deny a request that arrives after the cancel.
+        for permissions in [Mode::FullAccess, Mode::AutoEdits, Mode::Supervised] {
+            let limits = Limits {
+                grace: secs(15),
+                permission: secs(30),
+                ..Limits::default()
+            };
+            let (seen, _) = cancel_in(permissions, "permaftercancel", limits);
+            assert_eq!(end(&seen).reason, EndReason::Cancelled, "{seen:?}");
+            assert!(
+                text(&seen).ends_with("perm=cancelled"),
+                "{permissions:?}: {seen:?}"
+            );
+            let late: Vec<_> = decisions(&seen)
+                .into_iter()
+                .filter(|(decision, _)| *decision != "mode")
+                .collect();
+            assert_eq!(late, [("denied", "cancel".to_owned())], "{permissions:?}");
+        }
     }
 
     #[test]
