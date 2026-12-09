@@ -263,6 +263,12 @@ impl StoreHandle {
             .await
     }
 
+    /// `AlreadyExists` while the item runs. Runs, journal and result branches stay.
+    pub async fn delete_work_item(&self, id: u64) -> io::Result<WorkItem> {
+        self.with(move |connection| work_items::delete(connection, id))
+            .await
+    }
+
     pub async fn add_memory_note(
         &self,
         employee_id: u64,

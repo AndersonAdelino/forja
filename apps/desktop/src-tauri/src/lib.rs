@@ -232,6 +232,12 @@ async fn reject_work_item(state: State<'_, SharedDaemon>, id: u64) -> Result<Wor
     expect_work_item(request(state, Command::RejectWorkItem { id }).await?)
 }
 
+/// The daemon refuses while the item runs; runs and result branches stay.
+#[tauri::command]
+async fn delete_work_item(state: State<'_, SharedDaemon>, id: u64) -> Result<WorkItem, String> {
+    expect_work_item(request(state, Command::DeleteWorkItem { id }).await?)
+}
+
 fn expect_work_item(body: ResponseBody) -> Result<WorkItem, String> {
     match body {
         ResponseBody::WorkItem(item) => Ok(item),
@@ -370,6 +376,7 @@ pub fn run() {
             start_work_item,
             accept_work_item,
             reject_work_item,
+            delete_work_item,
             add_memory_note,
             edit_memory_note,
             delete_memory_note,

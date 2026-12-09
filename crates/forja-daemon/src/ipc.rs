@@ -313,6 +313,7 @@ pub(crate) async fn serve(
                     | Command::StartWorkItem { .. }
                     | Command::AcceptWorkItem { .. }
                     | Command::RejectWorkItem { .. }
+                    | Command::DeleteWorkItem { .. }
                     | Command::AddMemoryNote { .. }
                     | Command::EditMemoryNote { .. }
                     | Command::DeleteMemoryNote { .. }
@@ -379,6 +380,9 @@ async fn work_item_command(
             .decide_work_item(id, false)
             .await
             .map(ResponseBody::WorkItem),
+        Command::DeleteWorkItem { id } => {
+            store.delete_work_item(id).await.map(ResponseBody::WorkItem)
+        }
         Command::AddMemoryNote {
             employee_id,
             content,

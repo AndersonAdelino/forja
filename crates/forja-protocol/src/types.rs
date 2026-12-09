@@ -106,6 +106,11 @@ pub enum Command {
     RejectWorkItem {
         id: u64,
     },
+    /// Deletes only the item record: runs, journal and result branches stay. Refused while it
+    /// runs. Answers with the deleted item.
+    DeleteWorkItem {
+        id: u64,
+    },
     /// Curated memory of an employee, written only by the human. Refused when the content
     /// looks like it holds a credential.
     AddMemoryNote {

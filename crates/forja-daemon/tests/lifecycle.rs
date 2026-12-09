@@ -2358,6 +2358,56 @@ async fn intelligence_benchmark() {
     acp.stop().await;
 }
 
+/// First Employee release measurements (FOR-39), fake agents, no LLM: daemon overhead only.
+/// `cargo test --release -p forja-daemon --test lifecycle employee_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn employee_benchmark() {
+    let mut acp = AcpDaemon::new("bench-employee", "ok", &[]).await;
+    let project = acp.project;
+    let item = assign(&mut acp, "Say hello").await;
+    let mut first = Vec::new();
+    for _ in 0..20 {
+        let command = IpcCommand::StartWorkItem {
+            id: item.id,
+            permission_mode: None,
+        };
+        let (run, took) = first_event_after_start(&mut acp.client, command).await;
+        first.push(took);
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    }
+    report("first event, work item (fake ACP) with worktree", first);
+    // These agents exit right after their first output, so what follows is the daemon ending the
+    // run: committing or dropping the result and removing the worktree.
+    for (label, scenario) in [
+        (
+            "first output to run ended, nothing changed",
+            Scenario::Stream { lines: 1 },
+        ),
+        (
+            "first output to run ended, one file preserved on a branch",
+            Scenario::Touch,
+        ),
+    ] {
+        let mut settle = Vec::new();
+        for _ in 0..20 {
+            let command = IpcCommand::StartRun {
+                scenario,
+                project_id: Some(project),
+                prompt: None,
+                runtime: None,
+                permission_mode: None,
+            };
+            let (run, _) = first_event_after_start(&mut acp.client, command).await;
+            let seen = Instant::now();
+            wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+            settle.push(seen.elapsed());
+        }
+        report(label, settle);
+    }
+    acp.stop().await;
+}
+
 async fn work_item(client: &mut IpcClient, command: IpcCommand) -> WorkItem {
     match client.call(command).await.unwrap() {
         ResponseBody::WorkItem(item) => item,
@@ -2517,9 +2567,22 @@ async fn a_work_item_runs_goes_to_review_and_only_the_human_closes_it() {
         id: item.employee_id,
     };
     assert_eq!(
-        error_code(&mut acp.client, remove).await,
+        error_code(&mut acp.client, remove.clone()).await,
         ErrorCode::Conflict
     );
+    // Deleting the task keeps its runs; then the employee can leave.
+    let delete = IpcCommand::DeleteWorkItem { id: item.id };
+    assert_eq!(work_item(&mut acp.client, delete.clone()).await.id, item.id);
+    assert_eq!(
+        error_code(&mut acp.client, delete).await,
+        ErrorCode::NotFound
+    );
+    wait_for_state(&mut acp.client, again.id, RunState::Succeeded).await;
+    note(&mut acp.client, IpcCommand::DeleteMemoryNote { id: kept }).await;
+    assert!(matches!(
+        acp.client.call(remove).await.unwrap(),
+        ResponseBody::Employee(_)
+    ));
     assert_repository_clean(acp.repository.path(), &acp.head);
     acp.stop().await;
 }
@@ -2529,6 +2592,11 @@ async fn a_killed_daemon_sends_the_running_work_item_to_review() {
     let mut acp = AcpDaemon::new("work-item-kill", "hang", &[]).await;
     let item = assign(&mut acp, "Never ends").await;
     let run = start_item(&mut acp.client, item.id).await;
+    let delete = IpcCommand::DeleteWorkItem { id: item.id };
+    assert_eq!(
+        error_code(&mut acp.client, delete).await,
+        ErrorCode::Conflict
+    );
     let get = IpcCommand::GetWorkItem { id: item.id };
     assert_eq!(
         work_item(&mut acp.client, get.clone()).await.state,
