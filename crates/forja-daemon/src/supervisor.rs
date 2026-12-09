@@ -124,8 +124,8 @@ impl Supervisor {
         self.begin(&mut slot, scenario, agent, project, None).await
     }
 
-    /// Runs a work item: the prompt comes from the employee's role pack and the task, and the
-    /// role limits the permission mode. Everything is validated before a run exists.
+    /// Runs a work item: the prompt comes from the employee's role pack, memory notes and the
+    /// task, and the role limits the permission mode. Everything is validated before a run exists.
     pub(crate) async fn start_work_item(
         &self,
         id: u64,
@@ -141,7 +141,14 @@ impl Supervisor {
             )
         })?;
         let mode = Mode::parse(Some(pack.permission_mode(permission_mode.as_deref())?))?;
-        let prompt = roles::compose(pack, &[], &item.title, &item.description)?;
+        let notes: Vec<String> = self
+            .store
+            .list_memory_notes(employee.id)
+            .await?
+            .into_iter()
+            .map(|note| note.content)
+            .collect();
+        let prompt = roles::compose(pack, &notes, &item.title, &item.description)?;
         let agent = Agent::OpenCode {
             exe: resolve_opencode()?,
             prompt,

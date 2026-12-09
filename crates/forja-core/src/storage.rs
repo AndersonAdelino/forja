@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AppPaths, Employee, Project, Run, RunResult, RunState, RunUpdate, Scenario, WorkItem,
-    employees, projects, runs, work_items,
+    AppPaths, Employee, MemoryNote, Project, Run, RunResult, RunState, RunUpdate, Scenario,
+    WorkItem, employees, memory, projects, runs, work_items,
 };
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -260,6 +260,31 @@ impl StoreHandle {
     /// The human accepts or rejects an item in review. Nothing else changes.
     pub async fn decide_work_item(&self, id: u64, accept: bool) -> io::Result<WorkItem> {
         self.with(move |connection| work_items::decide(connection, id, accept))
+            .await
+    }
+
+    pub async fn add_memory_note(
+        &self,
+        employee_id: u64,
+        content: String,
+    ) -> io::Result<MemoryNote> {
+        self.with(move |connection| memory::add(connection, employee_id, &content))
+            .await
+    }
+
+    pub async fn edit_memory_note(&self, id: u64, content: String) -> io::Result<MemoryNote> {
+        self.with(move |connection| memory::edit(connection, id, &content))
+            .await
+    }
+
+    pub async fn delete_memory_note(&self, id: u64) -> io::Result<MemoryNote> {
+        self.with(move |connection| memory::delete(connection, id))
+            .await
+    }
+
+    /// Oldest first. `NotFound` for an unknown employee.
+    pub async fn list_memory_notes(&self, employee_id: u64) -> io::Result<Vec<MemoryNote>> {
+        self.with(move |connection| memory::list(connection, employee_id))
             .await
     }
 
@@ -535,6 +560,11 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
         // Additive: existing runs keep a NULL work item.
         transaction
             .execute_batch(work_items::SCHEMA)
+            .map_err(sql_error)?;
+    }
+    if current < 8 {
+        transaction
+            .execute_batch(memory::SCHEMA)
             .map_err(sql_error)?;
     }
     transaction
@@ -922,6 +952,7 @@ mod tests {
             .unwrap();
         assert_eq!(events, 1);
         crate::work_items::create(&mut connection, 1, "t", "d").unwrap();
+        crate::memory::add(&connection, 1, "note").unwrap();
     }
 
     #[test]

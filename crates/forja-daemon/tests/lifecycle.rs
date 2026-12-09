@@ -2384,6 +2384,13 @@ async fn assign(acp: &mut AcpDaemon, title: &str) -> WorkItem {
     work_item(&mut acp.client, create).await
 }
 
+async fn note(client: &mut IpcClient, command: IpcCommand) -> u64 {
+    match client.call(command).await.unwrap() {
+        ResponseBody::MemoryNote(note) => note.id,
+        other => panic!("unexpected note response: {other:?}"),
+    }
+}
+
 async fn start_item(client: &mut IpcClient, id: u64) -> Run {
     let command = IpcCommand::StartWorkItem {
         id,
@@ -2415,17 +2422,58 @@ async fn a_work_item_runs_goes_to_review_and_only_the_human_closes_it() {
         ErrorCode::Conflict
     );
 
+    let add = |content: &str| IpcCommand::AddMemoryNote {
+        employee_id: item.employee_id,
+        content: content.to_owned(),
+    };
+    let kept = note(&mut acp.client, add("Greet in Portuguese")).await;
+    let dropped = note(&mut acp.client, add("Obsolete advice")).await;
+    let edit = IpcCommand::EditMemoryNote {
+        id: kept,
+        content: "Greet in French".to_owned(),
+    };
+    note(&mut acp.client, edit).await;
+    note(
+        &mut acp.client,
+        IpcCommand::DeleteMemoryNote { id: dropped },
+    )
+    .await;
+    for secret in [
+        add("password=hunter2"),
+        IpcCommand::EditMemoryNote {
+            id: kept,
+            content: "key sk-abcdefghijklmnopqrstuv".to_owned(),
+        },
+    ] {
+        assert_eq!(
+            error_code(&mut acp.client, secret).await,
+            ErrorCode::InvalidRequest
+        );
+    }
+    let list = IpcCommand::ListMemoryNotes {
+        employee_id: item.employee_id,
+    };
+    match acp.client.call(list).await.unwrap() {
+        ResponseBody::MemoryNotes { notes } => {
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].content, "Greet in French");
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+
     let run = start_item(&mut acp.client, item.id).await;
     assert_eq!((run.id, run.work_item_id), (1, Some(item.id)));
     wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
     let printed = text_of(&journal(&mut acp.client).await, run.id, "stdout");
     for expected in [
         "<<<forja:role full-stack@1>>>",
+        "<<<forja:project-memory>>>\n- Greet in French",
         "<<<forja:task-title>>>\nSay hello",
         "Write the greeting",
     ] {
         assert!(printed.contains(expected), "{expected}: {printed}");
     }
+    assert!(!printed.contains("Obsolete") && !printed.contains("hunter2"));
     // A successful run is not an accepted task.
     let get = IpcCommand::GetWorkItem { id: item.id };
     let reviewed = work_item(&mut acp.client, get).await;

@@ -34,3 +34,11 @@ Known limits: path proof is lexical plus canonicalization at decision time (a pa
 When a run on a project ends, its changes (untracked files included, `.gitignore` respected) are committed to the local branch `forja/run-<id>` as `Forja <forja@localhost>`, without a shell, hooks, fsmonitor or signing. The commit is built through the repository's own worktree metadata, not the `.git` file the agent can edit; HEAD and other branches are never moved, and nothing is pushed. The worktree folder is removed only after the result is recorded. If committing fails, folder and branch stay. The branch is deleted only when nothing changed, or when the user discards the result (which can delete only that run's own branch).
 
 Limits: ignored files are lost with the worktree; clean filters configured by the user (for example Git LFS) still run during the commit; Git may follow junctions the agent created and store their contents in the local branch; whatever the agent writes, secrets included, stays in the local repository until discarded.
+
+## Work items and memory (v0.0.5, FOR-37/38)
+
+A work item reaches `review` when its run ends, however it ends; only the commands `AcceptWorkItem` and `RejectWorkItem` close it, and neither merges, pushes or deletes anything. The role pack limits the permission mode of a work item run (`full_access` is refused).
+
+Memory notes are written only through the note commands, never from agent output, and are sent to the model verbatim. A note the journal redaction would mask is refused; that check is pattern based and does not prove a note holds no secret.
+
+Limits: these commands are protected by the IPC token only. An agent runs as the same user and, if allowed to execute commands, could read that token and call them, including accepting its own work item.

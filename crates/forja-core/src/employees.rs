@@ -112,8 +112,8 @@ pub(crate) fn get(connection: &Connection, id: u64) -> io::Result<Employee> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "employee not found"))
 }
 
-/// Deletes the record and returns it. Refused while it has work items: their history is never
-/// dropped as a side effect.
+/// Deletes the record and returns it. Refused while it has work items or memory notes: neither
+/// is ever dropped as a side effect.
 pub(crate) fn remove(connection: &mut Connection, id: u64) -> io::Result<Employee> {
     let employee = get(connection, id)?;
     let id = employee.id as i64;
@@ -128,6 +128,19 @@ pub(crate) fn remove(connection: &mut Connection, id: u64) -> io::Result<Employe
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "employee has work items and cannot be removed",
+        ));
+    }
+    let remembers: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM memory_notes WHERE employee_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if remembers {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "employee has memory notes; delete them first",
         ));
     }
     connection

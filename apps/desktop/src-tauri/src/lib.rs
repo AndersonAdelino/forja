@@ -2,7 +2,7 @@ mod daemon;
 
 use daemon::{DaemonManager, DiagnosticsSnapshot};
 use forja_core::{
-    AppPaths, Employee, Event, Project, Run, Scenario, WorkItem, sanitize_log_message,
+    AppPaths, Employee, Event, MemoryNote, Project, Run, Scenario, WorkItem, sanitize_log_message,
 };
 use forja_protocol::{Command, PendingPermission, ResponseBody};
 use tauri::State;
@@ -239,6 +239,51 @@ fn expect_work_item(body: ResponseBody) -> Result<WorkItem, String> {
     }
 }
 
+#[tauri::command]
+async fn add_memory_note(
+    state: State<'_, SharedDaemon>,
+    employee_id: u64,
+    content: String,
+) -> Result<MemoryNote, String> {
+    let command = Command::AddMemoryNote {
+        employee_id,
+        content,
+    };
+    expect_note(request(state, command).await?)
+}
+
+#[tauri::command]
+async fn edit_memory_note(
+    state: State<'_, SharedDaemon>,
+    id: u64,
+    content: String,
+) -> Result<MemoryNote, String> {
+    expect_note(request(state, Command::EditMemoryNote { id, content }).await?)
+}
+
+#[tauri::command]
+async fn delete_memory_note(state: State<'_, SharedDaemon>, id: u64) -> Result<MemoryNote, String> {
+    expect_note(request(state, Command::DeleteMemoryNote { id }).await?)
+}
+
+#[tauri::command]
+async fn list_memory_notes(
+    state: State<'_, SharedDaemon>,
+    employee_id: u64,
+) -> Result<Vec<MemoryNote>, String> {
+    match request(state, Command::ListMemoryNotes { employee_id }).await? {
+        ResponseBody::MemoryNotes { notes } => Ok(notes),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+fn expect_note(body: ResponseBody) -> Result<MemoryNote, String> {
+    match body {
+        ResponseBody::MemoryNote(note) => Ok(note),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
 /// Permission requests of an active run that wait for the human .
 #[tauri::command]
 async fn list_pending_permissions(
@@ -324,7 +369,11 @@ pub fn run() {
             list_work_items,
             start_work_item,
             accept_work_item,
-            reject_work_item
+            reject_work_item,
+            add_memory_note,
+            edit_memory_note,
+            delete_memory_note,
+            list_memory_notes
         ])
         .run(tauri::generate_context!())
         .expect("error while running Forja desktop");

@@ -1,4 +1,4 @@
-use forja_core::{Employee, Event, Project, Run, Scenario, WorkItem};
+use forja_core::{Employee, Event, MemoryNote, Project, Run, Scenario, WorkItem};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -105,6 +105,23 @@ pub enum Command {
     },
     RejectWorkItem {
         id: u64,
+    },
+    /// Curated memory of an employee, written only by the human. Refused when the content
+    /// looks like it holds a credential.
+    AddMemoryNote {
+        employee_id: u64,
+        content: String,
+    },
+    EditMemoryNote {
+        id: u64,
+        content: String,
+    },
+    DeleteMemoryNote {
+        id: u64,
+    },
+    /// All notes of an employee (bounded), oldest first.
+    ListMemoryNotes {
+        employee_id: u64,
     },
     /// Permission requests of the active run that wait for a human answer.
     ListPendingPermissions {
@@ -244,6 +261,10 @@ pub enum ResponseBody {
     WorkItem(WorkItem),
     WorkItems {
         work_items: Vec<WorkItem>,
+    },
+    MemoryNote(MemoryNote),
+    MemoryNotes {
+        notes: Vec<MemoryNote>,
     },
     Permissions {
         run_id: u64,
@@ -417,6 +438,9 @@ mod tests {
         );
         let list = r#"{"list_work_items":{"project_id":1,"limit":5}}"#;
         assert!(serde_json::from_str::<Command>(list).is_ok());
+        let note = r#"{"add_memory_note":{"employee_id":1,"content":"x"}}"#;
+        let command = serde_json::from_str::<Command>(note).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), note);
     }
 
     #[test]

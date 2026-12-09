@@ -1,6 +1,7 @@
 //! Shared foundation for the Genesis daemon and desktop application.
 
 mod employees;
+mod memory;
 pub mod paths;
 mod projects;
 pub mod roles;
@@ -9,6 +10,7 @@ mod storage;
 mod work_items;
 
 pub use employees::{Employee, MAX_LIST_EMPLOYEES};
+pub use memory::{MAX_NOTE_BYTES, MAX_NOTES, MAX_NOTES_TOTAL_BYTES, MemoryNote};
 pub use projects::{MAX_LIST_PROJECTS, MAX_PROJECT_NAME_CHARS, Project};
 pub use runs::{
     ERROR_EVENT, EVENTS_TRUNCATED_EVENT, MAX_LIST_RUNS, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT,
