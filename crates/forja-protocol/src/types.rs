@@ -13,6 +13,7 @@ pub enum Command {
     StartRun { scenario: Scenario },
     GetRun { id: u64 },
     ListRuns { limit: u32 },
+    CancelRun { id: u64 },
     Shutdown,
 }
 

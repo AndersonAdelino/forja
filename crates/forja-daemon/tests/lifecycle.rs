@@ -315,6 +315,77 @@ fn stopping_the_daemon_ends_an_active_run() {
     });
 }
 
+#[tokio::test]
+async fn cancel_ends_the_whole_tree_and_is_idempotent() {
+    let directory = TestDirectory::new("cancel");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+
+    let run = start(&mut client, Scenario::Tree { depth: 3 }).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let pids = loop {
+        let text = text_of(&journal(&mut client).await, run.id, "stdout");
+        let pids: Vec<u32> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("pid ")?.parse().ok())
+            .collect();
+        if pids.len() == 4 {
+            break pids;
+        }
+        assert!(Instant::now() < deadline, "tree never started: {text}");
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(pids.iter().all(|pid| is_alive(*pid)), "{pids:?}");
+
+    let started = Instant::now();
+    let cancelled = cancel(&mut client, run.id).await;
+    let elapsed = started.elapsed();
+    assert!(elapsed <= Duration::from_secs(2), "cancel took {elapsed:?}");
+    eprintln!("cancel of a 4-process tree took {elapsed:?}");
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.reason.as_deref(), Some("cancelled by user"));
+    assert!(!pids.iter().any(|pid| is_alive(*pid)), "{pids:?}");
+
+    assert_eq!(cancel(&mut client, run.id).await, cancelled);
+    assert_eq!(
+        error_code(&mut client, IpcCommand::CancelRun { id: run.id + 99 }).await,
+        ErrorCode::NotFound
+    );
+
+    // The slot is free again, and cancelling an old run leaves the new one alone.
+    let next = start(&mut client, Scenario::Hang).await;
+    assert_eq!(cancel(&mut client, run.id).await, cancelled);
+    assert_eq!(
+        cancel(&mut client, next.id).await.state,
+        RunState::Cancelled
+    );
+
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+async fn cancel(client: &mut IpcClient, id: u64) -> Run {
+    match client.call(IpcCommand::CancelRun { id }).await.unwrap() {
+        ResponseBody::Run(run) => run,
+        other => panic!("unexpected cancel response: {other:?}"),
+    }
+}
+
+fn is_alive(pid: u32) -> bool {
+    let list = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    stdout(&list).contains(&format!("\"{pid}\""))
+}
+
 async fn connect_when_ready(paths: &AppPaths) -> IpcClient {
     // The single-instance mutex is taken before the pipe is bound, so wait for the pipe.
     let deadline = Instant::now() + Duration::from_secs(5);
