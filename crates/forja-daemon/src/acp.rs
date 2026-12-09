@@ -434,7 +434,8 @@ impl Driver {
                 let status = update["status"].as_str().unwrap_or(kind);
                 Some(Event::ToolCall {
                     name: cap(name, MAX_TOOL_BYTES),
-                    input: cap(&format!("{status}: {data}"), MAX_TOOL_BYTES),
+                    status: cap(status, 64),
+                    input: cap(&data.to_string(), MAX_TOOL_BYTES),
                 })
             }
             // Thoughts, usage, plans and the rest are not surfaced yet.
@@ -699,13 +700,14 @@ mod tests {
         let tools: Vec<_> = seen
             .iter()
             .filter_map(|e| match e {
-                Event::ToolCall { name, input } => Some((name.as_str(), input.as_str())),
+                Event::ToolCall { name, status, .. } => Some((name.as_str(), status.as_str())),
                 _ => None,
             })
             .collect();
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].0, "Write hello.txt");
-        assert!(tools[1].1.starts_with("completed:"), "{tools:?}");
+        assert_eq!(tools[0].1, "pending");
+        assert_eq!(tools[1].1, "completed", "{tools:?}");
         let end = end(&seen);
         assert_eq!(end.reason, EndReason::Failed);
         assert_eq!(end.detail.as_deref(), Some("agent stopped: refusal"));

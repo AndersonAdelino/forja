@@ -18,7 +18,7 @@ type Run = {
   worktree_path: string | null;
 };
 
-type Chunk = { seq: number; kind: "stdout" | "stderr" | "note"; text: string };
+type Chunk = { seq: number; kind: "stdout" | "stderr" | "note" | "tool" | "error"; text: string };
 
 const SCENARIOS: { label: string; scenario: { name: string; [key: string]: unknown }; needsProject?: boolean }[] = [
   { label: "Print 200 lines", scenario: { name: "stream", lines: 200 } },
@@ -40,7 +40,21 @@ const STATES: Record<RunState, string> = {
 const active = (run: Run) => run.state === "starting" || run.state === "running";
 
 function toChunk(event: DaemonEvent): Chunk {
-  const payload = JSON.parse(event.payload_json) as { stream: string; text?: string; dropped_bytes?: number };
+  const payload = JSON.parse(event.payload_json) as {
+    stream: string; text?: string; dropped_bytes?: number; dropped_events?: number;
+    title?: string; status?: string; message?: string;
+  };
+  // Normalized agent events; kinds an older UI does not know fall through to plain output.
+  if (event.event_type === "run_tool_call") {
+    return { seq: event.seq, kind: "tool", text: `\n[tool] ${payload.title ?? "tool"} (${payload.status ?? "?"})\n` };
+  }
+  if (event.event_type === "run_error") {
+    return { seq: event.seq, kind: "error", text: `\n[error] ${payload.message ?? "unknown error"}\n` };
+  }
+  if (event.event_type === "run_events_truncated") {
+    const text = `\n[limit reached: ${payload.dropped_events} tool or error events were not stored]\n`;
+    return { seq: event.seq, kind: "note", text };
+  }
   if (event.event_type === "run_output_truncated") {
     const text = `\n[limit reached: ${payload.dropped_bytes} bytes of ${payload.stream} were not stored]\n`;
     return { seq: event.seq, kind: "note", text };

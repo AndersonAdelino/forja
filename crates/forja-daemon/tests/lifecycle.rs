@@ -1218,6 +1218,100 @@ fn the_opencode_runtime_runs_a_prompt_in_the_worktree_with_a_scripted_server() {
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }
 
+#[test]
+fn messages_tool_calls_and_errors_are_journaled_in_order_without_secrets() {
+    let directory = TestDirectory::new("events");
+    let repository = TestDirectory::new("events-repository");
+    make_repository(repository.path());
+    let fake = Path::new(binary()).with_file_name("fake-agent.exe");
+    let child = command(directory.path(), "run")
+        .env("FORJA_OPENCODE_PATH", &fake)
+        .env("FORJA_FAKE_ACP_MODE", "toolsfail")
+        .env_remove("FORJA_OPENCODE_MODEL")
+        .spawn()
+        .expect("daemon should start");
+    let mut daemon = ChildGuard(Some(child));
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project_id = add_project(&mut client, repository.path()).await;
+        let run = start_in_opencode(&mut client, project_id).await;
+        wait_for_state(&mut client, run.id, RunState::Failed).await;
+
+        // The run-scoped command lists the same events the journal holds, oldest first.
+        let listed = match client
+            .call(IpcCommand::RunOutput {
+                id: run.id,
+                after: 0,
+                limit: 100,
+            })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Replay { events } => events,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let seen: Vec<(String, serde_json::Value)> = listed
+            .iter()
+            .map(|event| (event.event_type.clone(), payload(event)))
+            .collect();
+        let kinds: Vec<&str> = seen.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "run_output",
+                "run_tool_call",
+                "run_tool_call",
+                "run_output",
+                "run_error"
+            ],
+            "{seen:?}"
+        );
+        assert_eq!(seen[0].1["text"], "before ");
+        assert_eq!(seen[1].1["title"], "Write hello.txt");
+        assert_eq!(seen[1].1["status"], "pending");
+        assert_eq!(seen[2].1["status"], "completed");
+        assert_eq!(seen[3].1["text"], "after");
+        assert!(seen[4].1["message"].as_str().unwrap().contains("boom"));
+        let stored = format!("{seen:?}");
+        assert!(!stored.contains("supersecret"), "{stored}");
+        assert!(stored.contains("[redacted]"), "{stored}");
+        let sequences: Vec<u64> = listed.iter().map(|event| event.seq).collect();
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        // Same events through the general journal, in the same order.
+        let journaled = journal(&mut client).await;
+        let in_journal: Vec<u64> = journaled
+            .iter()
+            .filter(|event| sequences.contains(&event.seq))
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(in_journal, sequences);
+    });
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+async fn start_in_opencode(client: &mut IpcClient, project_id: u64) -> Run {
+    let started = client
+        .call(IpcCommand::StartRun {
+            scenario: Scenario::Hang,
+            project_id: Some(project_id),
+            prompt: Some("go".to_owned()),
+            runtime: Some("opencode".to_owned()),
+        })
+        .await
+        .unwrap();
+    let ResponseBody::Run(run) = started else {
+        panic!("unexpected start response: {started:?}")
+    };
+    run
+}
+
 fn make_repository(path: &Path) -> String {
     fs::create_dir_all(path).unwrap();
     git(path, &["init", "-q"]);

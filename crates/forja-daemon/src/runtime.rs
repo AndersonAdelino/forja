@@ -54,19 +54,17 @@ pub(crate) struct End {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     /// Text from the agent. `stream` is "stdout" or "stderr" for process runtimes.
-    Message {
-        stream: &'static str,
-        text: String,
-    },
+    Message { stream: &'static str, text: String },
     ToolCall {
+        /// Title when the agent gave one.
         name: String,
+        /// "pending", "in_progress", "completed", "failed" or the update kind.
+        status: String,
+        /// Raw input or output, already capped.
         input: String,
     },
     /// Placeholder: the permission flow itself is a later version's work.
-    PermissionRequest {
-        id: String,
-        action: String,
-    },
+    PermissionRequest { id: String, action: String },
     /// A problem that did not end the session (the end is always [`Event::End`]).
     Error(String),
     /// Always the last event, emitted once, after everything the agent wrote.
