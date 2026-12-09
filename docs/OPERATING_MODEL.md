@@ -1,7 +1,7 @@
-# Modelo operacional (visão, não escopo Genesis)
+# Operating model (vision, not Genesis scope)
 
-Company → Ecosystem (opcional) → Project → Employee → WorkItem → Run. Role Pack versionado define competências, skills, workflows, permissões e avaliações. Employee não é sessão, modelo nem worktree. Identidade persistente, memória de projeto curada, contexto de run efêmero. Sem criação livre de cargos no produto.
+Company → Ecosystem (optional) → Project → Employee → WorkItem → Run. A versioned Role Pack defines competencies, skills, workflows, permissions and evaluations. An Employee is not a session, a model or a worktree. Persistent identity, curated project memory, ephemeral run context. No free-form role creation in the product.
 
-COO no nível empresa; PM, Tech Lead, Full Stack e QA dedicados por projeto por padrão; DevOps/SRE e AppSec podem ser compartilhados. Transferências explícitas. Um trabalho ativo por funcionário por padrão. Globalmente um job ativo inicialmente; medir antes de aumentar.
+COO at company level; dedicated PM, Tech Lead, Full Stack and QA per project by default; DevOps/SRE and AppSec may be shared. Transfers are explicit. One active task per employee by default. One active job globally at first; measure before increasing.
 
-Fluxos por risco: baixo → dev + checks determinísticos; médio → validação direcionada; alto → QA/AppSec/tech lead quando exigidos, checks paralelos e aprovação humana. Gate de evidência, nunca afirmação textual. Playwright Test Agents para criar/manter testes, não obrigatório em todo PR. Nenhum deploy autônomo na fase inicial.
+Flows by risk: low → dev + deterministic checks; medium → targeted validation; high → QA/AppSec/tech lead when required, parallel checks and human approval. The gate is evidence, never a textual claim. Playwright Test Agents to create and maintain tests, not mandatory on every PR. No autonomous deploy in the initial phase.
