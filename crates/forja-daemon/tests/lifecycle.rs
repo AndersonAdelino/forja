@@ -785,3 +785,98 @@ impl Drop for TestDirectory {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn projects_are_added_listed_and_removed_over_ipc_without_touching_disk() {
+    let directory = TestDirectory::new("projects");
+    let repos = TestDirectory::new("projects-repos");
+    let repo = repos.path().join("my-repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join("keep.txt"), "data").unwrap();
+    let plain = repos.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let add = |path: &Path, name: Option<&str>| IpcCommand::AddProject {
+            path: path.to_string_lossy().into_owned(),
+            name: name.map(str::to_owned),
+        };
+
+        let project = match client.call(add(&repo, None)).await.unwrap() {
+            ResponseBody::Project(project) => project,
+            other => panic!("unexpected add response: {other:?}"),
+        };
+        assert_eq!(project.name, "my-repo");
+        assert!(!project.path.starts_with(r"\\?\"), "{}", project.path);
+
+        assert_eq!(
+            error_code(&mut client, add(&repo, Some("again"))).await,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            error_code(&mut client, add(&plain, None)).await,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            error_code(&mut client, add(&repos.path().join("missing"), None)).await,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            error_code(&mut client, add(&repo.join("keep.txt"), None)).await,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            error_code(&mut client, add(&plain, Some("bad\nname"))).await,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            error_code(&mut client, IpcCommand::ListProjects { limit: 0 }).await,
+            ErrorCode::InvalidRequest
+        );
+
+        match client
+            .call(IpcCommand::ListProjects { limit: 10 })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Projects { projects } => {
+                assert_eq!(projects, std::slice::from_ref(&project))
+            }
+            other => panic!("unexpected list response: {other:?}"),
+        }
+
+        match client
+            .call(IpcCommand::RemoveProject { id: project.id })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Project(removed) => assert_eq!(removed, project),
+            other => panic!("unexpected remove response: {other:?}"),
+        }
+        assert_eq!(
+            error_code(&mut client, IpcCommand::RemoveProject { id: project.id }).await,
+            ErrorCode::NotFound
+        );
+        match client
+            .call(IpcCommand::ListProjects { limit: 10 })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Projects { projects } => assert!(projects.is_empty()),
+            other => panic!("unexpected list response: {other:?}"),
+        }
+    });
+    assert_eq!(fs::read_to_string(repo.join("keep.txt")).unwrap(), "data");
+    assert!(repo.join(".git").is_dir());
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
