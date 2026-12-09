@@ -656,6 +656,115 @@ async fn heartbeat_benchmark() {
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }
 
+/// Workshop release measurements (FOR-26). Run on an idle machine:
+/// `cargo test --release -p forja-daemon --test lifecycle workshop_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn workshop_benchmark() {
+    let directory = TestDirectory::new("bench-workshop");
+    let repo = directory.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    for index in 0..300 {
+        fs::write(repo.join(format!("file-{index}.txt")), "x".repeat(2048)).unwrap();
+    }
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "files",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let data = directory.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let mut daemon = ChildGuard::spawn(&data);
+    wait_for_status(&data, "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(&data)).await;
+    let ResponseBody::Project(project) = client
+        .call(IpcCommand::AddProject {
+            path: repo.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected add response");
+    };
+
+    let (mut create, mut cleanup, mut peak) = (Vec::new(), Vec::new(), 0);
+    for _ in 0..20 {
+        let started = Instant::now();
+        let ResponseBody::Run(run) = client
+            .call(IpcCommand::StartRun {
+                scenario: Scenario::Hang,
+                project_id: Some(project.id),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected start response");
+        };
+        create.push(started.elapsed());
+        let ResponseBody::Diagnostics(metrics) =
+            client.call(IpcCommand::GetDiagnostics).await.unwrap()
+        else {
+            panic!("unexpected diagnostics response");
+        };
+        peak = peak.max(metrics.private_bytes);
+        let started = Instant::now();
+        cancel(&mut client, run.id).await;
+        cleanup.push(started.elapsed());
+        let worktree = run.worktree_path.unwrap();
+        assert!(!Path::new(&worktree).exists(), "worktree left behind");
+    }
+    report("start with worktree (300 files)", create);
+    report("cancel and cleanup of the worktree", cleanup);
+    eprintln!("daemon private bytes with an active worktree run, max of 20: {peak}");
+    let leftovers = fs::read_dir(data.join("worktrees")).map_or(0, Iterator::count);
+    eprintln!("entries left in worktrees dir: {leftovers}");
+    assert_eq!(leftovers, 0);
+
+    assert!(command(&data, "stop").status().unwrap().success());
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
 /// Nearest-rank percentiles.
 fn report(label: &str, mut samples: Vec<Duration>) {
     samples.sort();
@@ -695,13 +804,22 @@ async fn cancel(client: &mut IpcClient, id: u64) -> Run {
     }
 }
 
+/// Asks the OS directly (no helper process, so it cannot hang on a loaded machine).
 fn is_alive(pid: u32) -> bool {
-    let list = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-        .unwrap();
-    assert!(list.status.success());
-    stdout(&list).contains(&format!("\"{pid}\""))
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    // SAFETY: plain handle calls; the handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
 }
 
 async fn connect_when_ready(paths: &AppPaths) -> IpcClient {
