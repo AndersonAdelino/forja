@@ -65,6 +65,9 @@ async fn start_run(
     state: State<'_, SharedDaemon>,
     scenario: Scenario,
     project_id: Option<u64>,
+    prompt: Option<String>,
+    runtime: Option<String>,
+    permission_mode: Option<String>,
 ) -> Result<Run, String> {
     expect_run(
         request(
@@ -72,13 +75,23 @@ async fn start_run(
             Command::StartRun {
                 scenario,
                 project_id,
-                prompt: None,
-                runtime: None,
-                permission_mode: None,
+                prompt,
+                runtime,
+                permission_mode,
             },
         )
         .await?,
     )
+}
+
+/// The model the opencode runtime uses (read-only in the UI). Same rule as the daemon: the
+/// daemon inherits this process's environment.
+#[tauri::command]
+fn opencode_model() -> String {
+    std::env::var("FORJA_OPENCODE_MODEL")
+        .ok()
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| "opencode-go/deepseek-v4.1-flash".to_owned())
 }
 
 #[tauri::command]
@@ -110,7 +123,7 @@ fn expect_project(body: ResponseBody) -> Result<Project, String> {
     }
 }
 
-/// Permission requests of an active run that wait for the human (FOR-33 builds the UI).
+/// Permission requests of an active run that wait for the human .
 #[tauri::command]
 async fn list_pending_permissions(
     state: State<'_, SharedDaemon>,
@@ -166,6 +179,7 @@ pub fn run() {
             list_runs,
             run_output,
             start_run,
+            opencode_model,
             cancel_run,
             list_pending_permissions,
             answer_permission,
