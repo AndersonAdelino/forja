@@ -41,35 +41,13 @@ fn validate_repository(path: &str) -> io::Result<PathBuf> {
     if path.trim().is_empty() || path.contains('\0') {
         return Err(invalid("project path is empty or malformed"));
     }
-    // FOR-24: stricter checks (symlinks, reserved names, device paths) plug in here.
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|error| invalid(format!("project path is not accessible: {}", error.kind())))?;
-    let canonical = strip_verbatim_prefix(canonical);
-    if !canonical.is_dir() {
-        return Err(invalid("project path is not a directory"));
-    }
+    let canonical = crate::paths::validate_project_path(std::path::Path::new(path))
+        .map_err(|error| invalid(format!("project path rejected: {error}")))?;
     // `.git` is a directory in a clone and a file in a worktree or submodule.
     if !canonical.join(".git").exists() {
         return Err(invalid("project path is not a Git repository"));
     }
     Ok(canonical)
-}
-
-/// `canonicalize` returns `\\?\C:\...` on Windows. Drop the prefix for plain drive paths only;
-/// UNC (`\\?\UNC\...`) and paths too long for legacy APIs keep it.
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        let drive = bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && bytes[2] == b'\\';
-        if drive && rest.len() < 260 {
-            return PathBuf::from(rest);
-        }
-    }
-    path
 }
 
 fn validate_name(name: &str) -> io::Result<String> {
@@ -288,9 +266,12 @@ mod tests {
         add(&mut db, &repo, Some(&"x".repeat(100))).unwrap();
         assert_eq!(kind(add(&mut db, &repo, None)), ErrorKind::AlreadyExists);
         // A path spelled differently still resolves to the same project.
-        let separator = std::path::MAIN_SEPARATOR;
-        let alias = format!("{repo}{separator}..{separator}repo");
+        let alias = repo.replace('\\', "/").to_uppercase();
         assert_eq!(kind(add(&mut db, &alias, None)), ErrorKind::AlreadyExists);
+        // `..` is refused outright (FOR-24), not resolved.
+        let separator = std::path::MAIN_SEPARATOR;
+        let dotted = format!("{repo}{separator}..{separator}repo");
+        assert_eq!(kind(add(&mut db, &dotted, None)), ErrorKind::InvalidInput);
 
         assert_eq!(list(&db, 0).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert_eq!(
@@ -306,18 +287,5 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(".git"), "gitdir: elsewhere").unwrap();
         add(&mut database(), dir.to_str().unwrap(), None).unwrap();
-    }
-
-    #[test]
-    fn only_plain_drive_verbatim_prefixes_are_stripped() {
-        let strip = |text: &str| strip_verbatim_prefix(PathBuf::from(text));
-        assert_eq!(strip(r"\\?\C:\work\repo"), PathBuf::from(r"C:\work\repo"));
-        assert_eq!(
-            strip(r"\\?\UNC\srv\share"),
-            PathBuf::from(r"\\?\UNC\srv\share")
-        );
-        assert_eq!(strip(r"C:\work"), PathBuf::from(r"C:\work"));
-        let long = format!(r"\\?\C:\{}", "a".repeat(300));
-        assert_eq!(strip(&long), PathBuf::from(&long));
     }
 }
