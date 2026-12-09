@@ -10,10 +10,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{AppPaths, Run, RunState, RunUpdate, Scenario, runs};
+use crate::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, projects, runs};
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,6 +242,25 @@ impl StoreHandle {
             .await
     }
 
+    /// Registers a local Git repository. `AlreadyExists` for a duplicate path, `InvalidInput`
+    /// for a bad path or name.
+    pub async fn add_project(&self, path: String, name: Option<String>) -> io::Result<Project> {
+        self.with(move |connection| projects::add(connection, &path, name.as_deref()))
+            .await
+    }
+
+    /// Newest first.
+    pub async fn list_projects(&self, limit: usize) -> io::Result<Vec<Project>> {
+        self.with(move |connection| projects::list(connection, limit))
+            .await
+    }
+
+    /// Forgets the project. Files on disk are never touched.
+    pub async fn remove_project(&self, id: u64) -> io::Result<Project> {
+        self.with(move |connection| projects::remove(connection, id))
+            .await
+    }
+
     /// Returns the newest events, oldest first.
     pub async fn recent(&self, limit: usize) -> io::Result<Vec<Event>> {
         let newest = self.latest_seq().await?;
@@ -369,6 +388,11 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
     }
     if current < 2 {
         transaction.execute_batch(runs::SCHEMA).map_err(sql_error)?;
+    }
+    if current < 3 {
+        transaction
+            .execute_batch(projects::SCHEMA)
+            .map_err(sql_error)?;
     }
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -562,6 +586,32 @@ mod tests {
             .unwrap();
         assert_eq!(events, 1);
         assert!(crate::runs::list(&connection, 1).unwrap().is_empty());
+        assert!(crate::projects::list(&connection, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_v2_database_with_runs_upgrades_to_v3_keeping_its_data() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+        apply_status(&mut connection, DaemonStatus::Running).unwrap();
+        crate::runs::start(&mut connection, &crate::Scenario::Hang).unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        // 1 status event + 1 run_state event, and the run itself, survive.
+        let events: i64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 2);
+        assert_eq!(crate::runs::list(&connection, 5).unwrap().len(), 1);
+        assert!(crate::projects::list(&connection, 5).unwrap().is_empty());
     }
 
     #[test]
