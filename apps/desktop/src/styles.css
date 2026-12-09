@@ -169,6 +169,9 @@ h1 {
 .run-hint { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
 .run-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; margin: 0; padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
 p.run-meta { display: block; }
+.run-result { padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.run-result p { margin: 0 0 8px; color: var(--muted); }
+.run-result ul { max-height: 120px; overflow: auto; margin: 0 0 8px; padding-left: 18px; font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .run-meta dt { font-family: var(--mono); font-size: 10px; }
 .run-meta dd { margin: 0; color: var(--text); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .run-error { margin: 0 0 12px; padding: 10px 14px; border-left: 2px solid var(--bad); font-size: 12px; background: var(--panel); }

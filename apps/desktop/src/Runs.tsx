@@ -20,6 +20,12 @@ type Run = {
   project_id: number | null;
   branch: string | null;
   worktree_path: string | null;
+  result:
+    | { status: "kept"; files: string[]; total_files: number }
+    | { status: "no_changes" }
+    | { status: "preserved"; error: string }
+    | { status: "discarded" }
+    | null;
 };
 
 type Chunk = { seq: number; kind: "stdout" | "stderr" | "note" | "tool" | "error" | "perm"; text: string };
@@ -230,6 +236,30 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   };
 
   const current = runs.find((run) => run.id === (selected ?? runs[0]?.id));
+  // The list omits file names; they are fetched for the run on screen only.
+  const [changed, setChanged] = useState<{ id: number; files: string[] }>({ id: 0, files: [] });
+  const [discarding, setDiscarding] = useState<number | null>(null);
+  const keptId = current?.result?.status === "kept" ? current.id : null;
+  useEffect(() => {
+    setDiscarding(null);
+    if (keptId === null) return;
+    invoke<Run>("get_run", { id: keptId })
+      .then((run) => setChanged({ id: keptId, files: run.result?.status === "kept" ? run.result.files : [] }))
+      .catch(() => setChanged({ id: 0, files: [] }));
+  }, [keptId]);
+  const files = current && changed.id === current.id ? changed.files : [];
+  const discard = async (id: number) => {
+    setBusy(true);
+    setError("");
+    try {
+      const run = await invoke<Run>("discard_result", { id });
+      setRuns((all) => all.map((other) => (other.id === run.id ? run : other)));
+    } catch (failure) {
+      setError(readable(String(failure)));
+    }
+    setDiscarding(null);
+    setBusy(false);
+  };
   const hasActive = runs.some(active);
   const refreshProjects = async () => setProjects(await invoke<Project[]>("list_projects"));
   // A removed project falls back to "No project".
@@ -374,8 +404,41 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
                 <dt>Project</dt>
                 <dd>{runProject?.name ?? `#${current.project_id} (removed)`}</dd>
                 {current.branch && (<><dt>Branch</dt><dd>{current.branch}</dd></>)}
-                {current.worktree_path && (<><dt>Worktree</dt><dd>{current.worktree_path}</dd></>)}
+                {current.worktree_path && (active(current) || current.result?.status === "preserved") && (<><dt>Worktree</dt><dd>{current.worktree_path}</dd></>)}
               </dl>
+            )}
+            {current.result?.status === "no_changes" && <p className="run-meta">No changes: the worktree and branch were removed.</p>}
+            {current.result?.status === "discarded" && <p className="run-meta">Result discarded: the branch was deleted.</p>}
+            {current.result?.status === "preserved" && (
+              <p className="run-warning" role="note">
+                The changes could not be committed, so nothing was deleted: the worktree and branch are still there. {current.result.error}
+              </p>
+            )}
+            {current.result?.status === "kept" && (
+              <section className="run-result" aria-label="Kept result">
+                <p>Changes kept on branch {current.branch}. Changed files: {current.result.total_files}.</p>
+                {files.length > 0 && (
+                  <ul tabIndex={0} aria-label="Changed files">
+                    {files.map((file) => <li key={file}>{file}</li>)}
+                    {current.result.total_files > files.length && <li>and {current.result.total_files - files.length} more</li>}
+                  </ul>
+                )}
+                {discarding === current.id ? (
+                  <div className="permission-actions" role="group" aria-label="Confirm discard">
+                    <span role="alert">Delete {current.branch} and its changes? Forja cannot undo this.</span>
+                    <button type="button" className="refresh-button danger-button" disabled={busy || !online} onClick={() => void discard(current.id)}>
+                      Delete branch
+                    </button>
+                    <button type="button" className="refresh-button" disabled={busy} onClick={() => setDiscarding(null)} autoFocus>
+                      Keep
+                    </button>
+                  </div>
+                ) : (
+                  <button type="button" className="refresh-button danger-button" disabled={busy || !online} onClick={() => setDiscarding(current.id)}>
+                    Discard
+                  </button>
+                )}
+              </section>
             )}
             {pending.runId === current.id && pending.items.length > 0 && (
               <section className="permissions" aria-labelledby="perm-title">
