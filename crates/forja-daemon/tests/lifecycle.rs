@@ -138,10 +138,14 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
 
         let done = wait_for_state(&mut client, first.id, RunState::Succeeded).await;
         assert_eq!(done.exit_code, Some(0));
+        // Neither agent has children: its console host must not be reported as one.
+        assert_eq!(done.reason, None);
 
         let crashed = start(&mut client, Scenario::Crash { code: 7 }).await;
         let crashed = wait_for_state(&mut client, crashed.id, RunState::Failed).await;
         assert_eq!(crashed.exit_code, Some(7));
+        let reason = crashed.reason.as_deref().unwrap();
+        assert!(!reason.contains("descendant"), "{reason}");
 
         assert_eq!(
             error_code(&mut client, IpcCommand::GetRun { id: 999 }).await,
@@ -337,6 +341,37 @@ async fn cancel_ends_the_whole_tree_and_is_idempotent() {
     assert_eq!(
         error_code(&mut client, IpcCommand::CancelRun { id: run.id + 99 }).await,
         ErrorCode::NotFound
+    );
+
+    // Output is served per run: only this run's chunks, resumable by sequence number.
+    let ResponseBody::Replay { events } = client
+        .call(IpcCommand::RunOutput {
+            id: run.id,
+            after: 0,
+            limit: 100,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected output response");
+    };
+    assert_eq!(
+        events,
+        output(&journal(&mut client).await, run.id)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    let after = events.last().unwrap().seq;
+    assert_eq!(
+        client
+            .call(IpcCommand::RunOutput {
+                id: run.id,
+                after,
+                limit: 100
+            })
+            .await
+            .unwrap(),
+        ResponseBody::Replay { events: Vec::new() }
     );
 
     // The slot is free again, and cancelling an old run leaves the new one alone.

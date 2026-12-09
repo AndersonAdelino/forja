@@ -165,6 +165,18 @@ impl StoreHandle {
         receive.await.map_err(|_| disconnected())?
     }
 
+    /// Output of one run after the cursor, oldest first.
+    pub async fn run_output(&self, id: u64, after: u64, limit: usize) -> io::Result<Vec<Event>> {
+        if limit == 0 || limit > MAX_REPLAY_EVENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("replay limit must be between 1 and {MAX_REPLAY_EVENTS}"),
+            ));
+        }
+        self.with(move |connection| runs::output(connection, id, after, limit))
+            .await
+    }
+
     /// Runs `work` on the SQLite thread, keeping the single-writer rule.
     async fn with<T: Send + 'static>(
         &self,
@@ -444,16 +456,18 @@ fn read_replay(connection: &Connection, after: u64, limit: usize) -> io::Result<
         )
         .map_err(sql_error)?;
     let rows = statement
-        .query_map(params![after, limit], |row| {
-            Ok(Event {
-                seq: sqlite_u64(row.get(0)?, 0)?,
-                event_type: row.get(1)?,
-                payload_json: row.get(2)?,
-                created_at: sqlite_u64(row.get(3)?, 3)?,
-            })
-        })
+        .query_map(params![after, limit], row_to_event)
         .map_err(sql_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
+}
+
+pub(crate) fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        seq: sqlite_u64(row.get(0)?, 0)?,
+        event_type: row.get(1)?,
+        payload_json: row.get(2)?,
+        created_at: sqlite_u64(row.get(3)?, 3)?,
+    })
 }
 
 fn backup(connection: &Connection, path: &Path) -> io::Result<()> {

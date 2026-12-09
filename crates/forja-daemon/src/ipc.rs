@@ -81,13 +81,18 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
-                    command @ (Command::Replay { .. } | Command::Recent { .. }) => {
+                    command @ (Command::Replay { .. }
+                    | Command::Recent { .. }
+                    | Command::RunOutput { .. }) => {
                         let keep_newest = matches!(command, Command::Recent { .. });
                         let events = match command {
                             Command::Replay { after, limit } => {
                                 store.replay(after, limit as usize).await
                             }
                             Command::Recent { limit } => store.recent(limit as usize).await,
+                            Command::RunOutput { id, after, limit } => {
+                                store.run_output(id, after, limit as usize).await
+                            }
                             _ => unreachable!("matched journal commands only"),
                         };
                         let response = match events {
