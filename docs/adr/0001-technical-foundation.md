@@ -1,13 +1,13 @@
-# ADR 0001 — Fundação técnica
+# ADR 0001: Technical foundation
 
-Data: 2026-12-01. Status: baseline de implementação Genesis; hipóteses assinaladas exigem PoC.
+Date: 2026-12-01. Status: Genesis implementation baseline; marked hypotheses require a proof of concept.
 
-Contexto: desktop local-first Windows, 12–24 GB RAM, minimizar tempo e overhead, primeiro cliente a própria Forja.
+Context: local-first Windows desktop, 12–24 GB RAM, minimize time and overhead, first customer is Forja itself.
 
-Escolhas: Rust + Tokio; Tauri 2 + React/TS; daemon separado user-mode; SQLite WAL/rusqlite bundled; estado transacional + journal; IPC local (interprocess candidato); Git CLI e worktrees para futuro; Job Objects para futuro supervisor. Sem serviços externos obrigatórios.
+Choices: Rust + Tokio; Tauri 2 + React/TS; separate user-mode daemon; SQLite WAL with bundled rusqlite; transactional state + journal; local IPC (interprocess as candidate); Git CLI and worktrees for the future; Job Objects for the future supervisor. No mandatory external services.
 
-Alternativas adiadas: Electron (reconsiderar se WebView/IPC inviáveis); SQLx/pool, PostgreSQL, Redis, microsserviços, event sourcing integral, PTY universal, ACP v2, banco vetorial. Adapter híbrido em vez de ACP exclusivo. Não copiar Roy sem licença.
+Deferred alternatives: Electron (reconsider if WebView/IPC prove unworkable); SQLx/pool, PostgreSQL, Redis, microservices, full event sourcing, universal PTY, ACP v2, vector database. Hybrid adapter instead of ACP only. Do not copy Roy without a license.
 
-Critérios: compilar e empacotar no Windows, fechar/reabrir UI e reconectar, persistir eventos, testes determinísticos, medir performance. Interprocess, framing, ACL, geração TS, limites e concorrência dependem de PoCs. Documentar desvios com evidência.
+Criteria: compile and package on Windows, close/reopen the UI and reconnect, persist events, deterministic tests, measured performance. Interprocess, framing, ACL, TS generation, limits and concurrency depend on proofs of concept. Document deviations with evidence.
 
-Referências: docs/research/001-reference-architecture.md e 002-runtime-desktop-core.md; https://v2.tauri.app/concept/architecture/ ; https://sqlite.org/wal.html ; https://docs.rs/interprocess/latest/interprocess/ ; https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects .
+References: docs/research/001-reference-architecture.md and 002-runtime-desktop-core.md; https://v2.tauri.app/concept/architecture/ ; https://sqlite.org/wal.html ; https://docs.rs/interprocess/latest/interprocess/ ; https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects .

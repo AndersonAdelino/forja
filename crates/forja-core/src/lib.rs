@@ -35,7 +35,7 @@ impl AppPaths {
             )
         })?;
         Ok(Self::at(
-            PathBuf::from(local_app_data).join("com.groupia.forja"),
+            PathBuf::from(local_app_data).join("com.zenithon.forja"),
         ))
     }
 

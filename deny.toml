@@ -20,10 +20,6 @@ allow = [
     "Zlib",
 ]
 
-[licenses.private]
-# Workspace crates are publish = false with license "UNLICENSED" (not valid SPDX).
-ignore = true
-
 [bans]
 multiple-versions = "warn"
 

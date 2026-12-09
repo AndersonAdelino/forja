@@ -1,11 +1,11 @@
-# Arquitetura
+# Architecture
 
-Baseline Genesis: Tauri 2 + React/TypeScript, daemon Rust user-mode independente (forjad), Tokio, SQLite/WAL via rusqlite bundled, IPC local autenticado (interprocess candidato). UI descartável, não autoridade; daemon dono do estado. Named pipes no Windows, sockets locais no Unix futuramente. ACL do usuário, instância única, framing limitado/versionado, request IDs, replay por sequência; não abrir porta TCP. Daemon sobrevive ao fechamento da UI se houver trabalho ativo, encerra de forma controlada quando ocioso conforme política.
+Genesis baseline: Tauri 2 + React/TypeScript, independent user-mode Rust daemon (forjad), Tokio, SQLite/WAL through bundled rusqlite, authenticated local IPC (interprocess as candidate). The UI is disposable, not an authority; the daemon owns the state. Named pipes on Windows, local sockets on Unix later. Per-user ACL, single instance, bounded and versioned framing, request IDs, replay by sequence; no TCP port. The daemon survives the UI being closed if work is active, and shuts down in a controlled way when idle according to policy.
 
-SQLite: thread dedicada, fila limitada, transações curtas, migrations, synchronous FULL inicialmente, busy timeout, estado atual + journal na mesma transação; backup por API SQLite. Não criar event sourcing integral. Dados em diretório de aplicação do usuário; sem segredos no DB.
+SQLite: dedicated thread, bounded queue, short transactions, migrations, synchronous FULL initially, busy timeout, current state + journal in the same transaction; backup through the SQLite API. No full event sourcing. Data in the user's application directory; no secrets in the database.
 
-Organização conceitual inicial: apps/desktop (Tauri), crates/forja-core, forja-daemon, forja-runtime, forja-protocol. Criar apenas crates que tenham código necessário agora. Runtime real, worktrees e supervisor completo entram depois de Genesis.
+Initial conceptual layout: apps/desktop (Tauri), crates/forja-core, forja-daemon, forja-runtime, forja-protocol. Create only the crates whose code is needed now. Real runtime, worktrees and the full supervisor come after Genesis.
 
-Futuro: interface interna de runtime neutra, ACP v1 quando suportado, adaptadores nativos quando vantajosos (OpenCode ACP primeiro, Codex App Server e Claude Code local conforme testes e termos oficiais). Git CLI; worktrees por run; Windows Job Objects com controle de árvore de processos; pipes por padrão e PTY somente quando necessário. Eventos normalizados, journal durável, leases com fencing, idempotência e reconciliação antes de retry. Não tratar worktree/Job Object como sandbox.
+Future: a neutral internal runtime interface, ACP v1 where supported, native adapters where advantageous (OpenCode ACP first, Codex App Server and local Claude Code according to tests and official terms). Git CLI; one worktree per run; Windows Job Objects with process-tree control; pipes by default and PTY only when necessary. Normalized events, durable journal, leases with fencing, idempotency and reconciliation before retry. A worktree or Job Object must not be treated as a sandbox.
 
-Referências: docs/research/; ADR 0001. Decisões experimentais devem ser registradas com dados.
+References: docs/research/; ADR 0001. Experimental decisions must be recorded with data.

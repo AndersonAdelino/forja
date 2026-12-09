@@ -1,7 +1,9 @@
-# Visão
+# Vision
 
-Forja é uma fábrica de software autônoma, não uma plataforma genérica de chatbots. O proprietário cria empresas, projetos e contrata funcionários digitais de cargos oficiais com nome, avatar, identidade, memória, ferramentas e permissões. A esteira visual representa trabalho real e evidências, não um jogo.
+Forja is an autonomous software factory, not a generic chatbot platform. The owner creates companies and projects and hires digital employees with official roles, each with a name, avatar, identity, memory, tools and permissions. The visual assembly line represents real work and evidence, not a game.
 
-Primeiro cliente: a própria Forja (dogfooding incremental); depois, o ecossistema Hortfy. Produto desktop instalável, Windows primeiro, local-first, inicialmente privado e posteriormente open source após decisão de licença.
+First customer: Forja itself (incremental dogfooding); later, the Hortfy ecosystem. Installable desktop product, Windows first, local-first.
 
-Valor: reduzir tempo entre necessidade e software funcional, validado e publicado, sem sacrificar segurança e qualidade. Métricas: lead time, espera, retrabalho, regressões, custo de tokens e recursos.
+Free and open source under Apache 2.0, owned by Zenithon LTDA, with English as the official language. Community and international adoption come first; monetization later, if it makes sense.
+
+Value: shorten the time between a need and working, validated, published software, without sacrificing security and quality. Metrics: lead time, waiting, rework, regressions, token and resource cost.

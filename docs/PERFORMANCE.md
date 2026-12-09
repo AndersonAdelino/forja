@@ -1,18 +1,18 @@
-# Desempenho
+# Performance
 
-Orçamentos iniciais, não resultados medidos. Referência: Windows 12–24 GB RAM, registrar hardware, SO, build release, método, versão e cenário.
+Initial budgets, not measured results. Reference: Windows with 12–24 GB RAM; record hardware, OS, release build, method, version and scenario.
 
-| Métrica | Meta inicial |
+| Metric | Initial target |
 |---|---|
-| Daemon ocioso | ≤30 MB |
-| Forja ociosa incluindo processos WebView associados | ≤250 MB |
-| CPU ociosa | próxima de zero |
-| Cold start janela utilizável | p95 <2 s |
-| Conexão daemon | p95 <500 ms |
-| Overhead de first event (Heartbeat) | p95 <150 ms |
-| Hard cancel árvore (Heartbeat) | alvo ≤2 s; zero descendentes |
-| Jobs duplicados | zero |
+| Idle daemon | ≤30 MB |
+| Idle Forja including its WebView processes | ≤250 MB |
+| Idle CPU | close to zero |
+| Cold start to usable window | p95 <2 s |
+| Daemon connection | p95 <500 ms |
+| First-event overhead (Heartbeat) | p95 <150 ms |
+| Hard cancel of the process tree (Heartbeat) | target ≤2 s; zero descendants |
+| Duplicate jobs | zero |
 
-Medir árvore completa, preferir private working set/commit com metodologia explícita e registrar working set separado. Repetir cold start (20 rodadas se viável), reportar amostra, p50/p95. Debug separado de release. Medir picos de agentes/builds/QA quando existirem; não prometer limites sem medição. Sem dados: reportar desconhecido.
+Measure the whole process tree, prefer private working set/commit with an explicit method and record working set separately. Repeat cold start (20 rounds if feasible), report the sample and p50/p95. Keep debug apart from release. Measure agent/build/QA peaks once they exist; do not promise limits without measurement. Without data, report "unknown".
 
-Filas e payloads limitados, replay paginado, logs com retenção, sem polling agressivo; suspender coleta visual quando janela fechada. Funcionários ociosos sem subprocesso. Scheduler futuro com orçamento adaptativo, reserva de RAM, um job por padrão. Docker/WSL não obrigatório. Cache de dependências só quando seguro e medido. Investigar regressões sem bloquear indefinidamente por metas experimentais.
+Bounded queues and payloads, paginated replay, logs with retention, no aggressive polling; suspend visual collection when the window is closed. Idle employees have no subprocess. Future scheduler with an adaptive budget, RAM reserve and one job by default. Docker/WSL not required. Dependency caching only when safe and measured. Investigate regressions without blocking indefinitely on experimental targets.
