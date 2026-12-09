@@ -9,23 +9,30 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::ptr::null;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenThread, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
+    WaitForSingleObject,
+};
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 // ponytail: a run lists at most 64 processes; raise the buffer if real agents fan out wider.
 const MAX_LISTED: usize = 64;
+/// How long [`Job::wait_gone`] waits for terminated processes to finish exiting.
+const EXIT_WAIT: Duration = Duration::from_secs(5);
 
 struct Handle(HANDLE);
 
@@ -44,7 +51,11 @@ impl Drop for Handle {
 
 /// Dropping the last handle terminates every process still in the job (kill-on-close), which
 /// also covers a daemon crash: the OS closes the handle and the whole tree dies with it.
-pub(crate) struct Job(Handle);
+pub(crate) struct Job {
+    handle: Handle,
+    /// Processes `terminate` killed that may still be exiting.
+    dying: Mutex<Vec<Handle>>,
+}
 
 impl Job {
     fn new() -> io::Result<Self> {
@@ -53,14 +64,24 @@ impl Job {
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let job = Self(Handle(raw));
-        // SAFETY: an all-zero limit struct is valid; only the flag below is set.
+        let job = Self {
+            handle: Handle(raw),
+            dying: Mutex::default(),
+        };
+        job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+        Ok(job)
+    }
+
+    /// Sets the job's limit flags. The process limit, when flagged, is one.
+    fn limit(&self, flags: u32) -> io::Result<()> {
+        // SAFETY: an all-zero limit struct is valid; only the fields below are set.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags = flags;
+        limits.BasicLimitInformation.ActiveProcessLimit = 1;
         // SAFETY: the pointer and size describe `limits`, which outlives the call.
         let ok = unsafe {
             SetInformationJobObject(
-                (job.0).0,
+                self.handle.0,
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -69,7 +90,7 @@ impl Job {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(job)
+        Ok(())
     }
 
     /// Process ids currently in the job: the agent and every descendant, up to `MAX_LISTED`.
@@ -85,7 +106,7 @@ impl Job {
         // SAFETY: the pointer and size describe `list`, which outlives the call.
         let ok = unsafe {
             QueryInformationJobObject(
-                (self.0).0,
+                self.handle.0,
                 JobObjectBasicProcessIdList,
                 (&raw mut list).cast(),
                 size_of::<IdList>() as u32,
@@ -102,15 +123,44 @@ impl Job {
             .collect())
     }
 
-    /// Ends every process in the job. Safe to call on an already empty job.
+    /// Ends every process in the job. Safe to call on an already empty job. Never blocks:
+    /// Windows kills asynchronously, so use [`Job::wait_gone`] before reporting them dead.
     pub(crate) fn terminate(&self) {
+        // From here on nothing new can join, so the list below is complete.
+        let _ = self.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS);
+        // Opened before the kill: a dying process leaves the job's list before it is gone.
+        if let Ok(mut dying) = self.dying.lock() {
+            for id in self.process_ids().unwrap_or_default() {
+                // SAFETY: only SYNCHRONIZE is requested; null (already gone) is skipped.
+                let process = Handle(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) });
+                if !process.0.is_null() {
+                    dying.push(process);
+                }
+            }
+        }
         // SAFETY: the job handle is valid for the lifetime of `self`.
-        unsafe { TerminateJobObject((self.0).0, 1) };
+        unsafe { TerminateJobObject(self.handle.0, 1) };
+    }
+
+    /// Blocks until every process killed by [`Job::terminate`] has finished exiting (and so
+    /// released its files and pipes), giving up after [`EXIT_WAIT`].
+    pub(crate) fn wait_gone(&self) {
+        let dying = self
+            .dying
+            .lock()
+            .map(|mut dying| std::mem::take(&mut *dying))
+            .unwrap_or_default();
+        let deadline = Instant::now() + EXIT_WAIT;
+        for process in dying {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // SAFETY: the handle is valid and has SYNCHRONIZE access.
+            unsafe { WaitForSingleObject(process.0, left.as_millis() as u32) };
+        }
     }
 
     fn assign(&self, child: &Child) -> io::Result<()> {
         // SAFETY: both handles are valid; the child handle is owned by `child`.
-        if unsafe { AssignProcessToJobObject((self.0).0, child.as_raw_handle()) } == 0 {
+        if unsafe { AssignProcessToJobObject(self.handle.0, child.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())

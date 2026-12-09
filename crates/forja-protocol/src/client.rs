@@ -15,10 +15,21 @@ use crate::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-/// A cancel answers only after the run's end is recorded and its worktree is removed: an ACP
-/// agent that ignores `session/cancel` is killed after a 3 s grace, then git cleans up. On a
-/// loaded machine that could exceed `IO_TIMEOUT`, so the caller saw a failure for a cancel that worked.
-const CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
+/// For commands that answer only after git ran (and, for a cancel, after the agent's grace and
+/// the process tree's exit). On a loaded machine they exceed `IO_TIMEOUT`, and the caller saw a
+/// failure for something that then happened anyway.
+const SLOW_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn response_timeout(command: &Command) -> Duration {
+    match command {
+        Command::StartRun { .. }
+        | Command::StartWorkItem { .. }
+        | Command::CancelRun { .. }
+        | Command::DiscardResult { .. } => SLOW_TIMEOUT,
+        _ => IO_TIMEOUT,
+    }
+}
+
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -83,10 +94,7 @@ impl IpcClient {
 
     pub async fn request(&mut self, request: Request) -> io::Result<Response> {
         let expected_id = request.request_id.clone();
-        let response_timeout = match request.command {
-            Command::CancelRun { .. } => CANCEL_TIMEOUT,
-            _ => IO_TIMEOUT,
-        };
+        let response_timeout = response_timeout(&request.command);
         timeout(IO_TIMEOUT, write_frame(&mut self.stream, &request))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request timed out"))??;
@@ -100,5 +108,25 @@ impl IpcClient {
             ));
         }
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_that_wait_for_git_get_the_long_timeout() {
+        for command in [
+            Command::StartWorkItem {
+                id: 1,
+                permission_mode: None,
+            },
+            Command::CancelRun { id: 1 },
+            Command::DiscardResult { id: 1 },
+        ] {
+            assert_eq!(response_timeout(&command), SLOW_TIMEOUT, "{command:?}");
+        }
+        assert_eq!(response_timeout(&Command::Ping), IO_TIMEOUT);
     }
 }
