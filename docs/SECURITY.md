@@ -39,6 +39,8 @@ Limits: ignored files are lost with the worktree; clean filters configured by th
 
 A work item reaches `review` when its run ends, however it ends; only the commands `AcceptWorkItem` and `RejectWorkItem` close it, and neither merges, pushes or deletes anything. The role pack limits the permission mode of a work item run (`full_access` is refused).
 
+`DeleteWorkItem` is refused while the item runs and deletes only the item record: runs, journal and result branches stay.
+
 Memory notes are written only through the note commands, never from agent output, and are sent to the model verbatim. A note the journal redaction would mask is refused; that check is pattern based and does not prove a note holds no secret.
 
 Limits: these commands are protected by the IPC token only. An agent runs as the same user and, if allowed to execute commands, could read that token and call them, including accepting its own work item.
