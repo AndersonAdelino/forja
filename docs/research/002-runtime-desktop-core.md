@@ -4,19 +4,19 @@
 
 ## Arquitetura recomendada para o desktop e o Runtime Manager
 
-A arquitetura com melhor relação entre simplicidade, robustez e capacidade de evolução é **Tauri 2 para a interface, combinado com um daemon Rust separado e executado no contexto do usuário**, em vez de colocar todo o runtime de agentes dentro do processo Tauri. Tauri usa o WebView do sistema operacional — WebView2 no Windows, WKWebView no macOS e WebKitGTK no Linux — enquanto Electron distribui Chromium e Node.js com o aplicativo. Isso dá ao Tauri uma vantagem estrutural de tamanho de distribuição e footprint inicial, embora qualquer número real de RAM/CPU deva ser medido no hardware-alvo da Forja, e não inferido de benchmarks de terceiros. O Electron, por outro lado, oferece um ambiente Chromium homogêneo entre sistemas, ao custo de carregar esse runtime junto com o produto. citeturn995740search0turn995740search2turn995740search6turn995740search9
+A arquitetura com melhor relação entre simplicidade, robustez e capacidade de evolução é **Tauri 2 para a interface, combinado com um daemon Rust separado e executado no contexto do usuário**, em vez de colocar todo o runtime de agentes dentro do processo Tauri. Tauri usa o WebView do sistema operacional — WebView2 no Windows, WKWebView no macOS e WebKitGTK no Linux — enquanto Electron distribui Chromium e Node.js com o aplicativo. Isso dá ao Tauri uma vantagem estrutural de tamanho de distribuição e footprint inicial, embora qualquer número real de RAM/CPU deva ser medido no hardware-alvo da Forja, e não inferido de benchmarks de terceiros. O Electron, por outro lado, oferece um ambiente Chromium homogêneo entre sistemas, ao custo de carregar esse runtime junto com o produto.
 
 Fontes: https://v2.tauri.app/concept/architecture/ ; https://v2.tauri.app/concept/process-model/ ; https://www.electronjs.org/docs/latest ; https://www.electronjs.org/docs/latest/tutorial/application-distribution
 
-No Windows, Tauri depende do WebView2. O runtime já vem instalado no Windows 11; o bundler pode instalar/verificar o runtime em versões compatíveis do Windows e também oferece modos de distribuição offline ou com runtime fixo. Esses modos aumentam concretamente o pacote: a documentação do Tauri informa aproximadamente +127 MB para o instalador offline e +180 MB para o runtime fixo. Portanto, para a Forja v0.1, a escolha natural é usar o WebView2 evergreen do sistema e oferecer o modo offline apenas se a PoC demonstrar necessidade de instalações sem acesso à Internet. citeturn995740search1turn995740search5
+No Windows, Tauri depende do WebView2. O runtime já vem instalado no Windows 11; o bundler pode instalar/verificar o runtime em versões compatíveis do Windows e também oferece modos de distribuição offline ou com runtime fixo. Esses modos aumentam concretamente o pacote: a documentação do Tauri informa aproximadamente +127 MB para o instalador offline e +180 MB para o runtime fixo. Portanto, para a Forja v0.1, a escolha natural é usar o WebView2 evergreen do sistema e oferecer o modo offline apenas se a PoC demonstrar necessidade de instalações sem acesso à Internet.
 
 Fonte: https://v2.tauri.app/reference/webview-versions/ ; https://v2.tauri.app/reference/config/
 
-O Tauri também possui bundling nativo para Windows com MSI/WiX e NSIS e um plugin oficial de atualização. O Electron tem `autoUpdater` integrado no Windows e macOS, mas não fornece um mecanismo de atualização Linux integrado equivalente. Isso não é decisivo sozinho, porém reduz a quantidade de infraestrutura adicional para uma aplicação Tauri multiplataforma. citeturn995740search3turn995740search4turn493801search3turn493801search6
+O Tauri também possui bundling nativo para Windows com MSI/WiX e NSIS e um plugin oficial de atualização. O Electron tem `autoUpdater` integrado no Windows e macOS, mas não fornece um mecanismo de atualização Linux integrado equivalente. Isso não é decisivo sozinho, porém reduz a quantidade de infraestrutura adicional para uma aplicação Tauri multiplataforma.
 
 Fontes: https://v2.tauri.app/distribute/windows-installer/ ; https://v2.tauri.app/distribute/windows-installer/ ; https://tauri.app/plugin/updater/ ; https://www.electronjs.org/docs/latest/api/auto-updater
 
-A razão principal para **não embutir o Runtime Manager no processo Tauri** é funcional, não estética. A Forja precisa permitir que a janela seja fechada e os funcionários digitais continuem trabalhando. Um runtime embutido poderia manter o processo Tauri vivo em tray, mas isso acoplaria a continuidade dos jobs ao ciclo de vida da UI, às atualizações do frontend e a crashes do WebView ou shell. Um daemon `forjad` independente permite que a UI seja um cliente descartável: ela pode fechar, atualizar ou reiniciar sem matar jobs em andamento. Roy chega a uma separação semelhante: daemon central, sessões long-lived, clientes finos e persistência para retomada; a implementação de Roy é uma referência arquitetural, não uma fonte de código para reutilização porque o próprio repositório declara a licença como **TBD**. citeturn849865search0
+A razão principal para **não embutir o Runtime Manager no processo Tauri** é funcional, não estética. A Forja precisa permitir que a janela seja fechada e os funcionários digitais continuem trabalhando. Um runtime embutido poderia manter o processo Tauri vivo em tray, mas isso acoplaria a continuidade dos jobs ao ciclo de vida da UI, às atualizações do frontend e a crashes do WebView ou shell. Um daemon `forjad` independente permite que a UI seja um cliente descartável: ela pode fechar, atualizar ou reiniciar sem matar jobs em andamento. Roy chega a uma separação semelhante: daemon central, sessões long-lived, clientes finos e persistência para retomada; a implementação de Roy é uma referência arquitetural, não uma fonte de código para reutilização porque o próprio repositório declara a licença como **TBD**.
 
 Fonte: https://github.com/strelov1/roy
 
@@ -59,17 +59,17 @@ A recomendação é, portanto:
 └────────────────────────────────────────────────────────────────┘
 ```
 
-Para o IPC entre `forja-desktop` e `forjad`, **não há necessidade de HTTP local, WebSocket ou gRPC na v0.1**. Uma conexão local por named pipe no Windows e Unix-domain socket nos demais sistemas evita abrir uma porta TCP e simplifica autenticação e descoberta. A crate `interprocess` fornece local sockets assíncronos com Tokio, usa named pipes no Windows e sockets locais em Unix, tem suporte explícito a Windows/Linux/macOS e licença `0BSD OR Apache-2.0`. É uma candidata melhor que inventar abstrações de IPC próprias. citeturn229260search7turn229260search8
+Para o IPC entre `forja-desktop` e `forjad`, **não há necessidade de HTTP local, WebSocket ou gRPC na v0.1**. Uma conexão local por named pipe no Windows e Unix-domain socket nos demais sistemas evita abrir uma porta TCP e simplifica autenticação e descoberta. A crate `interprocess` fornece local sockets assíncronos com Tokio, usa named pipes no Windows e sockets locais em Unix, tem suporte explícito a Windows/Linux/macOS e licença `0BSD OR Apache-2.0`. É uma candidata melhor que inventar abstrações de IPC próprias.
 
 Fontes: https://docs.rs/interprocess/latest/interprocess/ ; https://github.com/kotauskas/interprocess
 
 O protocolo entre UI e daemon deve ser extremamente pequeno e versionado. Exemplo: `Request { request_id, command }`, `Response { request_id, result }` e `Event { seq, job_id, kind, payload }`, com framing length-prefixed ou NDJSON. O estado durável continua no SQLite; IPC não é a fonte de verdade. Ao reconectar, a UI informa o último `seq` conhecido e recebe replay a partir dali. Essa combinação é mais robusta que confiar em eventos Tauri/WebSocket voláteis.
 
-Entre React e o shell Tauri, os commands e events podem ser gerados de Rust para TypeScript. `tauri-specta` faz exatamente isso para Tauri 2, inclusive geração de tipos de eventos, e usa licença MIT. Porém, em 1º de dezembro de 2026 sua documentação ainda usa versões release candidate do Specta v2 e recomenda pins exatos. Por isso, eu não faria dele uma dependência arquitetural fundamental: a opção conservadora é gerar tipos com `typeshare`, da 1Password, que suporta Rust → TypeScript e é MIT/Apache-2.0; `tauri-specta` pode ser adotado se a PoC mostrar estabilidade suficiente. citeturn229260search0turn229260search1turn229260search2turn229260search4
+Entre React e o shell Tauri, os commands e events podem ser gerados de Rust para TypeScript. `tauri-specta` faz exatamente isso para Tauri 2, inclusive geração de tipos de eventos, e usa licença MIT. Porém, em 1º de dezembro de 2026 sua documentação ainda usa versões release candidate do Specta v2 e recomenda pins exatos. Por isso, eu não faria dele uma dependência arquitetural fundamental: a opção conservadora é gerar tipos com `typeshare`, da 1Password, que suporta Rust → TypeScript e é MIT/Apache-2.0; `tauri-specta` pode ser adotado se a PoC mostrar estabilidade suficiente.
 
 Fontes: https://github.com/specta-rs/tauri-specta ; https://specta.dev/docs/tauri-specta ; https://github.com/1Password/typeshare
 
-**Limitação concreta do Tauri para a Forja:** Tauri é um shell desktop, não um supervisor de agentes. Seu plugin shell consegue iniciar sidecars e controla permissões de spawn/execute, e desde `tauri-plugin-shell` 2.5.0 há a opção `processGroup`, que em Windows utiliza Job Object para possibilitar matar a árvore de processos. Isso é útil para ferramentas auxiliares, mas não substitui um Runtime Manager que precise persistir sessões, correlacionar eventos, controlar backpressure, detectar processos mortos, reconciliar estado após crash e sobreviver à UI. Além disso, capabilities do Tauri protegem o frontend contra acesso irrestrito às APIs nativas, mas não constituem sandbox para o agente executado pelo daemon. citeturn493801search0turn493801search1turn493801search2turn493801search5
+**Limitação concreta do Tauri para a Forja:** Tauri é um shell desktop, não um supervisor de agentes. Seu plugin shell consegue iniciar sidecars e controla permissões de spawn/execute, e desde `tauri-plugin-shell` 2.5.0 há a opção `processGroup`, que em Windows utiliza Job Object para possibilitar matar a árvore de processos. Isso é útil para ferramentas auxiliares, mas não substitui um Runtime Manager que precise persistir sessões, correlacionar eventos, controlar backpressure, detectar processos mortos, reconciliar estado após crash e sobreviver à UI. Além disso, capabilities do Tauri protegem o frontend contra acesso irrestrito às APIs nativas, mas não constituem sandbox para o agente executado pelo daemon.
 
 Fontes: https://v2.tauri.app/security/capabilities/ ; https://v2.tauri.app/plugin/shell/ ; https://v2.tauri.app/develop/sidecar/ ; https://tauri.app/release/shell/
 
@@ -104,11 +104,11 @@ ProcessSupervisor
  └─ exit watcher
 ```
 
-No Windows, os processos dos agentes devem ser adicionados a um **Job Object**. A API do Windows permite tratar um conjunto de processos como uma unidade, coletar accounting e finalizar todos com `TerminateJobObject`; `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` permite eliminar descendentes se o último handle do job for fechado. Isso é uma defesa fundamental contra órfãos quando `forjad` cai. citeturn493801search8
+No Windows, os processos dos agentes devem ser adicionados a um **Job Object**. A API do Windows permite tratar um conjunto de processos como uma unidade, coletar accounting e finalizar todos com `TerminateJobObject`; `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` permite eliminar descendentes se o último handle do job for fechado. Isso é uma defesa fundamental contra órfãos quando `forjad` cai.
 
 Fonte: https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
 
-Tokio é adequado para o supervisor: `tokio::process::Command` oferece subprocessos assíncronos e pipes; entretanto, **dropar um `Child` não mata o processo por padrão**, portanto a política de lifecycle precisa ser explícita. `tokio-util::sync::CancellationToken` fornece cancelamento compartilhado/hierárquico. O módulo de processos também deixa claro que limpeza rigorosa exige observar e aguardar o processo, em vez de confiar apenas no drop. citeturn991347search0turn991347search1turn991347search6
+Tokio é adequado para o supervisor: `tokio::process::Command` oferece subprocessos assíncronos e pipes; entretanto, **dropar um `Child` não mata o processo por padrão**, portanto a política de lifecycle precisa ser explícita. `tokio-util::sync::CancellationToken` fornece cancelamento compartilhado/hierárquico. O módulo de processos também deixa claro que limpeza rigorosa exige observar e aguardar o processo, em vez de confiar apenas no drop.
 
 Fontes: https://docs.rs/tokio/latest/tokio/process/struct.Command.html ; https://docs.rs/tokio-util/latest/tokio_util/sync/struct.CancellationToken.html ; https://docs.rs/tokio/latest/tokio/process/
 
@@ -132,7 +132,7 @@ Exited
 
 O supervisor deve tentar primeiro o cancelamento de alto nível do runtime, porque esse caminho permite que o agente finalize journal e sessão corretamente. Se não terminar dentro de uma janela configurável, encerra a árvore inteira. O valor da janela deve ser decidido por PoC, não por suposição.
 
-Para agentes headless estruturados, **pipes devem ser o padrão, não PTY**. PTY/ConPTY só deve ser usado em login interativo, comandos que detectem TTY ou runtimes que realmente exijam terminal. `portable-pty`, do projeto WezTerm, é MIT e abstrai PTYs; no Windows, o WezTerm usa ConPTY e documenta a necessidade de versões modernas do Windows. citeturn991347search2turn991347search5
+Para agentes headless estruturados, **pipes devem ser o padrão, não PTY**. PTY/ConPTY só deve ser usado em login interativo, comandos que detectem TTY ou runtimes que realmente exijam terminal. `portable-pty`, do projeto WezTerm, é MIT e abstrai PTYs; no Windows, o WezTerm usa ConPTY e documenta a necessidade de versões modernas do Windows.
 
 Fontes: https://github.com/wezterm/wezterm/tree/main/pty ; https://github.com/wezterm/wezterm/blob/main/pty/LICENSE.md ; https://github.com/wezterm/wezterm/blob/main/docs/install/windows.md
 
@@ -146,11 +146,11 @@ A situação verificada em 1º de dezembro de 2026 é:
 
 | Runtime | Automação/headless | ACP | Sessões e streaming | Autenticação/assinaturas | Avaliação para Forja |
 |---|---|---|---|---|---|
-| **Claude Code** | CLI suporta scripting com `-p`; existe Agent SDK oficial. | Não há ACP nativo oficial identificado; integrações existentes usam adaptadores externos. | Sessões são persistidas localmente em JSONL e `--continue`/`--resume` reutilizam o mesmo session ID. Skills, MCP e subagentes existem. | A Anthropic permite ao usuário final autenticar o **binário Claude Code não modificado** com sua própria assinatura, inclusive quando uma plataforma o hospeda; porém aplicações terceiras que integrem capacidades Claude/Agent SDK devem usar API key ou provedor cloud suportado e não podem intermediar credenciais Claude.ai. | Suportar inicialmente como CLI instalada pelo usuário; para integração embutida/comercial, usar caminho oficial de API/Agent SDK. citeturn579700search0turn125998search0turn125998search4 |
-| **Codex** | `codex exec` para jobs; SDK oficial; `codex app-server` para integração persistente em produto. | Adapter oficial no ecossistema ACP: `codex-acp`. | App-server cria/resume threads, inicia turns, transmite eventos, approvals e token usage. | OpenAI documenta explicitamente Sign in with ChatGPT para aplicativos open source via app-server, além de API keys; o fluxo tem regras próprias e token renewal exige reiniciar app-server e retomar thread. | **Melhor candidato para adaptador nativo especializado**, mantendo ACP como compatibilidade. citeturn672399search0turn672399search2turn672399search3turn672399search4 |
-| **OpenCode** | `opencode run` headless e API/SDK. | **ACP v1 nativo** via `opencode acp`. | Um processo ACP pode servir múltiplas sessões; suporta new/load/resume/fork, cancelamento e MCP. | Usa credenciais de providers configuradas no OpenCode. | Excelente primeiro runtime para validar o adapter ACP. citeturn672399search8turn142310search4 |
-| **Gemini CLI** | Headless `-p`, JSON ou `stream-json` JSONL. | **ACP nativo** via `gemini --acp`. | ACP expõe initialize, authenticate, new/load session, prompt e cancel; headless stream-json publica init/message/tool/result e estatísticas. | O fluxo interativo suporta login Google; documentação de automação/headless recomenda credenciais apropriadas para automação, como API key/Vertex, portanto não se deve pressupor que uma assinatura pessoal seja um mecanismo suportado para produto headless. | Excelente para ACP + teste separado de autenticação. citeturn672399search6turn672399search7 |
-| **Pi** | Interativo, print, JSON, RPC e SDK TypeScript. | Não há ACP nativo no core identificado; adapters externos existem. | RPC usa JSONL sobre stdin/stdout; SDK possui abstrações de sessão. | O Pi permite `/login` para providers e menciona assinatura ou API key; como é um harness de terceiros, o direito de usar uma assinatura depende dos termos de cada provider. | Um adapter RPC direto é mais simples que exigir ACP externo. citeturn987834search2turn987834search4 |
+| **Claude Code** | CLI suporta scripting com `-p`; existe Agent SDK oficial. | Não há ACP nativo oficial identificado; integrações existentes usam adaptadores externos. | Sessões são persistidas localmente em JSONL e `--continue`/`--resume` reutilizam o mesmo session ID. Skills, MCP e subagentes existem. | A Anthropic permite ao usuário final autenticar o **binário Claude Code não modificado** com sua própria assinatura, inclusive quando uma plataforma o hospeda; porém aplicações terceiras que integrem capacidades Claude/Agent SDK devem usar API key ou provedor cloud suportado e não podem intermediar credenciais Claude.ai. | Suportar inicialmente como CLI instalada pelo usuário; para integração embutida/comercial, usar caminho oficial de API/Agent SDK. |
+| **Codex** | `codex exec` para jobs; SDK oficial; `codex app-server` para integração persistente em produto. | Adapter oficial no ecossistema ACP: `codex-acp`. | App-server cria/resume threads, inicia turns, transmite eventos, approvals e token usage. | OpenAI documenta explicitamente Sign in with ChatGPT para aplicativos open source via app-server, além de API keys; o fluxo tem regras próprias e token renewal exige reiniciar app-server e retomar thread. | **Melhor candidato para adaptador nativo especializado**, mantendo ACP como compatibilidade. |
+| **OpenCode** | `opencode run` headless e API/SDK. | **ACP v1 nativo** via `opencode acp`. | Um processo ACP pode servir múltiplas sessões; suporta new/load/resume/fork, cancelamento e MCP. | Usa credenciais de providers configuradas no OpenCode. | Excelente primeiro runtime para validar o adapter ACP. |
+| **Gemini CLI** | Headless `-p`, JSON ou `stream-json` JSONL. | **ACP nativo** via `gemini --acp`. | ACP expõe initialize, authenticate, new/load session, prompt e cancel; headless stream-json publica init/message/tool/result e estatísticas. | O fluxo interativo suporta login Google; documentação de automação/headless recomenda credenciais apropriadas para automação, como API key/Vertex, portanto não se deve pressupor que uma assinatura pessoal seja um mecanismo suportado para produto headless. | Excelente para ACP + teste separado de autenticação. |
+| **Pi** | Interativo, print, JSON, RPC e SDK TypeScript. | Não há ACP nativo no core identificado; adapters externos existem. | RPC usa JSONL sobre stdin/stdout; SDK possui abstrações de sessão. | O Pi permite `/login` para providers e menciona assinatura ou API key; como é um harness de terceiros, o direito de usar uma assinatura depende dos termos de cada provider. | Um adapter RPC direto é mais simples que exigir ACP externo. |
 
 Fontes principais completas:  
 Claude Code: https://code.claude.com/docs/en/overview ; https://code.claude.com/docs/en/how-claude-code-works ; https://code.claude.com/docs/en/legal-and-compliance  
@@ -159,43 +159,43 @@ Gemini CLI: https://geminicli.com/docs/cli/headless/ ; https://geminicli.com/doc
 OpenCode: https://opencode.ai/docs/cli/acp ; https://github.com/anomalyco/opencode  
 Pi: https://github.com/earendil-works/pi
 
-**Claude Code merece cuidado contratual especial.** A documentação atual da Anthropic é explícita: OAuth de planos Free/Pro/Max/Ultra/Team/Enterprise é para uso do Claude Code e aplicações nativas da Anthropic; desenvolvedores que constroem produtos ou serviços usando capacidades Claude, inclusive Agent SDK, devem usar API key da Console ou provedores cloud suportados. Ao mesmo tempo, a própria página diz que isso não impede o usuário final de fazer login no binário Claude Code não modificado com sua própria assinatura quando uma plataforma hospeda esse binário. Assim, a Forja pode oferecer “usar sua instalação local do Claude Code” sem capturar tokens Claude.ai; não deve incorporar um fluxo próprio de login Claude.ai nem ler/intermediar os tokens da assinatura. citeturn125998search4
+**Claude Code merece cuidado contratual especial.** A documentação atual da Anthropic é explícita: OAuth de planos Free/Pro/Max/Ultra/Team/Enterprise é para uso do Claude Code e aplicações nativas da Anthropic; desenvolvedores que constroem produtos ou serviços usando capacidades Claude, inclusive Agent SDK, devem usar API key da Console ou provedores cloud suportados. Ao mesmo tempo, a própria página diz que isso não impede o usuário final de fazer login no binário Claude Code não modificado com sua própria assinatura quando uma plataforma hospeda esse binário. Assim, a Forja pode oferecer “usar sua instalação local do Claude Code” sem capturar tokens Claude.ai; não deve incorporar um fluxo próprio de login Claude.ai nem ler/intermediar os tokens da assinatura.
 
 Fonte: https://code.claude.com/docs/en/legal-and-compliance
 
-O Claude Code também oferece bons mecanismos de retomada: conversa e tool calls são gravados localmente em JSONL sob `~/.claude/projects/`; `--continue` e `--resume` reabrem sessões e mantêm o session ID. Skills carregam conteúdo sob demanda e subagentes possuem contextos separados. Isso torna o CLI local bastante utilizável mesmo sem ACP, desde que a Forja trate os arquivos internos do Claude Code como implementação privada e use flags/documentação pública para controle. citeturn579700search1turn125998search0
+O Claude Code também oferece bons mecanismos de retomada: conversa e tool calls são gravados localmente em JSONL sob `~/.claude/projects/`; `--continue` e `--resume` reabrem sessões e mantêm o session ID. Skills carregam conteúdo sob demanda e subagentes possuem contextos separados. Isso torna o CLI local bastante utilizável mesmo sem ACP, desde que a Forja trate os arquivos internos do Claude Code como implementação privada e use flags/documentação pública para controle.
 
 Fonte: https://code.claude.com/docs/en/how-claude-code-works
 
-Para **Codex**, o cenário é particularmente favorável. A OpenAI recomenda `codex exec` para jobs simples, SDK para workflows programáticos e `codex app-server` quando o agente faz parte de um produto e precisa de conversas persistentes, streaming, interrupção, ferramentas e approvals. Essa descrição coincide quase exatamente com o Runtime Manager da Forja. Portanto, a integração Codex deve preferir app-server diretamente; ACP pode permanecer disponível através de `codex-acp` para testar a uniformização e oferecer fallback. citeturn672399search0
+Para **Codex**, o cenário é particularmente favorável. A OpenAI recomenda `codex exec` para jobs simples, SDK para workflows programáticos e `codex app-server` quando o agente faz parte de um produto e precisa de conversas persistentes, streaming, interrupção, ferramentas e approvals. Essa descrição coincide quase exatamente com o Runtime Manager da Forja. Portanto, a integração Codex deve preferir app-server diretamente; ACP pode permanecer disponível através de `codex-acp` para testar a uniformização e oferecer fallback.
 
 Fonte: https://developers.openai.com/blog/codex-as-a-platform
 
-O adapter `codex-acp`, mantido sob a organização Agent Client Protocol, inicia Codex App Server e traduz entre ACP e operações Codex. Ele já mapeia autenticação, modelo, reasoning effort, fast mode, sandbox, approvals, MCP, token usage, eventos de terminal e subagentes. A licença é Apache-2.0. Isso o torna uma excelente referência de cobertura, embora uma integração direta com app-server evite uma camada de tradução adicional e exponha recursos Codex novos imediatamente. citeturn672399search4turn672399search5
+O adapter `codex-acp`, mantido sob a organização Agent Client Protocol, inicia Codex App Server e traduz entre ACP e operações Codex. Ele já mapeia autenticação, modelo, reasoning effort, fast mode, sandbox, approvals, MCP, token usage, eventos de terminal e subagentes. A licença é Apache-2.0. Isso o torna uma excelente referência de cobertura, embora uma integração direta com app-server evite uma camada de tradução adicional e exponha recursos Codex novos imediatamente.
 
 Fontes: https://github.com/agentclientprotocol/codex-acp/blob/main/README.md ; https://github.com/agentclientprotocol/codex-acp/blob/main/LICENSE
 
-Para **Gemini CLI**, há duas superfícies igualmente úteis. O headless `--output-format stream-json` produz JSONL com eventos `init`, `message`, `tool_use`, `tool_result`, `error` e `result`, incluindo estatísticas e uso de tokens por modelo. O modo `--acp` usa JSON-RPC por stdio e oferece lifecycle explícito de sessão e cancelamento. Portanto, Gemini é ideal para uma PoC A/B: rodar o mesmo job via ACP e headless JSONL e medir custo de integração, fidelidade de eventos, resume e cancelamento. citeturn672399search6turn672399search7
+Para **Gemini CLI**, há duas superfícies igualmente úteis. O headless `--output-format stream-json` produz JSONL com eventos `init`, `message`, `tool_use`, `tool_result`, `error` e `result`, incluindo estatísticas e uso de tokens por modelo. O modo `--acp` usa JSON-RPC por stdio e oferece lifecycle explícito de sessão e cancelamento. Portanto, Gemini é ideal para uma PoC A/B: rodar o mesmo job via ACP e headless JSONL e medir custo de integração, fidelidade de eventos, resume e cancelamento.
 
 Fontes: https://geminicli.com/docs/cli/headless/ ; https://geminicli.com/docs/cli/acp-mode/
 
-Para **OpenCode**, ACP deve ser o caminho normal. O modo `opencode acp` fala **ACP versão 1**, exclusivamente por stdin/stdout, não abre uma porta de rede e pode servir múltiplas sessões durante o mesmo processo. Ele aceita MCPs em criação, load, resume e fork. Isso é a evidência mais forte de que ACP pode reduzir significativamente código específico de runtime quando o agente realmente implementa o protocolo de forma nativa. citeturn672399search8
+Para **OpenCode**, ACP deve ser o caminho normal. O modo `opencode acp` fala **ACP versão 1**, exclusivamente por stdin/stdout, não abre uma porta de rede e pode servir múltiplas sessões durante o mesmo processo. Ele aceita MCPs em criação, load, resume e fork. Isso é a evidência mais forte de que ACP pode reduzir significativamente código específico de runtime quando o agente realmente implementa o protocolo de forma nativa.
 
 Fonte: https://opencode.ai/docs/cli/acp
 
-Uma limitação importante do OpenCode é também uma advertência para a Forja: sua própria documentação de segurança afirma que o sistema de permissões é experiência de usuário, **não sandbox de segurança**, e recomenda container/VM quando isolamento real é necessário. A Forja deve aplicar a mesma distinção a todos os runtimes, mesmo quando um runtime oferece “approval mode”. citeturn653229search9
+Uma limitação importante do OpenCode é também uma advertência para a Forja: sua própria documentação de segurança afirma que o sistema de permissões é experiência de usuário, **não sandbox de segurança**, e recomenda container/VM quando isolamento real é necessário. A Forja deve aplicar a mesma distinção a todos os runtimes, mesmo quando um runtime oferece “approval mode”.
 
 Fonte: https://opencode.ai/docs/security/
 
-Para **Pi**, o projeto correto atualmente é `earendil-works/pi`, descrito como toolkit de agentes com API de LLM, agent loop, TUI e coding-agent CLI, sob licença MIT. O Pi oferece modo JSON e **RPC**, além de SDK TypeScript. O RPC utiliza framing JSONL estrito por stdin/stdout, o que é uma superfície de integração mais direta para a Forja do que adicionar obrigatoriamente um adapter ACP de terceiros. O projeto explicitamente não traz subagentes como funcionalidade central padrão; sua filosofia é permitir extensões. citeturn987834search2turn987834search4
+Para **Pi**, o projeto correto atualmente é `earendil-works/pi`, descrito como toolkit de agentes com API de LLM, agent loop, TUI e coding-agent CLI, sob licença MIT. O Pi oferece modo JSON e **RPC**, além de SDK TypeScript. O RPC utiliza framing JSONL estrito por stdin/stdout, o que é uma superfície de integração mais direta para a Forja do que adicionar obrigatoriamente um adapter ACP de terceiros. O projeto explicitamente não traz subagentes como funcionalidade central padrão; sua filosofia é permitir extensões.
 
 Fontes: https://github.com/earendil-works/pi ; https://github.com/earendil-works/pi/blob/main/packages/client/README.md
 
-Quanto ao **ACP em si**, o detalhe mais importante em dezembro de 2026 é que o SDK Rust oficial possui um caminho **v1 estável** e um caminho **v2 ainda draft/experimental**, habilitado por `unstable_protocol_v2`. MCP-over-ACP nativo também continua opt-in/unstable. Isso torna inadequado construir a Forja v0.1 dependendo exclusivamente de ACP v2. citeturn142310search2turn142310search3turn142310search7
+Quanto ao **ACP em si**, o detalhe mais importante em dezembro de 2026 é que o SDK Rust oficial possui um caminho **v1 estável** e um caminho **v2 ainda draft/experimental**, habilitado por `unstable_protocol_v2`. MCP-over-ACP nativo também continua opt-in/unstable. Isso torna inadequado construir a Forja v0.1 dependendo exclusivamente de ACP v2.
 
 Fontes: https://github.com/agentclientprotocol/rust-sdk/blob/main/README.md ; https://github.com/agentclientprotocol/rust-sdk/blob/main/md/protocol-v2.md ; https://github.com/agentclientprotocol/rust-sdk/blob/main/src/agent-client-protocol/README.md
 
-A diferença de lifecycle entre v1 e v2 é significativa: no SDK oficial, o prompt v1 termina o turn; em v2, a resposta ao prompt apenas confirma a inserção, enquanto término é comunicado por state updates independentes. Isso é exatamente o tipo de diferença que justifica uma interface interna da Forja independente da versão do protocolo. citeturn142310search3
+A diferença de lifecycle entre v1 e v2 é significativa: no SDK oficial, o prompt v1 termina o turn; em v2, a resposta ao prompt apenas confirma a inserção, enquanto término é comunicado por state updates independentes. Isso é exatamente o tipo de diferença que justifica uma interface interna da Forja independente da versão do protocolo.
 
 A matriz estratégica fica assim:
 
@@ -221,13 +221,13 @@ trait AgentRuntime {
 
 `RuntimeCapabilities` deve representar fatos observados, e não uma lista presumida: `resume`, `structured_events`, `token_usage`, `mcp`, `skills`, `subagents`, `permissions`, `model_selection`, `reasoning_effort`, `native_sandbox`, `fork_session`. Assim, a UI não precisa fingir que todos os agentes têm as mesmas capacidades.
 
-Roy confirma a utilidade desse desenho: seu `SessionEngine` mantém cada sessão em uma actor task, registra eventos em journal JSONL, transmite para observers e persiste informação suficiente para retomar ACP `sessionId` após reinício. Porém o repositório declara **“License TBD”**; qualquer uso deve limitar-se a estudar ideias e comportamento, sem copiar código, arquivos ou estruturas específicas. citeturn849865search0
+Roy confirma a utilidade desse desenho: seu `SessionEngine` mantém cada sessão em uma actor task, registra eventos em journal JSONL, transmite para observers e persiste informação suficiente para retomar ACP `sessionId` após reinício. Porém o repositório declara **“License TBD”**; qualquer uso deve limitar-se a estudar ideias e comportamento, sem copiar código, arquivos ou estruturas específicas.
 
 Fonte: https://github.com/strelov1/roy
 
 ## Persistência, jobs duráveis, workspaces e recuperação
 
-Para a v0.1, a escolha mais simples é **SQLite em WAL + rusqlite**, com todas as mutações operacionais passando por um pequeno componente de persistência no daemon. `rusqlite` é MIT; a feature `bundled` compila e incorpora SQLite, o que a própria documentação recomenda para aplicações que controlam seu banco e é particularmente conveniente no Windows. SQLx é excelente, dual MIT/Apache-2.0 e fornece pool e queries async, mas essas vantagens não resolvem a limitação fundamental do SQLite: em WAL existe concorrência entre readers e writer, porém continua existindo apenas **um writer por vez**. Para um daemon desktop com uma única base local, adicionar pooling async imediatamente não reduz esse gargalo e aumenta superfície e build complexity. citeturn483712search1turn483712search3turn483712search4turn849865search1
+Para a v0.1, a escolha mais simples é **SQLite em WAL + rusqlite**, com todas as mutações operacionais passando por um pequeno componente de persistência no daemon. `rusqlite` é MIT; a feature `bundled` compila e incorpora SQLite, o que a própria documentação recomenda para aplicações que controlam seu banco e é particularmente conveniente no Windows. SQLx é excelente, dual MIT/Apache-2.0 e fornece pool e queries async, mas essas vantagens não resolvem a limitação fundamental do SQLite: em WAL existe concorrência entre readers e writer, porém continua existindo apenas **um writer por vez**. Para um daemon desktop com uma única base local, adicionar pooling async imediatamente não reduz esse gargalo e aumenta superfície e build complexity.
 
 Fontes: https://docs.rs/crate/rusqlite/latest ; https://docs.rs/sqlx/latest/sqlx/sqlite/ ; https://docs.rs/crate/sqlx/latest ; https://sqlite.org/wal.html
 
@@ -300,17 +300,17 @@ O `events` não precisa ser event sourcing completo. Ele funciona como **journal
 
 Para durable jobs, o claim deve ocorrer numa transação condicional. Um worker só assume um job se `lease_until_ms` estiver ausente ou expirado; toda renovação verifica o mesmo `lease_owner`. Isso previne duas execuções depois de restart/reconnect. A lease não torna ações externas idempotentes: ela só garante posse local. Operações que podem ser repetidas precisam de `idempotency_key` ou de uma estratégia explícita “não repetir automaticamente”.
 
-SQLite WAL permite leitores e um writer simultaneamente, mas exige checkpoints e pode retornar `SQLITE_BUSY`; readers long-lived podem impedir a finalização de checkpoints e permitir crescimento do WAL. Portanto, a Forja deve manter read transactions curtas, configurar busy timeout e observar o tamanho do WAL. citeturn849865search1
+SQLite WAL permite leitores e um writer simultaneamente, mas exige checkpoints e pode retornar `SQLITE_BUSY`; readers long-lived podem impedir a finalização de checkpoints e permitir crescimento do WAL. Portanto, a Forja deve manter read transactions curtas, configurar busy timeout e observar o tamanho do WAL.
 
 Fonte: https://sqlite.org/wal.html
 
-Para durabilidade, `PRAGMA synchronous=FULL` deve ser o baseline inicialmente. SQLite documenta que WAL + `NORMAL` é seguro contra corrupção, mas pode perder a transação mais recente em uma falha de energia; a diferença deve ser medida antes de trocar consistência por performance. Em um scheduler cujo estado define se código foi ou não executado, perder o último commit pode causar uma reexecução ambígua, portanto a economia de fsync não deveria ser adotada sem benchmark. citeturn139657search4
+Para durabilidade, `PRAGMA synchronous=FULL` deve ser o baseline inicialmente. SQLite documenta que WAL + `NORMAL` é seguro contra corrupção, mas pode perder a transação mais recente em uma falha de energia; a diferença deve ser medida antes de trocar consistência por performance. Em um scheduler cujo estado define se código foi ou não executado, perder o último commit pode causar uma reexecução ambígua, portanto a economia de fsync não deveria ser adotada sem benchmark.
 
-Backups devem usar a **SQLite Online Backup API** ou `VACUUM INTO`, não simples cópia do `.db` enquanto o daemon está ativo. A API oficial produz um snapshot consistente enquanto a origem continua utilizável. citeturn849865search2
+Backups devem usar a **SQLite Online Backup API** ou `VACUUM INTO`, não simples cópia do `.db` enquanto o daemon está ativo. A API oficial produz um snapshot consistente enquanto a origem continua utilizável.
 
 Fonte: https://sqlite.org/backup.html
 
-FTS5 é suficiente para a primeira busca local de transcripts, eventos textuais, decisões e memória de projeto. É parte do ecossistema SQLite e fornece full-text search por virtual tables. Isso não deve ser confundido com memória semântica: FTS5 resolve lexical search; embeddings podem ser adicionados somente quando um caso de uso real provar necessidade. citeturn483712search0
+FTS5 é suficiente para a primeira busca local de transcripts, eventos textuais, decisões e memória de projeto. É parte do ecossistema SQLite e fornece full-text search por virtual tables. Isso não deve ser confundido com memória semântica: FTS5 resolve lexical search; embeddings podem ser adicionados somente quando um caso de uso real provar necessidade.
 
 Fonte: https://www.sqlite.org/fts5.html
 
@@ -334,13 +334,13 @@ forjad inicia
           └─ exige nova decisão, não repete silenciosamente
 ```
 
-No caso em que o daemon é proprietário do Job Object com `KILL_ON_JOB_CLOSE`, um crash do daemon deve matar os processos associados no Windows. Isso simplifica a recuperação: em vez de tentar “adotar” processos sem canal de controle, a Forja sabe que a execução anterior morreu e decide se retoma a sessão lógica. citeturn493801search8
+No caso em que o daemon é proprietário do Job Object com `KILL_ON_JOB_CLOSE`, um crash do daemon deve matar os processos associados no Windows. Isso simplifica a recuperação: em vez de tentar “adotar” processos sem canal de controle, a Forja sabe que a execução anterior morreu e decide se retoma a sessão lógica.
 
-Para Git, a Forja v0.1 deve usar o **Git CLI**, não libgit2 nem gix. `git worktree` é um mecanismo oficial para múltiplas working trees do mesmo repositório e já implementa detalhes de metadata, prune, remove, repair e locks. Usar o mesmo Git que o desenvolvedor usa reduz discrepâncias em credenciais, filtros, hooks, submodules e comportamento. citeturn162211search0
+Para Git, a Forja v0.1 deve usar o **Git CLI**, não libgit2 nem gix. `git worktree` é um mecanismo oficial para múltiplas working trees do mesmo repositório e já implementa detalhes de metadata, prune, remove, repair e locks. Usar o mesmo Git que o desenvolvedor usa reduz discrepâncias em credenciais, filtros, hooks, submodules e comportamento.
 
 Fonte: https://git-scm.com/docs/git-worktree
 
-`gix` é uma opção futura atraente, pure Rust e MIT/Apache-2.0, especialmente para operações read-heavy que precisem de performance ou integração interna; seu próprio projeto mantém uma lista de shortcomings. `libgit2` é maduro e cross-platform, com GPLv2 + linking exception que permite linkagem em software proprietário, mas incorpora um subsistema C adicional sem benefício claro para a v0.1. citeturn162211search1turn162211search2turn162211search3turn162211search5
+`gix` é uma opção futura atraente, pure Rust e MIT/Apache-2.0, especialmente para operações read-heavy que precisem de performance ou integração interna; seu próprio projeto mantém uma lista de shortcomings. `libgit2` é maduro e cross-platform, com GPLv2 + linking exception que permite linkagem em software proprietário, mas incorpora um subsistema C adicional sem benefício claro para a v0.1.
 
 Fontes: https://github.com/GitoxideLabs/gitoxide ; https://github.com/libgit2/libgit2 ; https://libgit2.org/
 
@@ -356,25 +356,25 @@ Para v0.1, a segurança deve ser organizada em camadas, sem prometer sandbox ond
 
 **Camada de acesso lógico:** um MCP Gateway da Forja expõe apenas ferramentas autorizadas para aquele funcionário/projeto. Em vez de repassar indiscriminadamente todos os MCPs configurados pelo usuário, o Runtime Manager constrói uma lista por job: por exemplo `git.read`, `github.issue.read`, `ci.run`, mas não `deploy.production`. Isso reduz blast radius mesmo sem VM.
 
-**Camada de segredo:** credenciais próprias da Forja não entram no SQLite nem em prompts. No Windows, usar Windows Credential Manager; no macOS, Keychain; no Linux, Secret Service. O ecossistema `keyring-rs` abstrai os stores nativos e é MIT/Apache-2.0; seu provider Windows usa explicitamente Credential Manager. citeturn609158search7turn609158search8turn609158search9
+**Camada de segredo:** credenciais próprias da Forja não entram no SQLite nem em prompts. No Windows, usar Windows Credential Manager; no macOS, Keychain; no Linux, Secret Service. O ecossistema `keyring-rs` abstrai os stores nativos e é MIT/Apache-2.0; seu provider Windows usa explicitamente Credential Manager.
 
 Fontes: https://github.com/open-source-cooperative/keyring-rs ; https://github.com/open-source-cooperative/windows-native-keyring-store ; https://github.com/git-ecosystem/git-credential-manager/blob/main/docs/credstores.md
 
-Credenciais dos agentes devem, sempre que possível, permanecer sob controle do **runtime oficial**. Claude Code é o melhor exemplo: a Anthropic proíbe terceiros de coletar, guardar ou intermediar tokens Claude.ai. A Forja deve iniciar a instalação local e permitir que o próprio CLI faça login em seu fluxo oficial. citeturn125998search4
+Credenciais dos agentes devem, sempre que possível, permanecer sob controle do **runtime oficial**. Claude Code é o melhor exemplo: a Anthropic proíbe terceiros de coletar, guardar ou intermediar tokens Claude.ai. A Forja deve iniciar a instalação local e permitir que o próprio CLI faça login em seu fluxo oficial.
 
-Para Codex, se a Forja futuramente usar o fluxo oficial “Sign in with ChatGPT”, deve seguir exatamente o protocolo documentado pela OpenAI, inclusive lifecycle de token e app identification; não deve tentar extrair tokens da instalação do Codex CLI por conta própria. citeturn672399search2turn672399search3
+Para Codex, se a Forja futuramente usar o fluxo oficial “Sign in with ChatGPT”, deve seguir exatamente o protocolo documentado pela OpenAI, inclusive lifecycle de token e app identification; não deve tentar extrair tokens da instalação do Codex CLI por conta própria.
 
 A proteção contra **prompt injection proveniente do próprio repositório** precisa assumir que README, issues, comments, fixtures e scripts podem conter instruções hostis. A arquitetura correta não tenta “filtrar texto malicioso” de forma infalível. Ela limita as ações que podem ocorrer apesar da injeção: o agente recebe uma lista de ferramentas mínima; secrets não aparecem no contexto; operações irreversíveis passam por approval; paths são validados pelo host; credenciais de produção não são disponibilizadas a jobs de desenvolvimento; e o gateway registra tool call, argumentos, decisão de policy e resultado.
 
-O nível mais forte no Windows exige virtualização ou um mecanismo de sandbox do próprio runtime. **Windows Sandbox** oferece isolamento baseado em Hyper-V com kernel separado e pode desabilitar rede, mas é descartável: fechar a sandbox remove software e estado; ela também não é suportada no Windows Home e não permite múltiplas instâncias simultâneas. Isso a torna inadequada como backend padrão de sessões persistentes da Forja, embora seja útil para jobs não confiáveis e reprodutíveis. citeturn162211search4
+O nível mais forte no Windows exige virtualização ou um mecanismo de sandbox do próprio runtime. **Windows Sandbox** oferece isolamento baseado em Hyper-V com kernel separado e pode desabilitar rede, mas é descartável: fechar a sandbox remove software e estado; ela também não é suportada no Windows Home e não permite múltiplas instâncias simultâneas. Isso a torna inadequada como backend padrão de sessões persistentes da Forja, embora seja útil para jobs não confiáveis e reprodutíveis.
 
 Fonte: https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-overview
 
-**WSL2** roda um kernel Linux dentro de uma utility VM leve e oferece boa compatibilidade com ferramentas Linux. Porém, a Microsoft ressalta que WSL integra deliberadamente Linux e Windows: distribuições podem acessar arquivos Windows e executar binários Windows. Portanto, “rodar no WSL” não equivale automaticamente a um boundary de segurança forte. É uma excelente camada de compatibilidade de runtime; para isolamento, mounts, interop, rede e credenciais precisam ser deliberadamente restringidos. citeturn609158search0turn609158search1turn609158search2
+**WSL2** roda um kernel Linux dentro de uma utility VM leve e oferece boa compatibilidade com ferramentas Linux. Porém, a Microsoft ressalta que WSL integra deliberadamente Linux e Windows: distribuições podem acessar arquivos Windows e executar binários Windows. Portanto, “rodar no WSL” não equivale automaticamente a um boundary de segurança forte. É uma excelente camada de compatibilidade de runtime; para isolamento, mounts, interop, rede e credenciais precisam ser deliberadamente restringidos.
 
 Fontes: https://learn.microsoft.com/en-us/windows/wsl/about ; https://learn.microsoft.com/en-us/windows/wsl/wsl2-about ; https://learn.microsoft.com/en-us/windows/wsl/faq
 
-Podman no Windows também depende de uma máquina virtualizada, normalmente WSL2, e é uma alternativa interessante para um modo seguro futuro. Docker Desktop precisa de atenção comercial: seus termos permitem uso gratuito em pequenas empresas abaixo dos limites publicados e em projetos open source não comerciais, mas exigem assinatura paga em organizações maiores e alguns outros cenários. Por isso, a Forja não deveria tornar Docker Desktop uma dependência obrigatória de seu runtime. citeturn609158search3turn609158search4turn609158search5
+Podman no Windows também depende de uma máquina virtualizada, normalmente WSL2, e é uma alternativa interessante para um modo seguro futuro. Docker Desktop precisa de atenção comercial: seus termos permitem uso gratuito em pequenas empresas abaixo dos limites publicados e em projetos open source não comerciais, mas exigem assinatura paga em organizações maiores e alguns outros cenários. Por isso, a Forja não deveria tornar Docker Desktop uma dependência obrigatória de seu runtime.
 
 Fontes: https://docs.docker.com/subscription-billing/desktop-license/ ; https://www.docker.com/legal/docker-subscription-service-agreement/ ; https://podman.io/docs/installation
 
@@ -415,20 +415,20 @@ O conjunto mínimo recomendado de dependências é relativamente pequeno:
 
 | Componente | Biblioteca | Licença | Maturidade/observação | Recomendação |
 |---|---|---|---|---|
-| Async/runtime | `tokio` | MIT | Ecossistema maduro; process, IO, channels, timers. citeturn142310search1turn142310search6 | **Adotar** |
-| Cancelamento | `tokio-util` `CancellationToken` | mesma família Tokio | Cancelamento hierárquico. citeturn991347search1 | **Adotar** |
-| Desktop | `tauri` 2 | MIT/Apache-2.0 | Windows/macOS/Linux; webview do SO. citeturn142310search0turn142310search8 | **Adotar** |
-| Persistência | `rusqlite` + `bundled` | MIT; SQLite public domain | Simples, previsível no Windows. citeturn483712search1turn483712search2 | **Adotar** |
-| IPC local | `interprocess` | 0BSD/Apache-2.0 | Named pipes Windows + local sockets Unix, Tokio. citeturn229260search7 | **PoC e provável adoção** |
-| ACP | `agent-client-protocol` Rust SDK | Apache-2.0 | v1 estável; v2 draft. citeturn142310search2turn142310search7 | **Adotar v1** |
-| PTY | `portable-pty` | MIT | Usado no ecossistema WezTerm. citeturn991347search2 | **Somente quando necessário** |
-| Windows APIs | `windows-sys` | MIT/Apache-2.0 no ecossistema windows-rs | Expõe Job Objects. citeturn991347search4 | **Adotar** |
-| Secrets | `keyring` / native stores | MIT/Apache-2.0 | Abstração cross-platform com provider Windows. citeturn609158search7turn609158search8 | **Adotar** |
-| Tipos TS | `typeshare` | MIT/Apache-2.0 | Rust → TypeScript; estável. citeturn229260search4 | **Provável** |
-| Tauri typesafe | `tauri-specta` | MIT | Útil, mas Specta v2 ainda RC nas docs atuais. citeturn229260search1turn229260search2 | **Experimentar, não depender inicialmente** |
-| Git library | `gix` | MIT/Apache-2.0 | Pure Rust, ativo; possui limitações documentadas. citeturn162211search1turn162211search2 | **Adiar** |
-| Git FFI | `libgit2`/`git2` | GPLv2 + linking exception para libgit2 | Maduro, mas desnecessário na v0.1. citeturn162211search3 | **Adiar** |
-| Async SQL | SQLx | MIT/Apache-2.0 | Excelente, mas pool/async não traz benefício suficiente para DB local inicial. citeturn483712search4 | **Não usar na v0.1** |
+| Async/runtime | `tokio` | MIT | Ecossistema maduro; process, IO, channels, timers. | **Adotar** |
+| Cancelamento | `tokio-util` `CancellationToken` | mesma família Tokio | Cancelamento hierárquico. | **Adotar** |
+| Desktop | `tauri` 2 | MIT/Apache-2.0 | Windows/macOS/Linux; webview do SO. | **Adotar** |
+| Persistência | `rusqlite` + `bundled` | MIT; SQLite public domain | Simples, previsível no Windows. | **Adotar** |
+| IPC local | `interprocess` | 0BSD/Apache-2.0 | Named pipes Windows + local sockets Unix, Tokio. | **PoC e provável adoção** |
+| ACP | `agent-client-protocol` Rust SDK | Apache-2.0 | v1 estável; v2 draft. | **Adotar v1** |
+| PTY | `portable-pty` | MIT | Usado no ecossistema WezTerm. | **Somente quando necessário** |
+| Windows APIs | `windows-sys` | MIT/Apache-2.0 no ecossistema windows-rs | Expõe Job Objects. | **Adotar** |
+| Secrets | `keyring` / native stores | MIT/Apache-2.0 | Abstração cross-platform com provider Windows. | **Adotar** |
+| Tipos TS | `typeshare` | MIT/Apache-2.0 | Rust → TypeScript; estável. | **Provável** |
+| Tauri typesafe | `tauri-specta` | MIT | Útil, mas Specta v2 ainda RC nas docs atuais. | **Experimentar, não depender inicialmente** |
+| Git library | `gix` | MIT/Apache-2.0 | Pure Rust, ativo; possui limitações documentadas. | **Adiar** |
+| Git FFI | `libgit2`/`git2` | GPLv2 + linking exception para libgit2 | Maduro, mas desnecessário na v0.1. | **Adiar** |
+| Async SQL | SQLx | MIT/Apache-2.0 | Excelente, mas pool/async não traz benefício suficiente para DB local inicial. | **Não usar na v0.1** |
 
 A estrutura de repositório proposta mantém protocolos e domínio separados das integrações:
 
@@ -545,7 +545,7 @@ pub async fn run_child(
 }
 ```
 
-A API Tokio utilizada aqui é suportada oficialmente, mas `child.kill()` sozinho não resolve descendentes. A implementação Windows precisa envolver o processo em Job Object e finalizar o job no hard-cancel. citeturn991347search0turn493801search8
+A API Tokio utilizada aqui é suportada oficialmente, mas `child.kill()` sozinho não resolve descendentes. A implementação Windows precisa envolver o processo em Job Object e finalizar o job no hard-cancel.
 
 Um claim simples de lease pode usar uma única operação condicional:
 
@@ -603,7 +603,7 @@ pub enum RuntimeEvent {
 }
 ```
 
-Campos `Option` são essenciais: Gemini publica token statistics em seus formatos estruturados e Codex possui token-usage events, mas não se deve exigir que todos os runtimes forneçam as mesmas métricas. citeturn672399search4turn672399search6
+Campos `Option` são essenciais: Gemini publica token statistics em seus formatos estruturados e Codex possui token-usage events, mas não se deve exigir que todos os runtimes forneçam as mesmas métricas.
 
 ## Provas de conceito, benchmarks e critérios de decisão
 
@@ -671,7 +671,7 @@ Não normalizar métricas inexistentes inventando zero. `NULL` significa “runt
 
 A terceira PoC testa **retomada**. Criar sessão, realizar uma alteração, persistir session ID, matar o processo do agente, reiniciar e pedir “continue a tarefa anterior”. A validação deve verificar três coisas separadamente: o protocolo aceitou resume, o modelo recebeu contexto suficiente e a execução foi capaz de continuar sobre a mesma worktree. É possível ter “resume técnico” sem continuidade semântica correta; ambas precisam ser medidas.
 
-A quarta PoC é específica para ACP. Com o mesmo fake agent, implementar ACP v1 e futuramente v2 atrás de feature flag. O objetivo é descobrir quanto da API interna realmente consegue ser representado sem extensões. Como o SDK Rust chama v2 explicitamente de draft e coloca o suporte sob `unstable_protocol_v2`, qualquer dependência de v2 deve ficar isolada atrás de uma feature experimental. citeturn142310search2turn142310search3
+A quarta PoC é específica para ACP. Com o mesmo fake agent, implementar ACP v1 e futuramente v2 atrás de feature flag. O objetivo é descobrir quanto da API interna realmente consegue ser representado sem extensões. Como o SDK Rust chama v2 explicitamente de draft e coloca o suporte sob `unstable_protocol_v2`, qualquer dependência de v2 deve ficar isolada atrás de uma feature experimental.
 
 A quinta PoC é **Windows isolation**. Comparar quatro perfis:
 
@@ -682,7 +682,7 @@ WSL2
 Podman/Windows VM backend
 ```
 
-Medir startup, RAM incremental, file IO, build time, interoperabilidade com Git/Node/Rust e facilidade de recuperação. Windows Sandbox pode ser incluída como experimento de segurança, mas não como candidata primária para sessões persistentes por ser descartável e limitada a uma instância. citeturn162211search4
+Medir startup, RAM incremental, file IO, build time, interoperabilidade com Git/Node/Rust e facilidade de recuperação. Windows Sandbox pode ser incluída como experimento de segurança, mas não como candidata primária para sessões persistentes por ser descartável e limitada a uma instância.
 
 Para máquinas com 12 GB, a Forja deve começar com **concorrência global baixa**. O scheduler pode ter configuração dinâmica, mas não há justificativa para disparar cinco agentes simultaneamente por padrão. A PoC deve medir peak working set do conjunto completo — daemon + runtime + compilador + browser/test runner — porque o processo do agente provavelmente não será o maior consumidor durante builds.
 
@@ -693,16 +693,16 @@ Há decisões que já têm evidência suficiente para serem assumidas sem espera
 | Decisão | Estado | Justificativa |
 |---|---|---|
 | **Rust no core** | **Tomar agora** | Integra naturalmente Tokio, Windows Job Objects, SQLite, ACP SDK Rust e Tauri; não apareceu requisito que exija outro runtime de core. |
-| **Tauri 2 em vez de Electron** | **Tomar agora** | A Forja não depende de APIs Chromium específicas; o uso do WebView do SO reduz componentes distribuídos e preserva shell Rust nativo. citeturn995740search0turn995740search6 |
+| **Tauri 2 em vez de Electron** | **Tomar agora** | A Forja não depende de APIs Chromium específicas; o uso do WebView do SO reduz componentes distribuídos e preserva shell Rust nativo. |
 | **Daemon separado da UI** | **Tomar agora** | É a forma mais limpa de permitir fechar/reiniciar UI sem encerrar jobs. |
 | **Daemon user-mode, não Windows Service** | **Tomar agora para v0.1** | Evita admin, sessão 0 e problemas desnecessários de acesso às ferramentas/credenciais do usuário. |
-| **Tokio** | **Tomar agora** | Necessidades são predominantemente subprocessos, IPC e streaming assíncrono. citeturn991347search0 |
-| **SQLite + WAL + rusqlite bundled** | **Tomar agora** | Persistência local, um writer, footprint pequeno e distribuição Windows previsível. citeturn483712search1turn849865search1 |
-| **Git CLI + worktrees** | **Tomar agora** | Menor complexidade e semântica compatível com o ambiente do desenvolvedor. citeturn162211search0 |
-| **Job Objects no Windows** | **Tomar agora** | Soluciona lifecycle de árvores de processos de forma nativa. citeturn493801search8 |
-| **Core neutro + ACP/adapters híbridos** | **Tomar agora** | ACP não cobre igualmente todos os runtimes e v2 ainda não é estável. citeturn142310search2 |
-| **ACP v1 como baseline** | **Tomar agora** | É a superfície estável atual do SDK Rust. citeturn142310search7 |
-| **Secrets fora do SQLite** | **Tomar agora** | OS credential stores já existem e reduzem exposição. citeturn609158search8 |
+| **Tokio** | **Tomar agora** | Necessidades são predominantemente subprocessos, IPC e streaming assíncrono. |
+| **SQLite + WAL + rusqlite bundled** | **Tomar agora** | Persistência local, um writer, footprint pequeno e distribuição Windows previsível. |
+| **Git CLI + worktrees** | **Tomar agora** | Menor complexidade e semântica compatível com o ambiente do desenvolvedor. |
+| **Job Objects no Windows** | **Tomar agora** | Soluciona lifecycle de árvores de processos de forma nativa. |
+| **Core neutro + ACP/adapters híbridos** | **Tomar agora** | ACP não cobre igualmente todos os runtimes e v2 ainda não é estável. |
+| **ACP v1 como baseline** | **Tomar agora** | É a superfície estável atual do SDK Rust. |
+| **Secrets fora do SQLite** | **Tomar agora** | OS credential stores já existem e reduzem exposição. |
 | **Worktree não é sandbox** | **Tomar agora** | Separação Git não altera privilégios do processo. |
 | **Event journal append-only + state tables** | **Tomar agora** | Dá replay/recovery sem exigir event sourcing integral. |
 
@@ -777,8 +777,8 @@ dogfooding controlado
 
 Só depois disso vale acrescentar Gemini, Claude Code, Pi, isolamento WSL/container e múltiplos funcionários simultâneos.
 
-Há também três riscos que merecem ser tratados como **restrições de projeto**. Primeiro, o ecossistema de agentes muda mais rapidamente que o core da Forja; adapters precisam ser módulos substituíveis, e a versão detectada do runtime deve ser registrada em cada execution. Segundo, autenticação por assinatura não é uma abstração uniforme: Codex possui um fluxo documentado para integração via ChatGPT, Claude estabelece limites explícitos sobre terceiros e Gemini/Pi possuem modelos diferentes; não deve existir uma entidade genérica “subscription credential” dentro da Forja. Terceiro, permissions do agente não são uma sandbox; segurança de código não confiável exigirá uma camada de isolamento mais forte quando o produto chegar a esse estágio. citeturn672399search2turn125998search4turn653229search9
+Há também três riscos que merecem ser tratados como **restrições de projeto**. Primeiro, o ecossistema de agentes muda mais rapidamente que o core da Forja; adapters precisam ser módulos substituíveis, e a versão detectada do runtime deve ser registrada em cada execution. Segundo, autenticação por assinatura não é uma abstração uniforme: Codex possui um fluxo documentado para integração via ChatGPT, Claude estabelece limites explícitos sobre terceiros e Gemini/Pi possuem modelos diferentes; não deve existir uma entidade genérica “subscription credential” dentro da Forja. Terceiro, permissions do agente não são uma sandbox; segurança de código não confiável exigirá uma camada de isolamento mais forte quando o produto chegar a esse estágio.
 
-**Bloqueios e lacunas da pesquisa:** não houve execução de benchmark real nem compilação dos snippets; todos os números de aceitação são metas propostas. Não houve acesso ao código privado da Forja. ACP v2 permanece draft na documentação oficial atual. A licença do Roy está declarada como TBD, portanto ele foi tratado somente como referência arquitetural. Algumas políticas comerciais e de autenticação podem mudar e devem ser reverificadas antes de distribuição pública. Tauri/Specta apresenta componentes em release candidate no caminho de geração typesafe, razão pela qual essa dependência ficou experimental. citeturn142310search2turn849865search0turn229260search2
+**Bloqueios e lacunas da pesquisa:** não houve execução de benchmark real nem compilação dos snippets; todos os números de aceitação são metas propostas. Não houve acesso ao código privado da Forja. ACP v2 permanece draft na documentação oficial atual. A licença do Roy está declarada como TBD, portanto ele foi tratado somente como referência arquitetural. Algumas políticas comerciais e de autenticação podem mudar e devem ser reverificadas antes de distribuição pública. Tauri/Specta apresenta componentes em release candidate no caminho de geração typesafe, razão pela qual essa dependência ficou experimental.
 
-**Direção arquitetural resultante:** **Tauri 2 + daemon Rust independente + Tokio + SQLite/rusqlite + Git CLI/worktrees + Windows Job Objects + IPC local + Runtime API interna + ACP v1 onde nativo + adapters especializados onde oferecem valor**. Essa composição atende ao requisito de desktop local-first, mantém o runtime vivo sem a interface, evita transformar ACP ou Tauri em responsabilidades para as quais não foram criados e preserva espaço para Linux/macOS sem introduzir abstrações de distributed systems que a Forja ainda não necessita. citeturn142310search0turn142310search2turn483712search1turn493801search8turn162211search0
+**Direção arquitetural resultante:** **Tauri 2 + daemon Rust independente + Tokio + SQLite/rusqlite + Git CLI/worktrees + Windows Job Objects + IPC local + Runtime API interna + ACP v1 onde nativo + adapters especializados onde oferecem valor**. Essa composição atende ao requisito de desktop local-first, mantém o runtime vivo sem a interface, evita transformar ACP ou Tauri em responsabilidades para as quais não foram criados e preserva espaço para Linux/macOS sem introduzir abstrações de distributed systems que a Forja ainda não necessita.
