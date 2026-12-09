@@ -229,7 +229,16 @@ pub(crate) fn inside(worktree: &Path, raw: &str) -> bool {
     } else {
         base.join(path)
     };
-    resolve(&absolute).is_ok_and(|resolved| ensure_inside(&base, &resolved).is_ok())
+    // `.git` is the worktree's link to the user's repository, not the agent's work: rewriting
+    // it points later git commands at the user's checkout. Checked after resolution, so an 8.3
+    // alias of an existing `.git` is caught too.
+    resolve(&absolute).is_ok_and(|resolved| {
+        ensure_inside(&base, &resolved).is_ok()
+            && !resolved
+                .components()
+                .skip(base.components().count())
+                .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    })
 }
 
 fn plain_name(name: &str) -> bool {
@@ -714,6 +723,20 @@ mod tests {
         }
         assert!(!inside(&wt, &link.join("x.txt").to_string_lossy()));
         assert!(inside(&wt, "src\\a.txt"));
+    }
+
+    #[test]
+    fn the_worktrees_git_link_is_never_an_auto_edit() {
+        let t = Tmp::new();
+        let wt = t.wt();
+        fs::write(wt.join(".git"), "gitdir: elsewhere\n").unwrap();
+        for path in [".git", ".GIT", "src\\.git", ".git\\hooks\\pre-commit"] {
+            assert!(!inside(&wt, path), "{path}");
+        }
+        let absolute = wt.join(".git").to_string_lossy().into_owned();
+        assert!(!inside(&wt, &absolute));
+        assert!(inside(&wt, ".github\\workflows\\ci.yml"));
+        assert!(inside(&wt, ".gitignore"));
     }
 
     #[test]
