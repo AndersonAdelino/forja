@@ -10,10 +10,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{AppPaths, Run, RunState, RunUpdate, Scenario, runs};
+use crate::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, projects, runs};
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 4;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,6 +218,20 @@ impl StoreHandle {
             .await
     }
 
+    /// Records the worktree of a run before its agent is spawned.
+    pub async fn set_run_worktree(
+        &self,
+        id: u64,
+        project_id: u64,
+        branch: String,
+        worktree_path: String,
+    ) -> io::Result<()> {
+        self.with(move |connection| {
+            runs::set_worktree(connection, id, project_id, &branch, &worktree_path)
+        })
+        .await
+    }
+
     pub async fn recover_runs(&self) -> io::Result<Option<Run>> {
         self.with(runs::recover).await
     }
@@ -239,6 +253,31 @@ impl StoreHandle {
     /// Newest first.
     pub async fn list_runs(&self, limit: usize) -> io::Result<Vec<Run>> {
         self.with(move |connection| runs::list(connection, limit))
+            .await
+    }
+
+    /// Registers a local Git repository. `AlreadyExists` for a duplicate path, `InvalidInput`
+    /// for a bad path or name.
+    pub async fn add_project(&self, path: String, name: Option<String>) -> io::Result<Project> {
+        self.with(move |connection| projects::add(connection, &path, name.as_deref()))
+            .await
+    }
+
+    /// `NotFound` for an unknown id.
+    pub async fn get_project(&self, id: u64) -> io::Result<Project> {
+        self.with(move |connection| projects::get(connection, id))
+            .await
+    }
+
+    /// Newest first.
+    pub async fn list_projects(&self, limit: usize) -> io::Result<Vec<Project>> {
+        self.with(move |connection| projects::list(connection, limit))
+            .await
+    }
+
+    /// Forgets the project. Files on disk are never touched.
+    pub async fn remove_project(&self, id: u64) -> io::Result<Project> {
+        self.with(move |connection| projects::remove(connection, id))
             .await
     }
 
@@ -369,6 +408,21 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
     }
     if current < 2 {
         transaction.execute_batch(runs::SCHEMA).map_err(sql_error)?;
+    }
+    if current < 3 {
+        transaction
+            .execute_batch(projects::SCHEMA)
+            .map_err(sql_error)?;
+    }
+    if current < 4 {
+        // Additive: runs started without a project keep NULLs.
+        transaction
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN project_id INTEGER;
+                 ALTER TABLE runs ADD COLUMN branch TEXT;
+                 ALTER TABLE runs ADD COLUMN worktree_path TEXT;",
+            )
+            .map_err(sql_error)?;
     }
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -562,6 +616,87 @@ mod tests {
             .unwrap();
         assert_eq!(events, 1);
         assert!(crate::runs::list(&connection, 1).unwrap().is_empty());
+        assert!(crate::projects::list(&connection, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_v2_database_with_runs_upgrades_keeping_its_data() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+        apply_status(&mut connection, DaemonStatus::Running).unwrap();
+        // Raw SQL: `runs::start` already reads the v4 columns this schema lacks.
+        connection
+            .execute_batch(
+                "INSERT INTO runs (state, scenario_json, created_at, updated_at)
+                     VALUES ('starting', '{\"name\":\"hang\"}', 1, 1);
+                 INSERT INTO events (event_type, payload_json, created_at)
+                     VALUES ('run_state', '{}', 1);",
+            )
+            .unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, super::SCHEMA_VERSION);
+        // 1 status event + 1 run_state event, and the run itself, survive.
+        let events: i64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 2);
+        assert_eq!(crate::runs::list(&connection, 5).unwrap().len(), 1);
+        assert!(crate::projects::list(&connection, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_v3_database_with_runs_upgrades_to_v4_keeping_its_data() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::projects::SCHEMA).unwrap();
+        connection.pragma_update(None, "user_version", 3).unwrap();
+        // Raw SQL: `runs::start` already reads the v4 columns this schema lacks.
+        connection
+            .execute_batch(
+                "INSERT INTO runs (state, scenario_json, created_at, updated_at)
+                     VALUES ('starting', '{\"name\":\"hang\"}', 1, 1);
+                 INSERT INTO events (event_type, payload_json, created_at)
+                     VALUES ('run_state', '{}', 1);",
+            )
+            .unwrap();
+        let run_id = 1;
+        connection
+            .execute(
+                "INSERT INTO projects (name, path, created_at) VALUES ('p', 'C:\\p', 1)",
+                [],
+            )
+            .unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        let kept = crate::runs::get(&connection, run_id).unwrap().unwrap();
+        assert_eq!(kept.scenario, crate::Scenario::Hang);
+        assert_eq!(kept.state, crate::RunState::Starting);
+        assert_eq!(
+            (kept.project_id, kept.branch, kept.worktree_path),
+            (None, None, None)
+        );
+        assert_eq!(crate::projects::list(&connection, 5).unwrap().len(), 1);
+
+        crate::runs::set_worktree(&connection, run_id, 1, "forja/run-1", "C:\\w").unwrap();
+        let updated = crate::runs::get(&connection, run_id).unwrap().unwrap();
+        assert_eq!(updated.project_id, Some(1));
+        assert_eq!(updated.branch.as_deref(), Some("forja/run-1"));
+        assert_eq!(updated.worktree_path.as_deref(), Some("C:\\w"));
     }
 
     #[test]

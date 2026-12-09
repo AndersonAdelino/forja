@@ -225,8 +225,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use forja_core::{AppPaths, DaemonStatus, Event};
-    use forja_protocol::{AuthToken, Command, DaemonMetrics, IpcServer, Response, ResponseBody};
+    use forja_core::{AppPaths, DaemonStatus, Event, Project};
+    use forja_protocol::{
+        AuthToken, Command, DaemonMetrics, ErrorCode, ErrorInfo, IpcServer, Response, ResponseBody,
+    };
 
     use super::DaemonManager;
 
@@ -246,7 +248,7 @@ mod tests {
                 .respond(&Response::success(
                     ping.request_id,
                     ResponseBody::Pong {
-                        daemon_version: "0.0.2".to_owned(),
+                        daemon_version: "0.0.3".to_owned(),
                     },
                 ))
                 .await
@@ -257,7 +259,7 @@ mod tests {
                 .respond(&Response::success(
                     diagnostics.request_id,
                     ResponseBody::Diagnostics(DaemonMetrics {
-                        daemon_version: "0.0.2".to_owned(),
+                        daemon_version: "0.0.3".to_owned(),
                         process_id: 42,
                         uptime_seconds: 3,
                         private_bytes: 1024,
@@ -288,7 +290,7 @@ mod tests {
 
         let mut manager = DaemonManager::new();
         let snapshot = manager.snapshot(&paths).await.unwrap();
-        assert_eq!(snapshot.version, "0.0.2");
+        assert_eq!(snapshot.version, "0.0.3");
         assert_eq!(snapshot.daemon.private_bytes, 1024);
         assert_eq!(snapshot.events.len(), 1);
         task.await.unwrap();
@@ -314,6 +316,80 @@ mod tests {
         manager.daemon_path_override = Some(directory.path().join("missing-forjad.exe"));
         let error = manager.request(&paths, Command::Ping).await.unwrap_err();
         assert!(error.starts_with("daemon is not reachable"), "{error}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn project_commands_round_trip_and_typed_errors_stay_readable() {
+        let directory = TestDirectory::new();
+        let paths = AppPaths::at(directory.path());
+        let token = AuthToken::load_or_create(&paths).unwrap();
+        let server = IpcServer::bind(&paths).unwrap();
+        let project = Project {
+            id: 7,
+            name: "repo".to_owned(),
+            path: "C:\\repo".to_owned(),
+            created_at: 1,
+        };
+        let expected = project.clone();
+        let task = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let mut connection = incoming.authenticate(&token).await.unwrap();
+            let add = connection.receive().await.unwrap();
+            assert!(matches!(
+                &add.command,
+                Command::AddProject { path, name: None } if path == "C:\\repo"
+            ));
+            connection
+                .respond(&Response::success(
+                    add.request_id,
+                    ResponseBody::Project(expected.clone()),
+                ))
+                .await
+                .unwrap();
+            let list = connection.receive().await.unwrap();
+            assert!(matches!(list.command, Command::ListProjects { limit: 100 }));
+            connection
+                .respond(&Response::success(
+                    list.request_id,
+                    ResponseBody::Projects {
+                        projects: vec![expected.clone()],
+                    },
+                ))
+                .await
+                .unwrap();
+            let remove = connection.receive().await.unwrap();
+            assert!(matches!(remove.command, Command::RemoveProject { id: 7 }));
+            connection
+                .respond(&Response::error(
+                    remove.request_id,
+                    ErrorInfo::new(ErrorCode::NotFound, "project not found"),
+                ))
+                .await
+                .unwrap();
+        });
+
+        let mut manager = DaemonManager::new();
+        let add = Command::AddProject {
+            path: "C:\\repo".to_owned(),
+            name: None,
+        };
+        assert_eq!(
+            manager.request(&paths, add).await.unwrap(),
+            ResponseBody::Project(project.clone())
+        );
+        let list = Command::ListProjects { limit: 100 };
+        assert_eq!(
+            manager.request(&paths, list).await.unwrap(),
+            ResponseBody::Projects {
+                projects: vec![project]
+            }
+        );
+        let error = manager
+            .request(&paths, Command::RemoveProject { id: 7 })
+            .await
+            .unwrap_err();
+        assert_eq!(error, "NotFound: project not found");
+        task.await.unwrap();
     }
 
     struct TestDirectory(PathBuf);

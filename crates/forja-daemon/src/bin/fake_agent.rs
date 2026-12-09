@@ -7,6 +7,8 @@
 //!   tree <depth>     spawn a descendant chain of that depth, print every pid, then sleep
 //!   crash <code>     print one line to stdout and one to stderr, then exit with that code
 //!   hang             print "ready" and sleep forever
+//!   touch            write forja-agent-was-here.txt in the current directory, print that
+//!                    directory, then exit 0
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};
 use std::thread::sleep;
@@ -63,6 +65,11 @@ fn main() -> ExitCode {
             println!("crashing");
             eprintln!("crash code {code}");
             return ExitCode::from(code.min(255) as u8);
+        }
+        ("touch", _) => {
+            let cwd = std::env::current_dir().expect("current directory");
+            std::fs::write(cwd.join("forja-agent-was-here.txt"), "agent\n").expect("marker file");
+            println!("cwd {}", cwd.display());
         }
         ("hang", _) => {
             println!("ready");

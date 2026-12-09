@@ -131,6 +131,7 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
             &mut client,
             IpcCommand::StartRun {
                 scenario: Scenario::Stream { lines: 1 },
+                project_id: None,
             },
         )
         .await;
@@ -156,6 +157,7 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
                 &mut client,
                 IpcCommand::StartRun {
                     scenario: Scenario::Flood { bytes: u64::MAX },
+                    project_id: None,
                 }
             )
             .await,
@@ -174,6 +176,128 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
             }
             other => panic!("unexpected list response: {other:?}"),
         }
+    });
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Runs `git` in `dir` with a fixed identity and returns trimmed stdout.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Forja Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git should run");
+    assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
+    stdout(&output).trim().to_owned()
+}
+
+#[test]
+fn a_run_with_a_project_works_in_an_isolated_worktree() {
+    let directory = TestDirectory::new("worktree");
+    let repository = TestDirectory::new("repository");
+    git(repository.path(), &["init", "-q"]);
+    fs::write(repository.path().join("README.md"), "hello\n").unwrap();
+    git(repository.path(), &["add", "README.md"]);
+    git(repository.path(), &["commit", "-q", "-m", "initial"]);
+    let head = git(repository.path(), &["rev-parse", "HEAD"]);
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project = match client
+            .call(IpcCommand::AddProject {
+                path: repository.path().to_string_lossy().into_owned(),
+                name: None,
+            })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Project(project) => project,
+            other => panic!("unexpected add response: {other:?}"),
+        };
+
+        // An unknown project is refused before any run exists.
+        let unknown = IpcCommand::StartRun {
+            scenario: Scenario::Touch,
+            project_id: Some(project.id + 99),
+        };
+        assert_eq!(error_code(&mut client, unknown).await, ErrorCode::NotFound);
+
+        let run = start_in(&mut client, Scenario::Touch, Some(project.id)).await;
+        assert_eq!(run.id, 1, "the refused start must not consume a run");
+        let done = wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+        let branch = format!("forja/run-{}", run.id);
+        assert_eq!(done.project_id, Some(project.id));
+        assert_eq!(done.branch.as_deref(), Some(branch.as_str()));
+        let worktree = PathBuf::from(done.worktree_path.as_deref().unwrap());
+        assert!(
+            worktree.starts_with(directory.path().join("worktrees")),
+            "{worktree:?}"
+        );
+
+        // The agent ran in the worktree, never in the user's repository; the worktree is
+        // already gone when the run reads as finished (FOR-22).
+        let marker = "forja-agent-was-here.txt";
+        assert!(!worktree.exists(), "worktree must be cleaned up");
+        assert!(!repository.path().join(marker).exists());
+        let events = journal(&mut client).await;
+        let printed = text_of(&events, run.id, "stdout");
+        let cwd = printed.trim().strip_prefix("cwd ").expect(&printed);
+        assert!(
+            Path::new(cwd)
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&worktree.to_string_lossy()),
+            "agent ran in {cwd}, expected {worktree:?}"
+        );
+
+        assert_repository_clean(repository.path(), &head);
+
+        // Still one active run at a time, with or without a project. While it runs, the
+        // branch exists and points at the commit the repository was on.
+        let hang = start_in(&mut client, Scenario::Hang, Some(project.id)).await;
+        assert_eq!(hang.state, RunState::Running);
+        let live = PathBuf::from(wait_for_worktree(&mut client, hang.id).await);
+        let hang_branch = format!("refs/heads/forja/run-{}", hang.id);
+        assert_eq!(git(&live, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            git(repository.path(), &["rev-parse", "--verify", &hang_branch]),
+            head
+        );
+        let refused = IpcCommand::StartRun {
+            scenario: Scenario::Touch,
+            project_id: Some(project.id),
+        };
+        assert_eq!(error_code(&mut client, refused).await, ErrorCode::Conflict);
+        assert_eq!(
+            cancel(&mut client, hang.id).await.state,
+            RunState::Cancelled
+        );
+        assert!(!live.exists());
+        assert_repository_clean(repository.path(), &head);
+
+        // Without a project nothing changes: no worktree fields, no branch.
+        let plain = start(&mut client, Scenario::Stream { lines: 1 }).await;
+        let plain = wait_for_state(&mut client, plain.id, RunState::Succeeded).await;
+        assert_eq!(
+            (plain.project_id, plain.branch, plain.worktree_path),
+            (None, None, None)
+        );
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]), "");
     });
 
     let stop = command(directory.path(), "stop").output().unwrap();
@@ -500,6 +624,7 @@ async fn heartbeat_benchmark() {
                         "race",
                         IpcCommand::StartRun {
                             scenario: Scenario::Hang,
+                            project_id: None,
                         },
                     ))
                     .await
@@ -528,6 +653,115 @@ async fn heartbeat_benchmark() {
             .unwrap()
             .success()
     );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Workshop release measurements (FOR-26). Run on an idle machine:
+/// `cargo test --release -p forja-daemon --test lifecycle workshop_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn workshop_benchmark() {
+    let directory = TestDirectory::new("bench-workshop");
+    let repo = directory.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    for index in 0..300 {
+        fs::write(repo.join(format!("file-{index}.txt")), "x".repeat(2048)).unwrap();
+    }
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "files",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let data = directory.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let mut daemon = ChildGuard::spawn(&data);
+    wait_for_status(&data, "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(&data)).await;
+    let ResponseBody::Project(project) = client
+        .call(IpcCommand::AddProject {
+            path: repo.to_str().unwrap().to_owned(),
+            name: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected add response");
+    };
+
+    let (mut create, mut cleanup, mut peak) = (Vec::new(), Vec::new(), 0);
+    for _ in 0..20 {
+        let started = Instant::now();
+        let ResponseBody::Run(run) = client
+            .call(IpcCommand::StartRun {
+                scenario: Scenario::Hang,
+                project_id: Some(project.id),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected start response");
+        };
+        create.push(started.elapsed());
+        let ResponseBody::Diagnostics(metrics) =
+            client.call(IpcCommand::GetDiagnostics).await.unwrap()
+        else {
+            panic!("unexpected diagnostics response");
+        };
+        peak = peak.max(metrics.private_bytes);
+        let started = Instant::now();
+        cancel(&mut client, run.id).await;
+        cleanup.push(started.elapsed());
+        let worktree = run.worktree_path.unwrap();
+        assert!(!Path::new(&worktree).exists(), "worktree left behind");
+    }
+    report("start with worktree (300 files)", create);
+    report("cancel and cleanup of the worktree", cleanup);
+    eprintln!("daemon private bytes with an active worktree run, max of 20: {peak}");
+    let leftovers = fs::read_dir(data.join("worktrees")).map_or(0, Iterator::count);
+    eprintln!("entries left in worktrees dir: {leftovers}");
+    assert_eq!(leftovers, 0);
+
+    assert!(command(&data, "stop").status().unwrap().success());
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }
 
@@ -570,13 +804,22 @@ async fn cancel(client: &mut IpcClient, id: u64) -> Run {
     }
 }
 
+/// Asks the OS directly (no helper process, so it cannot hang on a loaded machine).
 fn is_alive(pid: u32) -> bool {
-    let list = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-        .unwrap();
-    assert!(list.status.success());
-    stdout(&list).contains(&format!("\"{pid}\""))
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    // SAFETY: plain handle calls; the handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
 }
 
 async fn connect_when_ready(paths: &AppPaths) -> IpcClient {
@@ -650,11 +893,15 @@ fn state_seq(events: &[Event], run_id: u64, state: &str) -> u64 {
 }
 
 async fn start(client: &mut IpcClient, scenario: Scenario) -> Run {
-    match client
-        .call(IpcCommand::StartRun { scenario })
-        .await
-        .unwrap()
-    {
+    start_in(client, scenario, None).await
+}
+
+async fn start_in(client: &mut IpcClient, scenario: Scenario, project_id: Option<u64>) -> Run {
+    let command = IpcCommand::StartRun {
+        scenario,
+        project_id,
+    };
+    match client.call(command).await.unwrap() {
         ResponseBody::Run(run) => run,
         other => panic!("unexpected start response: {other:?}"),
     }
@@ -677,7 +924,12 @@ async fn wait_for_state(client: &mut IpcClient, id: u64, expected: RunState) -> 
         match client.call(IpcCommand::GetRun { id }).await.unwrap() {
             ResponseBody::Run(run) if run.state == expected => return run,
             ResponseBody::Run(run) => {
-                assert!(Instant::now() < deadline, "run stuck in {:?}", run.state);
+                assert!(
+                    Instant::now() < deadline,
+                    "run stuck in {:?}: {:?}",
+                    run.state,
+                    run.reason
+                );
             }
             other => panic!("unexpected get response: {other:?}"),
         }
@@ -784,4 +1036,280 @@ impl Drop for TestDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn projects_are_added_listed_and_removed_over_ipc_without_touching_disk() {
+    let directory = TestDirectory::new("projects");
+    let repos = TestDirectory::new("projects-repos");
+    let repo = repos.path().join("my-repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join("keep.txt"), "data").unwrap();
+    let plain = repos.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let add = |path: &Path, name: Option<&str>| IpcCommand::AddProject {
+            path: path.to_string_lossy().into_owned(),
+            name: name.map(str::to_owned),
+        };
+
+        let project = match client.call(add(&repo, None)).await.unwrap() {
+            ResponseBody::Project(project) => project,
+            other => panic!("unexpected add response: {other:?}"),
+        };
+        assert_eq!(project.name, "my-repo");
+        assert!(!project.path.starts_with(r"\\?\"), "{}", project.path);
+
+        assert_eq!(
+            error_code(&mut client, add(&repo, Some("again"))).await,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            error_code(&mut client, add(&plain, None)).await,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            error_code(&mut client, add(&repos.path().join("missing"), None)).await,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            error_code(&mut client, add(&repo.join("keep.txt"), None)).await,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            error_code(&mut client, add(&plain, Some("bad\nname"))).await,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            error_code(&mut client, IpcCommand::ListProjects { limit: 0 }).await,
+            ErrorCode::InvalidRequest
+        );
+
+        match client
+            .call(IpcCommand::ListProjects { limit: 10 })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Projects { projects } => {
+                assert_eq!(projects, std::slice::from_ref(&project))
+            }
+            other => panic!("unexpected list response: {other:?}"),
+        }
+
+        match client
+            .call(IpcCommand::RemoveProject { id: project.id })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Project(removed) => assert_eq!(removed, project),
+            other => panic!("unexpected remove response: {other:?}"),
+        }
+        assert_eq!(
+            error_code(&mut client, IpcCommand::RemoveProject { id: project.id }).await,
+            ErrorCode::NotFound
+        );
+        match client
+            .call(IpcCommand::ListProjects { limit: 10 })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Projects { projects } => assert!(projects.is_empty()),
+            other => panic!("unexpected list response: {other:?}"),
+        }
+    });
+    assert_eq!(fs::read_to_string(repo.join("keep.txt")).unwrap(), "data");
+    assert!(repo.join(".git").is_dir());
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// A repository with one commit; returns its HEAD.
+fn make_repository(path: &Path) -> String {
+    fs::create_dir_all(path).unwrap();
+    git(path, &["init", "-q"]);
+    fs::write(path.join("README.md"), "hello\n").unwrap();
+    git(path, &["add", "README.md"]);
+    git(path, &["commit", "-q", "-m", "initial"]);
+    git(path, &["rev-parse", "HEAD"])
+}
+
+/// No trace of any run: same HEAD, clean tree, only the main worktree, no `forja/*` branch.
+fn assert_repository_clean(repository: &Path, head: &str) {
+    assert_eq!(git(repository, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(repository, &["status", "--porcelain"]), "");
+    let listed = git(repository, &["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    assert_eq!(git(repository, &["branch", "--list", "forja/*"]), "");
+}
+
+async fn add_project(client: &mut IpcClient, repository: &Path) -> u64 {
+    let command = IpcCommand::AddProject {
+        path: repository.to_string_lossy().into_owned(),
+        name: None,
+    };
+    match client.call(command).await.unwrap() {
+        ResponseBody::Project(project) => project.id,
+        other => panic!("unexpected add response: {other:?}"),
+    }
+}
+
+/// The worktree is recorded before the agent is spawned, so a started run already has it.
+async fn wait_for_worktree(client: &mut IpcClient, id: u64) -> String {
+    match client.call(IpcCommand::GetRun { id }).await.unwrap() {
+        ResponseBody::Run(run) => run.worktree_path.expect("run has a worktree"),
+        other => panic!("unexpected get response: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn worktree_is_removed_when_a_run_succeeds_fails_or_is_cancelled() {
+    let directory = TestDirectory::new("cleanup");
+    let repository = TestDirectory::new("cleanup-repo");
+    let head = make_repository(repository.path());
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+
+    for (scenario, expected) in [
+        (Scenario::Touch, RunState::Succeeded),
+        (Scenario::Crash { code: 3 }, RunState::Failed),
+    ] {
+        let run = start_in(&mut client, scenario, Some(project)).await;
+        let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+        let done = wait_for_state(&mut client, run.id, expected).await;
+        assert!(!path.exists(), "{scenario:?} left {path:?}");
+        assert_eq!(done.reason.is_some(), expected == RunState::Failed);
+        assert_repository_clean(repository.path(), &head);
+    }
+
+    let hang = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    let path = PathBuf::from(wait_for_worktree(&mut client, hang.id).await);
+    assert!(path.is_dir());
+    let cancelled = cancel(&mut client, hang.id).await;
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.reason.as_deref(), Some("cancelled by user"));
+    assert!(!path.exists());
+    assert_repository_clean(repository.path(), &head);
+
+    drop(client);
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[tokio::test]
+async fn stopping_the_daemon_removes_the_active_runs_worktree() {
+    let directory = TestDirectory::new("cleanup-stop");
+    let repository = TestDirectory::new("cleanup-stop-repo");
+    let head = make_repository(repository.path());
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+    let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+    assert!(path.is_dir());
+    drop(client);
+
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+    assert!(!path.exists());
+    assert_repository_clean(repository.path(), &head);
+    let store = Store::open(&AppPaths::at(directory.path())).unwrap();
+    let ended = store.handle().get_run(run.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, RunState::Cancelled);
+    assert_eq!(ended.reason.as_deref(), Some("daemon stopped"));
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_killed_daemon_leaves_no_worktree_after_restart_and_only_run_folders_are_swept() {
+    let directory = TestDirectory::new("cleanup-kill");
+    let repository = TestDirectory::new("cleanup-kill-repo");
+    let head = make_repository(repository.path());
+    let worktrees = directory.path().join("worktrees");
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+    let (run, pid) = {
+        let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+        (run.clone(), run.pid.expect("a running run has a pid"))
+    };
+    let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+    assert!(path.is_dir());
+
+    drop((client, daemon)); // hard kill, no shutdown path runs
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_alive(pid) {
+        assert!(Instant::now() < deadline, "agent {pid} survived");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(path.is_dir(), "the killed daemon cannot have cleaned up");
+
+    // Leftovers that nobody owns, next to things that are not ours.
+    fs::create_dir_all(worktrees.join("run-99").join("deep")).unwrap();
+    fs::write(worktrees.join("run-99").join("deep").join("x.txt"), "x").unwrap();
+    fs::create_dir_all(worktrees.join("keep-me")).unwrap();
+    fs::write(worktrees.join("keep-me.txt"), "mine").unwrap();
+    fs::create_dir_all(worktrees.join("run-7x")).unwrap();
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let recovered = wait_for_state(&mut client, run.id, RunState::Failed).await;
+    assert_eq!(recovered.reason.as_deref(), Some(RECOVERED_REASON));
+    assert!(!path.exists());
+    assert!(!worktrees.join("run-99").exists());
+    assert!(worktrees.join("keep-me").is_dir());
+    assert!(worktrees.join("keep-me.txt").is_file());
+    assert!(worktrees.join("run-7x").is_dir());
+    assert_repository_clean(repository.path(), &head);
+
+    // Recovery is idempotent: a second restart changes nothing.
+    drop(client);
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    assert_eq!(
+        wait_for_state(&mut client, run.id, RunState::Failed).await,
+        recovered
+    );
+    assert!(worktrees.join("keep-me").is_dir());
+    assert_repository_clean(repository.path(), &head);
+    drop(client);
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }

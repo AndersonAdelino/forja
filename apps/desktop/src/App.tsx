@@ -136,7 +136,7 @@ export default function App() {
           <span className="brand-mark" aria-hidden="true">F</span>
           <span>FORJA</span>
         </a>
-        <div className="release">HEARTBEAT <span>/</span> v{snapshot?.version ?? "0.0.2"}</div>
+        <div className="release">WORKSHOP <span>/</span> v{snapshot?.version ?? "0.0.3"}</div>
       </header>
 
       <section className="hero" id="overview" aria-labelledby="page-title">

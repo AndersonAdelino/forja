@@ -1,5 +1,5 @@
 param(
-    [string]$InstallerPath = (Join-Path $PSScriptRoot "..\target\release\bundle\nsis\Forja_0.0.2_x64-setup.exe")
+    [string]$InstallerPath = (Join-Path $PSScriptRoot "..\target\release\bundle\nsis\Forja_0.0.3_x64-setup.exe")
 )
 
 $ErrorActionPreference = "Stop"

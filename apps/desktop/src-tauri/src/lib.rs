@@ -1,7 +1,7 @@
 mod daemon;
 
 use daemon::{DaemonManager, DiagnosticsSnapshot};
-use forja_core::{AppPaths, Event, Run, Scenario, sanitize_log_message};
+use forja_core::{AppPaths, Event, Project, Run, Scenario, sanitize_log_message};
 use forja_protocol::{Command, ResponseBody};
 use tauri::State;
 use tokio::sync::Mutex;
@@ -10,6 +10,7 @@ struct SharedDaemon(Mutex<DaemonManager>);
 
 const RUN_LIST_LIMIT: u32 = 10;
 const OUTPUT_PAGE: u32 = 100;
+const PROJECT_LIST_LIMIT: u32 = 100;
 
 fn data_paths() -> Result<AppPaths, String> {
     AppPaths::discover().map_err(|error| {
@@ -60,8 +61,50 @@ async fn run_output(
 }
 
 #[tauri::command]
-async fn start_run(state: State<'_, SharedDaemon>, scenario: Scenario) -> Result<Run, String> {
-    expect_run(request(state, Command::StartRun { scenario }).await?)
+async fn start_run(
+    state: State<'_, SharedDaemon>,
+    scenario: Scenario,
+    project_id: Option<u64>,
+) -> Result<Run, String> {
+    expect_run(
+        request(
+            state,
+            Command::StartRun {
+                scenario,
+                project_id,
+            },
+        )
+        .await?,
+    )
+}
+
+#[tauri::command]
+async fn add_project(state: State<'_, SharedDaemon>, path: String) -> Result<Project, String> {
+    expect_project(request(state, Command::AddProject { path, name: None }).await?)
+}
+
+#[tauri::command]
+async fn list_projects(state: State<'_, SharedDaemon>) -> Result<Vec<Project>, String> {
+    let command = Command::ListProjects {
+        limit: PROJECT_LIST_LIMIT,
+    };
+    match request(state, command).await? {
+        ResponseBody::Projects { projects } => Ok(projects),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+/// Removes only the registration; the daemon never deletes files of the repository.
+#[tauri::command]
+async fn remove_project(state: State<'_, SharedDaemon>, id: u64) -> Result<Project, String> {
+    expect_project(request(state, Command::RemoveProject { id }).await?)
+}
+
+fn expect_project(body: ResponseBody) -> Result<Project, String> {
+    match body {
+        ResponseBody::Project(project) => Ok(project),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
 }
 
 #[tauri::command]
@@ -87,8 +130,34 @@ pub fn run() {
             list_runs,
             run_output,
             start_run,
-            cancel_run
+            cancel_run,
+            add_project,
+            list_projects,
+            remove_project
         ])
         .run(tauri::generate_context!())
         .expect("error while running Forja desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_responses_are_checked() {
+        let project = Project {
+            id: 1,
+            name: "repo".to_owned(),
+            path: "C:\\repo".to_owned(),
+            created_at: 1,
+        };
+        assert_eq!(
+            expect_project(ResponseBody::Project(project.clone())),
+            Ok(project)
+        );
+        assert_eq!(
+            expect_project(ResponseBody::ShutdownAccepted),
+            Err(INVALID_RESPONSE.to_owned())
+        );
+    }
 }

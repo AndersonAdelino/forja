@@ -1,3 +1,5 @@
+mod cleanup;
+mod git;
 mod instance;
 mod ipc;
 mod job;
@@ -9,6 +11,7 @@ mod supervisor;
 use std::env;
 use std::io;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -148,7 +151,7 @@ async fn run_daemon() -> io::Result<ExitCode> {
     };
 
     paths.ensure_root()?;
-    let logger = Logger::open(&paths.log_path())?;
+    let logger = Arc::new(Logger::open(&paths.log_path())?);
     let token = AuthToken::load_or_create(&paths)?;
     let ipc_server = IpcServer::bind(&paths)?;
     let store = Store::open(&paths)?;
@@ -161,12 +164,13 @@ async fn run_daemon() -> io::Result<ExitCode> {
     if let Some(run) = store.handle().recover_runs().await? {
         logger.info(&format!("recovered orphan run {}; marked failed", run.id));
     }
+    cleanup::recover(&store.handle(), &paths, &logger).await;
 
     let raw_handle = guard.wait_handle();
     let mut shutdown_wait =
         tokio::task::spawn_blocking(move || instance::wait_for_shutdown(raw_handle));
 
-    let supervisor = supervisor::Supervisor::new(store.handle())?;
+    let supervisor = supervisor::Supervisor::new(store.handle(), paths.clone(), logger.clone())?;
     let ipc = ipc::serve(
         ipc_server,
         token,

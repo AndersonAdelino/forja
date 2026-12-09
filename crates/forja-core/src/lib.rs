@@ -1,8 +1,11 @@
 //! Shared foundation for the Genesis daemon and desktop application.
 
+pub mod paths;
+mod projects;
 mod runs;
 mod storage;
 
+pub use projects::{MAX_LIST_PROJECTS, MAX_PROJECT_NAME_CHARS, Project};
 pub use runs::{
     MAX_LIST_RUNS, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run, RunState,
     RunUpdate, Scenario,
@@ -102,7 +105,7 @@ mod tests {
 
     #[test]
     fn version_tracks_the_workspace_package() {
-        assert_eq!(VERSION, "0.0.2");
+        assert_eq!(VERSION, "0.0.3");
     }
 
     #[test]
