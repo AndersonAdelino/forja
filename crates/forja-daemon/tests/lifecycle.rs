@@ -488,7 +488,7 @@ async fn cancel_ends_the_whole_tree_and_is_idempotent() {
     eprintln!("cancel of a 4-process tree took {elapsed:?}");
     assert_eq!(cancelled.state, RunState::Cancelled);
     assert_eq!(cancelled.reason.as_deref(), Some("cancelled by user"));
-    assert!(!pids.iter().any(|pid| is_alive(*pid)), "{pids:?}");
+    assert!(!pids.iter().any(Watched::alive), "{pids:?}");
 
     assert_eq!(cancel(&mut client, run.id).await, cancelled);
     assert_eq!(
@@ -554,7 +554,7 @@ async fn a_killed_daemon_leaves_no_agent_and_recovers_without_relaunching() {
 
     drop((client, daemon)); // hard kill, no shutdown path runs
     let deadline = Instant::now() + Duration::from_secs(2);
-    while pids.iter().any(|pid| is_alive(*pid)) {
+    while pids.iter().any(Watched::alive) {
         assert!(Instant::now() < deadline, "agents survived: {pids:?}");
         thread::sleep(Duration::from_millis(25));
     }
@@ -637,7 +637,7 @@ async fn heartbeat_benchmark() {
         let started = Instant::now();
         assert_eq!(cancel(&mut client, run.id).await.state, RunState::Cancelled);
         cancels.push(started.elapsed());
-        assert!(!pids.iter().any(|pid| is_alive(*pid)), "{pids:?}");
+        assert!(!pids.iter().any(Watched::alive), "{pids:?}");
     }
     report("hard cancel of a 4-process tree", cancels);
     eprintln!("daemon private bytes with an active run, max of 20: {with_run}");
@@ -814,17 +814,19 @@ fn report(label: &str, mut samples: Vec<Duration>) {
 }
 
 /// Starts a four-process tree and returns once every process has reported its pid.
-async fn start_tree(client: &mut IpcClient) -> (Run, Vec<u32>) {
+async fn start_tree(client: &mut IpcClient) -> (Run, Vec<Watched>) {
     let run = start(client, Scenario::Tree { depth: 3 }).await;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let text = text_of(&journal(client).await, run.id, "stdout");
-        let pids: Vec<u32> = text
+        let pids: Vec<Watched> = text
             .lines()
             .filter_map(|line| line.strip_prefix("pid ")?.parse().ok())
+            .map(Watched::new)
             .collect();
         if pids.len() == 4 {
-            assert!(pids.iter().all(|pid| is_alive(*pid)), "{pids:?}");
+            // The tree lives until cancelled, so these handles are the tree's own processes.
+            assert!(pids.iter().all(Watched::alive), "{pids:?}");
             return (run, pids);
         }
         assert!(Instant::now() < deadline, "tree never started: {text}");
@@ -844,21 +846,105 @@ async fn cancel(client: &mut IpcClient, id: u64) -> Run {
     }
 }
 
-/// Asks the OS directly (no helper process, so it cannot hang on a loaded machine).
-fn is_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-    };
-    // SAFETY: plain handle calls; the handle is closed before returning.
-    unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            return false;
+/// A process held by a handle opened while the test knows it runs. Asking by pid later is not
+/// enough: Windows reuses a pid as soon as the process is gone, and another test's process
+/// then reads as a survivor. A held handle always refers to the original process.
+struct Watched {
+    pid: u32,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl Watched {
+    /// Call while the process is known to be alive.
+    fn new(pid: u32) -> Self {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        // SAFETY: a plain query handle, closed on drop; null means it is already gone.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        Self { pid, handle }
+    }
+
+    /// For an agent that may already have exited when the test learns its pid: a process
+    /// under that pid that is not `fake-agent.exe` is someone else, so the agent is gone.
+    fn agent(pid: u32) -> Self {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+        };
+        // SAFETY: a query handle, closed below or on drop.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        let mut name = [0_u16; 1024];
+        let mut length = name.len() as u32;
+        // SAFETY: the buffer and its length describe `name`; a null handle fails the call.
+        let named = !handle.is_null()
+            && unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    name.as_mut_ptr(),
+                    &mut length,
+                )
+            } != 0;
+        let ours = named
+            && String::from_utf16_lossy(&name[..length as usize])
+                .to_ascii_lowercase()
+                .ends_with("\\fake-agent.exe");
+        if ours {
+            return Self { pid, handle };
         }
-        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
-        CloseHandle(handle);
-        alive
+        if !handle.is_null() {
+            // SAFETY: opened above, closed once.
+            unsafe { CloseHandle(handle) };
+        }
+        Self {
+            pid,
+            handle: std::ptr::null_mut(),
+        }
+    }
+
+    /// Asks the OS directly (no helper process, so it cannot hang on a loaded machine).
+    fn alive(&self) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the handle is valid until drop and has SYNCHRONIZE access.
+        !self.handle.is_null() && unsafe { WaitForSingleObject(self.handle, 0) } == WAIT_TIMEOUT
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: owned by this value, closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+        }
+    }
+}
+
+#[test]
+fn a_watched_agent_reads_alive_until_it_dies_and_a_foreign_pid_is_not_it() {
+    let agent = Path::new(binary()).with_file_name("fake-agent.exe");
+    let mut child = std::process::Command::new(agent)
+        .arg("hang")
+        .spawn()
+        .expect("fake agent should start");
+    let watched = Watched::agent(child.id());
+    assert!(watched.alive(), "a running agent must read alive");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!watched.alive());
+    // This test process holds a pid too, but it is not the agent.
+    assert!(!Watched::agent(std::process::id()).alive());
+}
+
+impl std::fmt::Debug for Watched {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "pid {}", self.pid)
     }
 }
 
@@ -1549,15 +1635,19 @@ async fn a_killed_daemon_leaves_no_worktree_after_restart_and_only_run_folders_a
     let project = add_project(&mut client, repository.path()).await;
     let (run, pid) = {
         let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
-        (run.clone(), run.pid.expect("a running run has a pid"))
+        // Hang runs until killed: the handle is the agent's.
+        (
+            run.clone(),
+            Watched::new(run.pid.expect("a running run has a pid")),
+        )
     };
     let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
     assert!(path.is_dir());
 
     drop((client, daemon)); // hard kill, no shutdown path runs
     let deadline = Instant::now() + Duration::from_secs(5);
-    while is_alive(pid) {
-        assert!(Instant::now() < deadline, "agent {pid} survived");
+    while pid.alive() {
+        assert!(Instant::now() < deadline, "agent {pid:?} survived");
         thread::sleep(Duration::from_millis(25));
     }
     assert!(path.is_dir(), "the killed daemon cannot have cleaned up");
@@ -1743,13 +1833,14 @@ async fn recovery_after_a_killed_daemon_preserves_the_changes() {
     let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
     let project = add_project(&mut client, repository.path()).await;
     let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    // Hang runs until killed: the handle is the agent's.
+    let pid = Watched::new(run.pid.expect("a running run has a pid"));
     let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
     fs::write(path.join("unfinished.txt"), "half").unwrap();
-    let pid = run.pid.expect("a running run has a pid");
     drop((client, daemon));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while is_alive(pid) {
-        assert!(Instant::now() < deadline, "agent {pid} survived");
+    while pid.alive() {
+        assert!(Instant::now() < deadline, "agent {pid:?} survived");
         thread::sleep(Duration::from_millis(25));
     }
 
@@ -1773,6 +1864,8 @@ struct AcpDaemon {
     daemon: ChildGuard,
     client: IpcClient,
     project: u64,
+    /// The agent of each started run, watched from the moment its pid is known.
+    agents: Vec<(u64, Watched)>,
 }
 
 impl AcpDaemon {
@@ -1799,6 +1892,7 @@ impl AcpDaemon {
             daemon,
             client,
             project,
+            agents: Vec::new(),
         }
     }
 
@@ -1817,14 +1911,24 @@ impl AcpDaemon {
         let ResponseBody::Run(run) = started else {
             panic!("unexpected start response: {started:?}")
         };
+        self.watch(&run);
         let path = PathBuf::from(wait_for_worktree(&mut self.client, run.id).await);
         (run, path)
     }
 
+    fn watch(&mut self, run: &Run) {
+        let pid = run.pid.expect("the run recorded the agent pid");
+        self.agents.push((run.id, Watched::agent(pid)));
+    }
+
     /// No agent, no worktree directory, no branch, nothing left in the repository.
     fn assert_nothing_leaked(&self, run: &Run, worktree: &Path) {
-        let pid = run.pid.expect("the run recorded the agent pid");
-        assert!(!is_alive(pid), "agent {pid} survived");
+        let (_, agent) = self
+            .agents
+            .iter()
+            .find(|(id, _)| *id == run.id)
+            .expect("the run was started here");
+        assert!(!agent.alive(), "agent {agent:?} survived");
         assert!(!worktree.exists(), "{worktree:?} was left behind");
         assert_repository_clean(self.repository.path(), &self.head);
     }
@@ -1950,6 +2054,7 @@ impl AcpDaemon {
         let ResponseBody::Run(run) = started else {
             panic!("unexpected start response: {started:?}")
         };
+        self.watch(&run);
         let path = PathBuf::from(wait_for_worktree(&mut self.client, run.id).await);
         (run, path)
     }
