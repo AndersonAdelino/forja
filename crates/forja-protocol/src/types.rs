@@ -1,4 +1,4 @@
-use forja_core::{Employee, Event, Project, Run, Scenario};
+use forja_core::{Employee, Event, Project, Run, Scenario, WorkItem};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -72,6 +72,38 @@ pub enum Command {
         limit: u32,
     },
     RemoveEmployee {
+        id: u64,
+    },
+    /// Assigns a new task to an employee.
+    CreateWorkItem {
+        employee_id: u64,
+        title: String,
+        #[serde(default)]
+        description: String,
+    },
+    /// One work item with its description.
+    GetWorkItem {
+        id: u64,
+    },
+    /// Work items of a project, optionally of one employee. Newest first, without descriptions.
+    ListWorkItems {
+        project_id: u64,
+        #[serde(default)]
+        employee_id: Option<u64>,
+        limit: u32,
+    },
+    /// Runs an open, reviewed or rejected item with the opencode runtime. Answers with the run.
+    /// The role limits `permission_mode`; absent means the role's default.
+    StartWorkItem {
+        id: u64,
+        #[serde(default)]
+        permission_mode: Option<String>,
+    },
+    /// The human's verdict on an item in review. Never merges, pushes or deletes anything.
+    AcceptWorkItem {
+        id: u64,
+    },
+    RejectWorkItem {
         id: u64,
     },
     /// Permission requests of the active run that wait for a human answer.
@@ -208,6 +240,10 @@ pub enum ResponseBody {
     Employee(Employee),
     Employees {
         employees: Vec<Employee>,
+    },
+    WorkItem(WorkItem),
+    WorkItems {
+        work_items: Vec<WorkItem>,
     },
     Permissions {
         run_id: u64,
@@ -361,6 +397,26 @@ mod tests {
         let json = serde_json::to_string(&body).unwrap();
         assert!(json.starts_with(r#"{"kind":"employee","id":3,"#), "{json}");
         assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
+    }
+
+    #[test]
+    fn work_item_messages_are_additive_to_protocol_v1() {
+        // A run record from before work items still parses.
+        let old = r#"{"kind":"run","id":1,"state":"failed","scenario":{"name":"hang"},"pid":null,"exit_code":null,"reason":null,"created_at":1,"updated_at":1}"#;
+        match serde_json::from_str::<ResponseBody>(old).unwrap() {
+            ResponseBody::Run(run) => assert_eq!(run.work_item_id, None),
+            other => panic!("unexpected body: {other:?}"),
+        }
+        let start = r#"{"start_work_item":{"id":4}}"#;
+        assert_eq!(
+            serde_json::from_str::<Command>(start).unwrap(),
+            Command::StartWorkItem {
+                id: 4,
+                permission_mode: None
+            }
+        );
+        let list = r#"{"list_work_items":{"project_id":1,"limit":5}}"#;
+        assert!(serde_json::from_str::<Command>(list).is_ok());
     }
 
     #[test]

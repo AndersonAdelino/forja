@@ -105,11 +105,31 @@ pub(crate) fn list(
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
 }
 
-/// Deletes the record and returns it.
-pub(crate) fn remove(connection: &mut Connection, id: u64) -> io::Result<Employee> {
+/// `NotFound` for an unknown id.
+pub(crate) fn get(connection: &Connection, id: u64) -> io::Result<Employee> {
     let id = i64::try_from(id).map_err(|_| invalid("employee id out of range"))?;
-    let employee = read(connection, id)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "employee not found"))?;
+    read(connection, id)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "employee not found"))
+}
+
+/// Deletes the record and returns it. Refused while it has work items: their history is never
+/// dropped as a side effect.
+pub(crate) fn remove(connection: &mut Connection, id: u64) -> io::Result<Employee> {
+    let employee = get(connection, id)?;
+    let id = employee.id as i64;
+    let assigned: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM work_items WHERE employee_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if assigned {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "employee has work items and cannot be removed",
+        ));
+    }
     connection
         .execute("DELETE FROM employees WHERE id = ?1", params![id])
         .map_err(sql_error)?;

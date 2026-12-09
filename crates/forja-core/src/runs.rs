@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{row_to_event, sql_error, sqlite_u64, unix_timestamp};
-use crate::{Event, sanitize_log_message};
+use crate::{Event, sanitize_log_message, work_items};
 
 pub const MAX_LIST_RUNS: usize = 50;
 pub const RECOVERED_REASON: &str = "daemon exited before recording the outcome; not retried";
@@ -172,6 +172,9 @@ pub struct Run {
     /// What happened to the worktree's changes; `None` until the run's worktree is settled.
     #[serde(default)]
     pub result: Option<RunResult>,
+    /// Work item this run was started for.
+    #[serde(default)]
+    pub work_item_id: Option<u64>,
 }
 
 /// Outcome of preserving a run's work.
@@ -213,7 +216,12 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE runs (
     );
     CREATE UNIQUE INDEX one_active_run ON runs((1)) WHERE state IN ('starting', 'running');";
 
-pub(crate) fn start(connection: &mut Connection, scenario: &Scenario) -> io::Result<Run> {
+/// With a `work_item` the item moves to `running` in the same transaction.
+pub(crate) fn start(
+    connection: &mut Connection,
+    scenario: &Scenario,
+    work_item: Option<u64>,
+) -> io::Result<Run> {
     scenario.validate()?;
     let now = to_sql(unix_timestamp())?;
     let scenario_json = serde_json::to_string(scenario).map_err(io::Error::other)?;
@@ -237,6 +245,9 @@ pub(crate) fn start(connection: &mut Connection, scenario: &Scenario) -> io::Res
     let id = u64::try_from(transaction.last_insert_rowid())
         .map_err(|_| io::Error::other("SQLite returned a negative run id"))?;
     journal(&transaction, id, RunState::Starting, now)?;
+    if let Some(work_item) = work_item {
+        work_items::begin_run(&transaction, work_item, id, now)?;
+    }
     let run = read(&transaction, id)?.ok_or_else(|| io::Error::other("new run vanished"))?;
     transaction.commit().map_err(sql_error)?;
     Ok(run)
@@ -320,6 +331,9 @@ pub(crate) fn transition(
         )
         .map_err(sql_error)?;
     journal(&transaction, id, next, now)?;
+    if !next.is_active() {
+        work_items::end_run(&transaction, id, now)?;
+    }
     let run = read(&transaction, id)?.ok_or_else(|| io::Error::other("run vanished"))?;
     transaction.commit().map_err(sql_error)?;
     Ok(run)
@@ -403,7 +417,8 @@ pub(crate) fn output(
 }
 
 const SELECT: &str = "SELECT id, state, scenario_json, pid, exit_code, reason, created_at,
-    updated_at, project_id, branch, worktree_path, base_commit, result_json FROM runs";
+    updated_at, project_id, branch, worktree_path, base_commit, result_json,
+    work_item_id FROM runs";
 
 fn read(connection: &Connection, id: u64) -> io::Result<Option<Run>> {
     connection
@@ -448,6 +463,10 @@ fn row_to_run(row: &Row<'_>) -> rusqlite::Result<Run> {
             .map(|json| serde_json::from_str(&json))
             .transpose()
             .map_err(|error| conversion(12, Box::new(error)))?,
+        work_item_id: row
+            .get::<_, Option<i64>>(13)?
+            .map(|value| sqlite_u64(value, 13))
+            .transpose()?,
     })
 }
 
@@ -608,10 +627,10 @@ mod tests {
     #[test]
     fn a_second_active_run_is_refused_until_the_first_finishes() {
         let mut connection = database();
-        let first = start(&mut connection, &silent()).unwrap();
+        let first = start(&mut connection, &silent(), None).unwrap();
         assert_eq!(first.state, RunState::Starting);
         assert_eq!(
-            start(&mut connection, &silent()).unwrap_err().kind(),
+            start(&mut connection, &silent(), None).unwrap_err().kind(),
             ErrorKind::AlreadyExists
         );
 
@@ -622,7 +641,7 @@ mod tests {
         let running = transition(&mut connection, first.id, RunState::Running, update).unwrap();
         assert_eq!(running.pid, Some(42));
         assert_eq!(
-            start(&mut connection, &silent()).unwrap_err().kind(),
+            start(&mut connection, &silent(), None).unwrap_err().kind(),
             ErrorKind::AlreadyExists
         );
 
@@ -632,13 +651,16 @@ mod tests {
         };
         let done = transition(&mut connection, first.id, RunState::Succeeded, update).unwrap();
         assert_eq!((done.pid, done.exit_code), (Some(42), Some(0)));
-        assert_eq!(start(&mut connection, &silent()).unwrap().id, first.id + 1);
+        assert_eq!(
+            start(&mut connection, &silent(), None).unwrap().id,
+            first.id + 1
+        );
     }
 
     #[test]
     fn invalid_and_unknown_transitions_change_nothing() {
         let mut connection = database();
-        let run = start(&mut connection, &silent()).unwrap();
+        let run = start(&mut connection, &silent(), None).unwrap();
         transition(
             &mut connection,
             run.id,
@@ -675,7 +697,7 @@ mod tests {
     #[test]
     fn every_transition_is_journaled_atomically() {
         let mut connection = database();
-        let run = start(&mut connection, &silent()).unwrap();
+        let run = start(&mut connection, &silent(), None).unwrap();
         transition(
             &mut connection,
             run.id,
@@ -718,7 +740,7 @@ mod tests {
         let mut connection = database();
         assert!(recover(&mut connection).unwrap().is_none());
         for running in [false, true] {
-            let run = start(&mut connection, &silent()).unwrap();
+            let run = start(&mut connection, &silent(), None).unwrap();
             if running {
                 let update = RunUpdate::default();
                 transition(&mut connection, run.id, RunState::Running, update).unwrap();
@@ -734,7 +756,7 @@ mod tests {
     fn list_is_newest_first_and_bounded() {
         let mut connection = database();
         for _ in 0..3 {
-            let run = start(&mut connection, &silent()).unwrap();
+            let run = start(&mut connection, &silent(), None).unwrap();
             transition(
                 &mut connection,
                 run.id,

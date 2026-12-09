@@ -306,6 +306,21 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
+                    command @ (Command::CreateWorkItem { .. }
+                    | Command::GetWorkItem { .. }
+                    | Command::ListWorkItems { .. }
+                    | Command::StartWorkItem { .. }
+                    | Command::AcceptWorkItem { .. }
+                    | Command::RejectWorkItem { .. }) => {
+                        let result = work_item_command(&store, &supervisor, command).await;
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Command::Shutdown => {
                         let response =
                             Response::success(request_id, ResponseBody::ShutdownAccepted);
@@ -318,6 +333,48 @@ pub(crate) async fn serve(
                 }
             }
         });
+    }
+}
+
+async fn work_item_command(
+    store: &StoreHandle,
+    supervisor: &Supervisor,
+    command: Command,
+) -> io::Result<ResponseBody> {
+    match command {
+        Command::CreateWorkItem {
+            employee_id,
+            title,
+            description,
+        } => store
+            .create_work_item(employee_id, title, description)
+            .await
+            .map(ResponseBody::WorkItem),
+        Command::GetWorkItem { id } => store.get_work_item(id).await.map(ResponseBody::WorkItem),
+        Command::ListWorkItems {
+            project_id,
+            employee_id,
+            limit,
+        } => store
+            .list_work_items(project_id, employee_id, limit as usize)
+            .await
+            .map(|work_items| ResponseBody::WorkItems { work_items }),
+        Command::StartWorkItem {
+            id,
+            permission_mode,
+        } => supervisor
+            .start_work_item(id, permission_mode)
+            .await
+            .map(ResponseBody::Run),
+        Command::AcceptWorkItem { id } => store
+            .decide_work_item(id, true)
+            .await
+            .map(ResponseBody::WorkItem),
+        Command::RejectWorkItem { id } => store
+            .decide_work_item(id, false)
+            .await
+            .map(ResponseBody::WorkItem),
+        _ => unreachable!("matched work item commands only"),
     }
 }
 

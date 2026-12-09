@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AppPaths, Employee, Project, Run, RunResult, RunState, RunUpdate, Scenario, employees,
-    projects, runs,
+    AppPaths, Employee, Project, Run, RunResult, RunState, RunUpdate, Scenario, WorkItem,
+    employees, projects, runs, work_items,
 };
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,7 +217,55 @@ impl StoreHandle {
 
     /// Records a new `starting` run; fails with `AlreadyExists` while another run is active.
     pub async fn start_run(&self, scenario: Scenario) -> io::Result<Run> {
-        self.with(move |connection| runs::start(connection, &scenario))
+        self.with(move |connection| runs::start(connection, &scenario, None))
+            .await
+    }
+
+    /// Like [`Self::start_run`] for a work item, which moves to `running` with it.
+    /// `AlreadyExists` when the item cannot start.
+    pub async fn start_work_item_run(&self, scenario: Scenario, item: u64) -> io::Result<Run> {
+        self.with(move |connection| runs::start(connection, &scenario, Some(item)))
+            .await
+    }
+
+    pub async fn create_work_item(
+        &self,
+        employee_id: u64,
+        title: String,
+        description: String,
+    ) -> io::Result<WorkItem> {
+        self.with(move |connection| {
+            work_items::create(connection, employee_id, &title, &description)
+        })
+        .await
+    }
+
+    /// `NotFound` for an unknown id.
+    pub async fn get_work_item(&self, id: u64) -> io::Result<WorkItem> {
+        self.with(move |connection| work_items::get(connection, id))
+            .await
+    }
+
+    /// Newest first, without descriptions.
+    pub async fn list_work_items(
+        &self,
+        project_id: u64,
+        employee_id: Option<u64>,
+        limit: usize,
+    ) -> io::Result<Vec<WorkItem>> {
+        self.with(move |connection| work_items::list(connection, project_id, employee_id, limit))
+            .await
+    }
+
+    /// The human accepts or rejects an item in review. Nothing else changes.
+    pub async fn decide_work_item(&self, id: u64, accept: bool) -> io::Result<WorkItem> {
+        self.with(move |connection| work_items::decide(connection, id, accept))
+            .await
+    }
+
+    /// `NotFound` for an unknown id.
+    pub async fn get_employee(&self, id: u64) -> io::Result<Employee> {
+        self.with(move |connection| employees::get(connection, id))
             .await
     }
 
@@ -481,6 +529,12 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
     if current < 6 {
         transaction
             .execute_batch(employees::SCHEMA)
+            .map_err(sql_error)?;
+    }
+    if current < 7 {
+        // Additive: existing runs keep a NULL work item.
+        transaction
+            .execute_batch(work_items::SCHEMA)
             .map_err(sql_error)?;
     }
     transaction
@@ -821,7 +875,7 @@ mod tests {
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, super::SCHEMA_VERSION);
         assert_eq!(crate::projects::list(&connection, 5).unwrap()[0].name, "p");
         let run = crate::runs::get(&connection, 1).unwrap().unwrap();
         assert_eq!(run.base_commit.as_deref(), Some("abc"));
@@ -830,6 +884,44 @@ mod tests {
             .unwrap();
         assert_eq!(events, 1);
         crate::employees::hire(&mut connection, 1, "Ada", "full-stack", 1).unwrap();
+    }
+
+    #[test]
+    fn a_v6_database_upgrades_keeping_employees_runs_and_events() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::projects::SCHEMA).unwrap();
+        connection.execute_batch(crate::employees::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN project_id INTEGER;
+                 ALTER TABLE runs ADD COLUMN branch TEXT;
+                 ALTER TABLE runs ADD COLUMN worktree_path TEXT;
+                 ALTER TABLE runs ADD COLUMN base_commit TEXT;
+                 ALTER TABLE runs ADD COLUMN result_json TEXT;
+                 INSERT INTO projects (name, path, created_at) VALUES ('p', 'C:\\p', 1);
+                 INSERT INTO employees (project_id, name, role_id, role_version, created_at)
+                     VALUES (1, 'Ada', 'full-stack', 1, 1);
+                 INSERT INTO runs (state, scenario_json, created_at, updated_at, project_id)
+                     VALUES ('succeeded', '{\"name\":\"hang\"}', 1, 1, 1);
+                 INSERT INTO events (event_type, payload_json, created_at)
+                     VALUES ('run_state', '{}', 1);",
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 6).unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let run = crate::runs::get(&connection, 1).unwrap().unwrap();
+        assert_eq!((run.project_id, run.work_item_id), (Some(1), None));
+        assert_eq!(crate::employees::get(&connection, 1).unwrap().name, "Ada");
+        let events: i64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+        crate::work_items::create(&mut connection, 1, "t", "d").unwrap();
     }
 
     #[test]

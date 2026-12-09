@@ -26,6 +26,7 @@ type Run = {
     | { status: "preserved"; error: string }
     | { status: "discarded" }
     | null;
+  work_item_id: number | null;
 };
 
 type Chunk = { seq: number; kind: "stdout" | "stderr" | "note" | "tool" | "error" | "perm"; text: string };
