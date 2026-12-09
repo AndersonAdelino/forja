@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 
 use forja_core::paths::{ensure_inside, worktree_path};
-use forja_core::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, StoreHandle};
+use forja_core::{AppPaths, Project, Run, RunResult, RunState, RunUpdate, Scenario, StoreHandle};
 use forja_protocol::PendingPermission;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -150,7 +150,7 @@ impl Supervisor {
                 let mut reason = format!("could not start the agent: {error}");
                 if let Some(target) = target {
                     let id = target.id;
-                    if let Err(error) = target.clean().await {
+                    if let Err(error) = target.settle(&self.store).await {
                         self.logger
                             .info(&format!("worktree cleanup for run {id} failed: {error}"));
                         reason.push_str(&format!("; worktree cleanup failed: {error}"));
@@ -168,20 +168,51 @@ impl Supervisor {
         }
     }
 
+    /// Deletes the kept branch of a finished run. Nothing else is touched.
+    pub(crate) async fn discard_result(&self, id: u64) -> io::Result<Run> {
+        // Serializes with starts, cancels and other discards.
+        let _slot = self.slot.lock().await;
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "run not found");
+        let run = self.store.get_run(id).await?.ok_or_else(missing)?;
+        let (Some(RunResult::Kept { .. }), Some(branch), Some(project)) =
+            (run.result, run.branch, run.project_id)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this run has no kept result to discard",
+            ));
+        };
+        let repo = PathBuf::from(self.store.get_project(project).await?.path);
+        tokio::task::spawn_blocking(move || git::discard_run_branch(&repo, id, &branch))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|error| {
+                self.logger
+                    .info(&format!("discard of run {id} failed: {error}"));
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "could not delete the branch; is it checked out?",
+                )
+            })?;
+        self.store.set_run_result(id, RunResult::Discarded).await?;
+        self.store.get_run(id).await?.ok_or_else(missing)
+    }
+
     /// Creates the run's branch and worktree off the project's HEAD and records them.
     async fn create_worktree(&self, id: u64, project: &Project) -> io::Result<Target> {
         let (repo, base) = (PathBuf::from(&project.path), self.paths.worktrees_dir());
         let (repo_path, cleanup_base) = (repo.clone(), base.clone());
-        let branch = format!("forja/run-{id}");
+        let branch = git::run_branch(id);
         let creation = branch.clone();
         // Git is blocking and can take seconds: keep it off the IPC runtime threads.
-        let path = tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
+        let (path, base_commit) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             std::fs::create_dir_all(&base)?;
             let path = ensure_inside(&base, &worktree_path(&base, id))
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            git::worktree_add(&repo, &path, &creation, "HEAD")
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            Ok(path)
+            let git_error = |error: git::GitError| io::Error::other(error.to_string());
+            let base_commit = git::head_commit(&repo).map_err(git_error)?;
+            git::worktree_add(&repo, &path, &creation, &base_commit).map_err(git_error)?;
+            Ok((path, base_commit))
         })
         .await
         .map_err(io::Error::other)??;
@@ -192,6 +223,7 @@ impl Supervisor {
                 project.id,
                 branch.clone(),
                 path.to_string_lossy().into_owned(),
+                base_commit.clone(),
             )
             .await;
         let target = Target {
@@ -199,9 +231,10 @@ impl Supervisor {
             repo: Some(repo_path),
             id,
             path,
+            base_commit: Some(base_commit),
         };
         if let Err(error) = recorded {
-            let _ = target.clean().await;
+            let _ = target.settle(&self.store).await;
             return Err(error);
         }
         Ok(target)
@@ -426,10 +459,14 @@ async fn monitor(
             },
         ),
     };
-    // The worktree is gone before anyone can see the run as finished. A failed cleanup never
-    // changes the outcome; it is appended to the reason and logged.
+    // The worktree is settled before anyone can see the run as finished. A failed cleanup
+    // never changes the outcome; it is appended to the reason and logged.
     if let Some((target, logger)) = cleanup
-        && let Err(error) = target.clean().await
+        && let Err(error) = target.settle(&store).await.inspect(|result| {
+            if let RunResult::Preserved { error } = result {
+                logger.info(&format!("kept the worktree of run {id}: {error}"));
+            }
+        })
     {
         logger.info(&format!("worktree cleanup for run {id} failed: {error}"));
         let note = format!("worktree cleanup failed: {error}");

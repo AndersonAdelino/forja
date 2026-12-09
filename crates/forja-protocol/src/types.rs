@@ -41,6 +41,10 @@ pub enum Command {
     CancelRun {
         id: u64,
     },
+    /// Deletes the branch `forja/run-<id>` kept by a finished run. Answers with the run.
+    DiscardResult {
+        id: u64,
+    },
     RunOutput {
         id: u64,
         after: u64,

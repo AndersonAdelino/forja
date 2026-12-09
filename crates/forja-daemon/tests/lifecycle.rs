@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forja_core::{
     AppPaths, DaemonStatus, Event, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run,
-    RunState, Scenario, Store,
+    RunResult, RunState, Scenario, Store,
 };
 use forja_protocol::{
     Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request, ResponseBody,
@@ -275,6 +275,18 @@ fn a_run_with_a_project_works_in_an_isolated_worktree() {
             "agent ran in {cwd}, expected {worktree:?}"
         );
 
+        // FOR-34: what the agent wrote stays on the run's branch until it is discarded.
+        let kept = RunResult::Kept {
+            files: vec![marker.to_owned()],
+            total_files: 1,
+        };
+        assert_eq!(done.result, Some(kept));
+        assert_eq!(
+            git(repository.path(), &["show", &format!("{branch}:{marker}")]),
+            "agent"
+        );
+        assert_eq!(git(repository.path(), &["rev-parse", "HEAD"]), head);
+        discard(&mut client, run.id).await;
         assert_repository_clean(repository.path(), &head);
 
         // Still one active run at a time, with or without a project. While it runs, the
@@ -1383,6 +1395,13 @@ async fn worktree_is_removed_when_a_run_succeeds_fails_or_is_cancelled() {
         let done = wait_for_state(&mut client, run.id, expected).await;
         assert!(!path.exists(), "{scenario:?} left {path:?}");
         assert_eq!(done.reason.is_some(), expected == RunState::Failed);
+        // FOR-34: the run that wrote a file keeps its branch; the other leaves nothing.
+        if scenario == Scenario::Touch {
+            assert!(matches!(done.result, Some(RunResult::Kept { .. })));
+            discard(&mut client, run.id).await;
+        } else {
+            assert_eq!(done.result, Some(RunResult::NoChanges));
+        }
         assert_repository_clean(repository.path(), &head);
     }
 
@@ -1505,6 +1524,162 @@ async fn a_killed_daemon_leaves_no_worktree_after_restart_and_only_run_folders_a
             .success()
     );
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+async fn discard(client: &mut IpcClient, id: u64) {
+    match client.call(IpcCommand::DiscardResult { id }).await.unwrap() {
+        ResponseBody::Run(run) => assert_eq!(run.result, Some(RunResult::Discarded)),
+        other => panic!("unexpected discard response: {other:?}"),
+    }
+}
+
+fn stop_daemon(directory: &Path, mut daemon: ChildGuard) {
+    assert!(command(directory, "stop").status().unwrap().success());
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[tokio::test]
+async fn a_runs_changes_and_commits_are_kept_on_its_branch_and_can_be_discarded() {
+    let directory = TestDirectory::new("results");
+    let repository = TestDirectory::new("results-repo");
+    let head = make_repository(repository.path());
+    git(repository.path(), &["branch", "mine"]);
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+    let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+    let discard_command = || IpcCommand::DiscardResult { id: run.id };
+    assert_eq!(
+        error_code(&mut client, discard_command()).await,
+        ErrorCode::InvalidRequest,
+        "an active run has no result"
+    );
+
+    // What an agent might leave: its own commit, an edit, an untracked file, an ignored one.
+    fs::write(path.join("committed.txt"), "c").unwrap();
+    git(&path, &["add", "committed.txt"]);
+    git(&path, &["commit", "-q", "-m", "agent"]);
+    fs::write(path.join("README.md"), "changed\n").unwrap();
+    fs::write(path.join(".gitignore"), "secret.env\n").unwrap();
+    fs::write(path.join("secret.env"), "x").unwrap();
+    fs::write(path.join("untracked.txt"), "u").unwrap();
+
+    let done = cancel(&mut client, run.id).await;
+    assert_eq!(done.base_commit.as_deref(), Some(head.as_str()));
+    let expected = [".gitignore", "README.md", "committed.txt", "untracked.txt"];
+    assert_eq!(
+        done.result,
+        Some(RunResult::Kept {
+            files: expected.map(str::to_owned).to_vec(),
+            total_files: 4,
+        })
+    );
+    assert!(!path.exists());
+    let branch = format!("forja/run-{}", run.id);
+    let shown = |file: &str| git(repository.path(), &["show", &format!("{branch}:{file}")]);
+    assert_eq!(shown("untracked.txt"), "u");
+    assert_eq!(shown("README.md"), "changed");
+    assert_eq!(git(repository.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(repository.path(), &["status", "--porcelain"]), "");
+
+    // The list stays small: file names only come with `GetRun`.
+    match client
+        .call(IpcCommand::ListRuns { limit: 5 })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Runs { runs } => assert_eq!(
+            runs[0].result,
+            Some(RunResult::Kept {
+                files: Vec::new(),
+                total_files: 4,
+            })
+        ),
+        other => panic!("unexpected list response: {other:?}"),
+    }
+
+    discard(&mut client, run.id).await;
+    assert_eq!(
+        error_code(&mut client, discard_command()).await,
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(git(repository.path(), &["branch", "--list", "forja/*"]), "");
+    assert_eq!(git(repository.path(), &["rev-parse", "mine"]), head);
+    drop(client);
+    stop_daemon(directory.path(), daemon);
+}
+
+#[tokio::test]
+async fn work_that_cannot_be_committed_stays_in_place_even_across_restarts() {
+    let directory = TestDirectory::new("results-fail");
+    let repository = TestDirectory::new("results-fail-repo");
+    let head = make_repository(repository.path());
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+    let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+    // A repository without commits inside the worktree makes `git add` fail.
+    fs::create_dir_all(path.join("nested")).unwrap();
+    git(&path.join("nested"), &["init", "-q"]);
+    fs::write(path.join("nested").join("work.txt"), "w").unwrap();
+
+    let done = cancel(&mut client, run.id).await;
+    assert!(
+        matches!(done.result, Some(RunResult::Preserved { .. })),
+        "{:?}",
+        done.result
+    );
+    let discard_command = IpcCommand::DiscardResult { id: run.id };
+    assert_eq!(
+        error_code(&mut client, discard_command).await,
+        ErrorCode::InvalidRequest
+    );
+    drop(client);
+    stop_daemon(directory.path(), daemon);
+
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    drop(connect_when_ready(&AppPaths::at(directory.path())).await);
+    assert!(path.join("nested").join("work.txt").is_file());
+    let branch = format!("forja/run-{}", run.id);
+    assert_eq!(git(repository.path(), &["rev-parse", &branch]), head);
+    stop_daemon(directory.path(), daemon);
+}
+
+#[tokio::test]
+async fn recovery_after_a_killed_daemon_preserves_the_changes() {
+    let directory = TestDirectory::new("results-kill");
+    let repository = TestDirectory::new("results-kill-repo");
+    make_repository(repository.path());
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+    let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+    fs::write(path.join("unfinished.txt"), "half").unwrap();
+    let pid = run.pid.expect("a running run has a pid");
+    drop((client, daemon));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_alive(pid) {
+        assert!(Instant::now() < deadline, "agent {pid} survived");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let recovered = wait_for_state(&mut client, run.id, RunState::Failed).await;
+    assert!(matches!(recovered.result, Some(RunResult::Kept { .. })));
+    assert!(!path.exists());
+    let shown = format!("forja/run-{}:unfinished.txt", run.id);
+    assert_eq!(git(repository.path(), &["show", &shown]), "half");
+    drop(client);
+    stop_daemon(directory.path(), daemon);
 }
 
 /// A daemon whose `opencode` is the scripted fake ACP server in `mode`, plus one project.

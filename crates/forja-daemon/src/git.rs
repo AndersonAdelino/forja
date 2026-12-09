@@ -3,11 +3,12 @@
 //! No shell is involved: every call is a fixed argument vector, and user-controlled values
 //! (branch names, paths) are separate argv items that are validated first. The child runs
 //! with a scrubbed environment, no stdin, capped captured output, and a hard timeout.
-// Used by FOR-21 (worktree per run); nothing in the daemon calls it yet.
+// Some read-only helpers are only exercised by tests.
 #![allow(dead_code)]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs;
 use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,11 +16,33 @@ use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use forja_core::RunResult;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_CHARS: usize = 2048;
 const MAX_REF_LEN: usize = 200;
+const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RESULT_FILES: usize = 100;
+const MAX_RESULT_PATH_BYTES: usize = 8 * 1024;
+/// For commands that write commits or refs in the user's repository: no hooks (`--no-verify`
+/// would not stop `reference-transaction` and friends), no fsmonitor program, no signing.
+const QUIET: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "commit.gpgSign=false",
+];
+/// Preserved work is authored by Forja, never by the user.
+const IDENTITY: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "Forja"),
+    ("GIT_AUTHOR_EMAIL", "forja@localhost"),
+    ("GIT_COMMITTER_NAME", "Forja"),
+    ("GIT_COMMITTER_EMAIL", "forja@localhost"),
+];
 
 #[derive(Debug)]
 pub(crate) enum GitError {
@@ -28,6 +51,7 @@ pub(crate) enum GitError {
     Failed { code: Option<i32>, stderr: String },
     InvalidArgument(&'static str),
     OutputTooLarge,
+    Refused(&'static str),
     Io(io::Error),
 }
 
@@ -39,6 +63,7 @@ impl fmt::Display for GitError {
             Self::Failed { code, stderr } => write!(f, "git failed (code {code:?}): {stderr}"),
             Self::InvalidArgument(why) => write!(f, "invalid git argument: {why}"),
             Self::OutputTooLarge => write!(f, "git output exceeded the capture limit"),
+            Self::Refused(why) => write!(f, "{why}"),
             Self::Io(error) => write!(f, "git i/o error: {error}"),
         }
     }
@@ -111,6 +136,7 @@ fn exec(
     args: &[&OsStr],
     timeout: Duration,
     cap: usize,
+    envs: &[(&str, &OsStr)],
 ) -> Result<String, GitError> {
     let mut command = Command::new(program);
     command.args(args);
@@ -127,6 +153,7 @@ fn exec(
         }
     }
     command
+        .envs(envs.iter().copied())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
@@ -174,6 +201,7 @@ fn git(dir: Option<&Path>, args: &[&OsStr]) -> Result<String, GitError> {
         args,
         DEFAULT_TIMEOUT,
         MAX_OUTPUT_BYTES,
+        &[],
     )
 }
 
@@ -303,7 +331,210 @@ pub(crate) fn branch_delete(repo: &Path, branch: &str) -> Result<(), GitError> {
         Err(GitError::Failed { code: Some(1), .. }) => return Ok(()),
         Err(error) => return Err(error),
     }
-    run(repo, &["branch", "-D", "--", branch]).map(drop)
+    // Git itself refuses to delete a branch that any worktree has checked out.
+    let mut args = QUIET.to_vec();
+    args.extend(["branch", "-D", "--", branch]);
+    run(repo, &args).map(drop)
+}
+
+/// The only branch Forja ever creates, keeps or discards for run `id`.
+pub(crate) fn run_branch(id: u64) -> String {
+    format!("forja/run-{id}")
+}
+
+/// Discards a kept result. Refuses any recorded name that is not this run's own branch.
+pub(crate) fn discard_run_branch(repo: &Path, id: u64, recorded: &str) -> Result<(), GitError> {
+    if recorded != run_branch(id) {
+        return Err(GitError::Refused("not this run's branch"));
+    }
+    branch_delete(repo, recorded)
+}
+
+/// The repository's own metadata folder for `worktree`. The `.git` file inside the worktree is
+/// never trusted: an agent could repoint it at the user's checkout.
+fn admin_dir(repo: &Path, worktree: &Path) -> Result<PathBuf, GitError> {
+    // Spawning git costs over 100 ms on some Windows machines: skip it for the usual layout.
+    let mut common = repo.join(".git");
+    if !common.is_dir() {
+        common = repo.join(run(repo, &["rev-parse", "--git-common-dir"])?.trim());
+    }
+    let wanted = fs::canonicalize(worktree)?;
+    for entry in fs::read_dir(common.join("worktrees"))?.flatten() {
+        let Ok(link) = fs::read_to_string(entry.path().join("gitdir")) else {
+            continue;
+        };
+        let folder = Path::new(link.trim()).parent();
+        if folder.and_then(|f| fs::canonicalize(f).ok()).as_ref() == Some(&wanted) {
+            return Ok(entry.path());
+        }
+    }
+    Err(GitError::Refused(
+        "the folder is not a registered worktree of the project",
+    ))
+}
+
+/// Commits whatever the worktree holds (untracked files included, ignored ones not) onto
+/// `branch`, without touching HEAD, the worktree's index or any other branch. Commits the agent
+/// made elsewhere (detached HEAD, another branch) become parents so they stay reachable.
+///
+/// Returns `NoChanges` only when the branch would still point at `base`. Idempotent.
+pub(crate) fn preserve(
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<RunResult, GitError> {
+    validate_path(repo)?;
+    validate_path(worktree)?;
+    validate_ref(branch)?;
+    let admin = admin_dir(repo, worktree)?;
+    let wanted = fs::canonicalize(worktree)?;
+    let (mut tip, mut head) = (None, None);
+    for entry in worktree_list(repo)? {
+        let ours = fs::canonicalize(&entry.path).ok().as_ref() == Some(&wanted);
+        let on_branch = entry.branch.as_deref() == Some(branch);
+        if on_branch && !ours {
+            return Err(GitError::Refused(
+                "the run's branch is checked out somewhere else",
+            ));
+        }
+        if ours {
+            // An unborn branch is listed with an all-zero head.
+            head = entry.head.filter(|head| head.bytes().any(|b| b != b'0'));
+            tip = head.clone().filter(|_| on_branch);
+        }
+    }
+
+    // A private copy of the index: a stale index.lock cannot block us, and a failure leaves the
+    // worktree exactly as the agent left it.
+    let index = admin.join("forja-index");
+    let _ = fs::remove_file(&index);
+    let _ = fs::remove_file(admin.join("forja-index.lock"));
+    let mut envs: Vec<(&str, &OsStr)> = IDENTITY
+        .iter()
+        .map(|(key, value)| (*key, OsStr::new(value)))
+        .collect();
+    envs.push(("GIT_INDEX_FILE", index.as_os_str()));
+    let mut git_dir = OsString::from("--git-dir=");
+    git_dir.push(&admin);
+    let mut work_tree = OsString::from("--work-tree=");
+    work_tree.push(worktree);
+    let call = |args: &[&str], cap: usize| {
+        let mut all: Vec<&OsStr> = vec![&git_dir, &work_tree];
+        all.extend(QUIET.iter().chain(args).map(OsStr::new));
+        let git = OsStr::new("git");
+        exec(git, Some(worktree), &all, DEFAULT_TIMEOUT, cap, &envs)
+    };
+    let git = |args: &[&str]| call(args, MAX_OUTPUT_BYTES).map(|out| out.trim().to_owned());
+    let resolve = |name: &str| match git(&["rev-parse", "--verify", "--quiet", name]) {
+        Ok(commit) => Ok(Some(commit)),
+        Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let ancestor = |old: &str, new: &str| match git(&["merge-base", "--is-ancestor", old, new]) {
+        Ok(_) => Ok(true),
+        Err(GitError::Failed { code: Some(1), .. }) => Ok(false),
+        Err(error) => Err(error),
+    };
+
+    let full = format!("refs/heads/{branch}");
+    // Usually the worktree is still on the run's branch and the listing already said it all.
+    if tip.is_none() {
+        tip = resolve(&format!("{full}^{{commit}}"))?;
+    }
+    let parents: Vec<String> = match (&tip, &head) {
+        (Some(tip), Some(head)) if tip == head => vec![tip.clone()],
+        (Some(tip), Some(head)) if ancestor(head, tip)? => vec![tip.clone()],
+        (Some(tip), Some(head)) if ancestor(tip, head)? => vec![head.clone()],
+        (Some(tip), Some(head)) => vec![tip.clone(), head.clone()],
+        _ => tip
+            .clone()
+            .or(head)
+            .or_else(|| base.map(str::to_owned))
+            .into_iter()
+            .collect(),
+    };
+    let Some(first) = parents.first() else {
+        return Err(GitError::Refused("no commit to build the result on"));
+    };
+
+    if fs::copy(admin.join("index"), &index).is_err() {
+        git(&["read-tree", first])?;
+    }
+    git(&["add", "-A"])?;
+    let tree = git(&["write-tree"])?;
+    let from = base.unwrap_or(first);
+    // Modes and paths: ":<old> <new> <oid> <oid> <status>\0<path>\0".
+    let diff = call(
+        &["diff-tree", "-r", "-z", "--no-renames", from, &tree],
+        MAX_INDEX_BYTES,
+    )?;
+    let mut fields = diff.split('\0');
+    let mut changed = Vec::new();
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        changed.push((meta.split(' ').nth(1) == Some("160000"), path));
+    }
+    // A nested repository is recorded as a bare pointer: its files would be lost with the folder.
+    let mut links: Vec<String> = changed
+        .iter()
+        .filter(|(link, _)| *link)
+        .map(|(_, path)| (*path).to_owned())
+        .collect();
+    if worktree.join(".gitmodules").exists() {
+        let all = call(&["ls-files", "-s", "-z"], MAX_INDEX_BYTES)?;
+        links.extend(
+            all.split('\0')
+                .filter(|entry| entry.starts_with("160000 "))
+                .filter_map(|entry| entry.split_once('\t'))
+                .map(|(_, path)| path.to_owned()),
+        );
+    }
+    if links
+        .iter()
+        .any(|path| fs::read_dir(worktree.join(path)).is_ok_and(|mut dir| dir.next().is_some()))
+    {
+        return Err(GitError::Refused(
+            "the worktree holds a nested git repository or submodule with files",
+        ));
+    }
+
+    let unchanged = match parents.as_slice() {
+        [only] if only == from => changed.is_empty(),
+        [only] => git(&["rev-parse", &format!("{only}^{{tree}}")])? == tree,
+        _ => false,
+    };
+    let commit = if unchanged {
+        first.clone()
+    } else {
+        let mut args = vec!["commit-tree", &tree, "-m", "Forja: preserve run result"];
+        for parent in &parents {
+            args.extend(["-p", parent]);
+        }
+        git(&args)?
+    };
+    if tip.as_deref() != Some(&commit) {
+        // The old value makes the update fail if someone else moved the branch meanwhile.
+        let old = tip.clone().unwrap_or_else(|| "0".repeat(commit.len()));
+        git(&["update-ref", &full, &commit, &old])?;
+    }
+    let _ = fs::remove_file(&index);
+    if base == Some(commit.as_str()) {
+        return Ok(RunResult::NoChanges);
+    }
+
+    let total_files = changed.len() as u64;
+    let mut bytes = 0;
+    let files = changed
+        .iter()
+        .map(|(_, path)| *path)
+        .take(MAX_RESULT_FILES)
+        .take_while(|path| {
+            bytes += path.len();
+            bytes <= MAX_RESULT_PATH_BYTES
+        })
+        .map(str::to_owned)
+        .collect();
+    Ok(RunResult::Kept { files, total_files })
 }
 
 #[cfg(test)]
@@ -402,6 +633,145 @@ mod tests {
         worktree_prune(&repo).unwrap();
     }
 
+    /// A repository with `.gitignore`, plus a worktree on `forja/run-1` and its base commit.
+    fn preserving(tag: &str) -> (TempDir, TempDir, PathBuf, String) {
+        let repo = init_repo(tag);
+        fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        commit_all(&repo);
+        let root = temp_dir(&format!("{tag}-wt"));
+        let wt = root.join("run-1");
+        let base = head_commit(&repo).unwrap();
+        worktree_add(&repo, &wt, "forja/run-1", &base).unwrap();
+        (repo, root, wt, base)
+    }
+
+    fn commit_all(dir: &Path) {
+        run(dir, &["add", "-A"]).unwrap();
+        let mut args = vec!["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        args.extend(["commit", "-q", "-m", "work"]);
+        run(dir, &args).unwrap();
+    }
+
+    fn files(result: RunResult) -> Vec<String> {
+        match result {
+            RunResult::Kept { files, .. } => files,
+            other => panic!("expected kept, got {other:?}"),
+        }
+    }
+
+    fn rev(dir: &Path, name: &str) -> String {
+        run(dir, &["rev-parse", name]).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn preserve_commits_changes_without_hooks_or_the_users_identity() {
+        let (repo, _root, wt, base) = preserving("keep");
+        let marker = repo.join("hook-ran");
+        let script = format!(
+            "#!/bin/sh\necho x > '{}'\nexit 1\n",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        for hook in ["pre-commit", "commit-msg", "reference-transaction"] {
+            fs::write(repo.join(".git").join("hooks").join(hook), &script).unwrap();
+        }
+        run(&repo, &["config", "commit.gpgsign", "true"]).unwrap();
+        run(&repo, &["config", "gpg.program", "forja-no-such-gpg"]).unwrap();
+        fs::write(wt.join(".gitignore"), "*.log\n*.tmp\n").unwrap();
+        fs::create_dir_all(wt.join("new")).unwrap();
+        fs::write(wt.join("new").join("untracked.txt"), "u").unwrap();
+        fs::write(wt.join("ignored.log"), "no").unwrap();
+
+        let result = preserve(&repo, &wt, "forja/run-1", Some(&base)).unwrap();
+        assert_eq!(files(result.clone()), [".gitignore", "new/untracked.txt"]);
+        assert!(!marker.exists(), "a hook ran");
+        let format = "--format=%an <%ae>|%cn <%ce>|%P";
+        assert_eq!(
+            run(&repo, &["log", "-1", format, "forja/run-1"])
+                .unwrap()
+                .trim(),
+            format!("Forja <forja@localhost>|Forja <forja@localhost>|{base}")
+        );
+        assert_eq!(head_commit(&repo).unwrap(), base);
+        assert_eq!(current_branch(&repo).unwrap().as_deref(), Some("main"));
+        // Idempotent: nothing new to commit the second time.
+        let tip = rev(&repo, "forja/run-1");
+        let again = preserve(&repo, &wt, "forja/run-1", Some(&base)).unwrap();
+        assert_eq!(again, result);
+        assert_eq!(rev(&repo, "forja/run-1"), tip);
+    }
+
+    #[test]
+    fn preserve_keeps_agent_commits_even_off_the_run_branch() {
+        let (repo, _root, wt, base) = preserving("agent");
+        assert_eq!(
+            preserve(&repo, &wt, "forja/run-1", Some(&base)).unwrap(),
+            RunResult::NoChanges
+        );
+        fs::write(wt.join("on-branch.txt"), "a").unwrap();
+        commit_all(&wt);
+        assert_eq!(
+            files(preserve(&repo, &wt, "forja/run-1", Some(&base)).unwrap()),
+            ["on-branch.txt"]
+        );
+        // A diverged detached HEAD, a stale index.lock and a repointed `.git` file.
+        run(&wt, &["checkout", "-q", "--detach", &base]).unwrap();
+        fs::write(wt.join("detached.txt"), "b").unwrap();
+        commit_all(&wt);
+        let detached = head_commit(&wt).unwrap();
+        let admin = admin_dir(&repo, &wt).unwrap();
+        fs::write(admin.join("index.lock"), "").unwrap();
+        let main_git = format!("gitdir: {}\n", repo.join(".git").display());
+        fs::write(wt.join(".git"), main_git).unwrap();
+        preserve(&repo, &wt, "forja/run-1", Some(&base)).unwrap();
+        assert_eq!(
+            run(&repo, &["show", "forja/run-1:detached.txt"]).unwrap(),
+            "b"
+        );
+        let args = ["merge-base", "--is-ancestor", &detached, "forja/run-1"];
+        run(&repo, &args).unwrap();
+        assert_eq!(head_commit(&repo).unwrap(), base);
+    }
+
+    #[test]
+    fn preserve_refuses_what_it_cannot_record() {
+        let (repo, _root, wt, base) = preserving("nested");
+        fs::create_dir_all(wt.join("sub")).unwrap();
+        run(&wt.join("sub"), &["init", "-q"]).unwrap();
+        fs::write(wt.join("sub").join("f.txt"), "x").unwrap();
+        // Without a commit git cannot even record a pointer; with one it only records that.
+        assert!(preserve(&repo, &wt, "forja/run-1", Some(&base)).is_err());
+        commit_all(&wt.join("sub"));
+        assert!(matches!(
+            preserve(&repo, &wt, "forja/run-1", Some(&base)),
+            Err(GitError::Refused(_))
+        ));
+        assert_eq!(rev(&repo, "forja/run-1"), base);
+        assert!(wt.join("sub").join("f.txt").is_file());
+    }
+
+    #[test]
+    fn discard_only_deletes_the_runs_own_branch() {
+        let repo = init_repo("discard");
+        for branch in ["forja/run-1", "forja/run-2", "other"] {
+            run(&repo, &["branch", branch]).unwrap();
+        }
+        for recorded in ["main", "other", "forja/run-2"] {
+            assert!(matches!(
+                discard_run_branch(&repo, 1, recorded),
+                Err(GitError::Refused(_))
+            ));
+        }
+        // Checked out by the user: git refuses.
+        run(&repo, &["checkout", "-q", "forja/run-2"]).unwrap();
+        assert!(discard_run_branch(&repo, 2, "forja/run-2").is_err());
+        discard_run_branch(&repo, 1, "forja/run-1").unwrap();
+        let left = run(&repo, &["branch", "--format=%(refname:short)"]).unwrap();
+        assert_eq!(
+            left.lines().collect::<Vec<_>>(),
+            ["forja/run-2", "main", "other"]
+        );
+    }
+
     #[test]
     fn invalid_arguments_are_rejected() {
         let repo = init_repo("invalid");
@@ -439,6 +809,7 @@ mod tests {
             ],
             Duration::from_millis(200),
             MAX_OUTPUT_BYTES,
+            &[],
         );
         assert!(matches!(result, Err(GitError::Timeout)));
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -456,6 +827,7 @@ mod tests {
             ],
             DEFAULT_TIMEOUT,
             1000,
+            &[],
         );
         assert!(matches!(result, Err(GitError::OutputTooLarge)));
     }
@@ -470,6 +842,7 @@ mod tests {
             &[OsStr::new("--version")],
             DEFAULT_TIMEOUT,
             MAX_OUTPUT_BYTES,
+            &[],
         );
         assert!(matches!(result, Err(GitError::NotInstalled)));
     }
