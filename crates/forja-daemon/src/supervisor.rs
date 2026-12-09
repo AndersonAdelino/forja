@@ -11,8 +11,10 @@ use forja_core::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, StoreHan
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::cleanup::Target;
 use crate::git;
 use crate::job::{Job, spawn_in_job};
+use crate::logging::Logger;
 use crate::output::{Budget, spawn_pump};
 
 #[derive(Clone)]
@@ -20,6 +22,7 @@ pub(crate) struct Supervisor {
     store: StoreHandle,
     paths: AppPaths,
     agent: PathBuf,
+    logger: Arc<Logger>,
     slot: Arc<Mutex<Slot>>,
 }
 
@@ -38,7 +41,11 @@ struct Active {
 }
 
 impl Supervisor {
-    pub(crate) fn new(store: StoreHandle, paths: AppPaths) -> io::Result<Self> {
+    pub(crate) fn new(
+        store: StoreHandle,
+        paths: AppPaths,
+        logger: Arc<Logger>,
+    ) -> io::Result<Self> {
         // ponytail: the agent is the test-only fake-agent beside forjad.exe; real runtimes
         // replace this lookup in a later version.
         let agent = std::env::current_exe()?.with_file_name("fake-agent.exe");
@@ -46,6 +53,7 @@ impl Supervisor {
             store,
             paths,
             agent,
+            logger,
             slot: Arc::default(),
         })
     }
@@ -69,9 +77,9 @@ impl Supervisor {
         };
         let run = self.store.start_run(scenario).await?;
 
-        let worktree = match &project {
+        let target = match &project {
             Some(project) => match self.create_worktree(run.id, project).await {
-                Ok(worktree) => Some((project, worktree)),
+                Ok(target) => Some(target),
                 Err(error) => {
                     self.fail(run.id, format!("could not create the worktree: {error}"))
                         .await?;
@@ -80,21 +88,26 @@ impl Supervisor {
             },
             None => None,
         };
-        let cwd = worktree.as_ref().map(|(_, (_, path))| path.clone());
+        let cwd = target.as_ref().map(|target| target.path.clone());
 
-        match self.launch(run.id, scenario, cwd).await {
+        match self.launch(run.id, scenario, cwd, target.clone()).await {
             Ok((running, active)) => {
                 slot.active = Some(active);
                 Ok(running)
             }
             Err(error) => {
-                // FOR-22: the general end-of-run cleanup replaces this start-failure removal.
-                if let Some((project, (branch, path))) = worktree {
-                    remove_worktree(project.path.clone().into(), path, branch).await;
-                }
                 // Dropping the job inside `launch` already killed whatever had started.
+                let mut reason = format!("could not start the agent: {error}");
+                if let Some(target) = target {
+                    let id = target.id;
+                    if let Err(error) = target.clean().await {
+                        self.logger
+                            .info(&format!("worktree cleanup for run {id} failed: {error}"));
+                        reason.push_str(&format!("; worktree cleanup failed: {error}"));
+                    }
+                }
                 let update = RunUpdate {
-                    reason: Some(format!("could not start the agent: {error}")),
+                    reason: Some(reason),
                     ..RunUpdate::default()
                 };
                 self.store
@@ -106,8 +119,9 @@ impl Supervisor {
     }
 
     /// Creates the run's branch and worktree off the project's HEAD and records them.
-    async fn create_worktree(&self, id: u64, project: &Project) -> io::Result<(String, PathBuf)> {
+    async fn create_worktree(&self, id: u64, project: &Project) -> io::Result<Target> {
         let (repo, base) = (PathBuf::from(&project.path), self.paths.worktrees_dir());
+        let (repo_path, cleanup_base) = (repo.clone(), base.clone());
         let branch = format!("forja/run-{id}");
         let creation = branch.clone();
         // Git is blocking and can take seconds: keep it off the IPC runtime threads.
@@ -130,11 +144,17 @@ impl Supervisor {
                 path.to_string_lossy().into_owned(),
             )
             .await;
+        let target = Target {
+            base: cleanup_base,
+            repo: Some(repo_path),
+            id,
+            path,
+        };
         if let Err(error) = recorded {
-            remove_worktree(project.path.clone().into(), path, branch).await;
+            let _ = target.clean().await;
             return Err(error);
         }
-        Ok((branch, path))
+        Ok(target)
     }
 
     async fn fail(&self, id: u64, reason: String) -> io::Result<()> {
@@ -179,6 +199,7 @@ impl Supervisor {
         id: u64,
         scenario: Scenario,
         cwd: Option<PathBuf>,
+        target: Option<Target>,
     ) -> io::Result<(Run, Active)> {
         let mut command = Command::new(&self.agent);
         command
@@ -230,6 +251,7 @@ impl Supervisor {
             job.clone(),
             readers,
             stop_reason.clone(),
+            target.map(|target| (target, self.logger.clone())),
         ));
         let active = Active {
             id,
@@ -239,15 +261,6 @@ impl Supervisor {
         };
         Ok((running, active))
     }
-}
-
-/// Best effort: used only when the run never started, so nothing else references the worktree.
-async fn remove_worktree(repo: PathBuf, path: PathBuf, branch: String) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = git::worktree_remove(&repo, &path);
-        let _ = git::branch_delete(&repo, &branch);
-    })
-    .await;
 }
 
 impl Active {
@@ -281,6 +294,7 @@ async fn monitor(
     job: Arc<Job>,
     readers: Vec<std::thread::JoinHandle<()>>,
     stop_reason: Arc<OnceLock<&'static str>>,
+    cleanup: Option<(Target, Arc<Logger>)>,
 ) {
     let waited = tokio::task::spawn_blocking(move || {
         let status = child.wait();
@@ -298,7 +312,7 @@ async fn monitor(
     })
     .await;
 
-    let (state, update) = match waited {
+    let (state, mut update) = match waited {
         Ok((Ok(status), leftover, stopped)) => {
             let note = (leftover > 0)
                 .then(|| format!("{leftover} descendant process(es) terminated at exit"));
@@ -326,6 +340,20 @@ async fn monitor(
             },
         ),
     };
+    // The worktree is gone before anyone can see the run as finished. A failed cleanup never
+    // changes the outcome; it is appended to the reason and logged.
+    if let Some((target, logger)) = cleanup
+        && let Err(error) = target.clean().await
+    {
+        logger.info(&format!("worktree cleanup for run {id} failed: {error}"));
+        let note = format!("worktree cleanup failed: {error}");
+        update.reason = Some(
+            update
+                .reason
+                .take()
+                .map_or(note.clone(), |reason| format!("{reason}; {note}")),
+        );
+    }
     // A run closed meanwhile rejects this transition on purpose.
     let _ = store.transition_run(id, state, update).await;
 }
