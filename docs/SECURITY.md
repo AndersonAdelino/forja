@@ -21,7 +21,7 @@ Each run has one permission mode, set at `StartRun` (`permission_mode`, default 
 Rules that hold in every mode:
 
 - Never allow because of an error. Unparseable requests, a missing allow option, an unreadable path, a full queue (8 pending per run), a request that arrives while no prompt runs: denied.
-- A pending request is denied after `FORJA_PERMISSION_TIMEOUT_SECS` (default 120), when the run is cancelled (ACP `cancelled` outcome) and when the run ends. A late answer gets `not_found`; a repeated one `conflict`.
+- A pending request is denied after `FORJA_PERMISSION_TIMEOUT_SECS` (default 120), when the run is cancelled (ACP `cancelled` outcome) and when the run ends. Once a cancel was requested, every new request is denied the same way, in every mode. A late answer gets `not_found`; a repeated one `conflict`.
 - `allow_always` is chosen only when the human answered with `once: false` and the agent offered it. It is never picked automatically. Options are matched by `kind`, never by id.
 - The idle timeout (`FORJA_AGENT_IDLE_SECS`) pauses while a request waits for the human; the overall limit (`FORJA_AGENT_MAX_SECS`) does not.
 - Decisions are journaled as `run_permission` events (tool title, kind, paths, options, decision, source) with the same bounds and redaction as other structured events. They share that budget, so a flood of events can drop them (counted in `run_events_truncated`).
