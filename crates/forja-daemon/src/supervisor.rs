@@ -318,9 +318,14 @@ fn journal(id: u64, events: &Receiver<Event>, store: StoreHandle) -> Option<End>
             match event {
                 Event::Message { stream, text } => journal.message(stream, text),
                 Event::End(last) => end = Some(last),
-                // ponytail: tool calls, permission requests and errors are not persisted
-                // yet (new event kinds are a later issue).
-                Event::ToolCall { .. } | Event::PermissionRequest { .. } | Event::Error(_) => {}
+                Event::ToolCall {
+                    name,
+                    status,
+                    input,
+                } => journal.tool_call(&name, &status, &input),
+                Event::Error(message) => journal.error(&message),
+                // ponytail: the permission flow is a later version's work.
+                Event::PermissionRequest { .. } => {}
             }
             match events.try_recv() {
                 Ok(next) if end.is_none() => event = next,

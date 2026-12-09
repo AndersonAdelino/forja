@@ -190,6 +190,8 @@ p.run-meta { display: block; }
 .log { height: 290px; margin: 0; padding: 14px; overflow: auto; font-family: var(--mono); font-size: 11px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-stderr { color: var(--bad); }
 .log-note { color: var(--accent); }
+.log-tool { color: var(--accent); font-weight: 600; }
+.log-error { color: var(--bad); font-weight: 600; }
 .event-list { margin: 0; padding: 0; border: 1px solid var(--line); list-style: none; background: #19191680; }
 .event-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; gap: 16px; align-items: center; min-height: 52px; padding: 12px 18px; border-bottom: 1px solid var(--line); }
 .event-row:last-child { border-bottom: 0; }

@@ -1,7 +1,8 @@
 //! `fake-agent acp <mode>`: a tiny scripted ACP server (JSON-RPC 2.0, newline-delimited, over
 //! stdio) so the ACP runtime is tested with no network, LLM or credentials.
 //!
-//! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, promptfail, big.
+//! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, promptfail, big,
+//! toolsfail (message, tool call with a secret, tool update, then an error).
 //! Other modes: v2err (refuses protocolVersion 2), crash (exit 7 at initialize), tree
 //! (descendants, never answers).
 use std::io::{self, BufRead, Write};
@@ -32,6 +33,12 @@ fn reply(id: &Value, result: Value) {
 }
 
 pub fn run(mode: &str) -> ExitCode {
+    // The daemon starts `acp --cwd <dir>`; tests pick the scenario through the environment.
+    let from_env = std::env::var("FORJA_FAKE_ACP_MODE").ok();
+    let mode = from_env
+        .as_deref()
+        .filter(|_| mode == "--cwd")
+        .unwrap_or(mode);
     let mut model = String::new();
     let mut cwd = String::new();
     let mut input = io::stdin().lock();
@@ -89,7 +96,17 @@ pub fn run(mode: &str) -> ExitCode {
                 update(
                     json!({"sessionUpdate":"available_commands_update","availableCommands":["z".repeat(40_000)]}),
                 );
-                if mode == "promptfail" {
+                if mode == "toolsfail" {
+                    chunk("before ");
+                    update(
+                        json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"Write hello.txt","status":"pending","rawInput":{"path":"hello.txt","api_key":"sk-supersecretvalue1234567890"}}),
+                    );
+                    update(
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","rawOutput":{"ok":true}}),
+                    );
+                    chunk("after");
+                }
+                if mode == "promptfail" || mode == "toolsfail" {
                     send(
                         &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"boom"}}),
                     );
