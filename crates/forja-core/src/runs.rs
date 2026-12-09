@@ -29,12 +29,24 @@ const MAX_TREE_DEPTH: u64 = 8;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "name", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scenario {
-    Stream { lines: u64 },
-    Flood { bytes: u64 },
-    Silent { ms: u64 },
-    Tree { depth: u64 },
-    Crash { code: u8 },
+    Stream {
+        lines: u64,
+    },
+    Flood {
+        bytes: u64,
+    },
+    Silent {
+        ms: u64,
+    },
+    Tree {
+        depth: u64,
+    },
+    Crash {
+        code: u8,
+    },
     Hang,
+    /// Writes a marker file into its current directory and prints that directory.
+    Touch,
 }
 
 impl Scenario {
@@ -44,7 +56,7 @@ impl Scenario {
             Self::Flood { bytes } => ("flood bytes", bytes, MAX_FLOOD_BYTES),
             Self::Silent { ms } => ("silent ms", ms, MAX_SILENT_MS),
             Self::Tree { depth } => ("tree depth", depth, MAX_TREE_DEPTH),
-            Self::Crash { .. } | Self::Hang => return Ok(()),
+            Self::Crash { .. } | Self::Hang | Self::Touch => return Ok(()),
         };
         if value > max {
             return Err(io::Error::new(
@@ -64,6 +76,7 @@ impl Scenario {
             Self::Tree { depth } => vec!["tree".into(), depth.to_string()],
             Self::Crash { code } => vec!["crash".into(), code.to_string()],
             Self::Hang => vec!["hang".into()],
+            Self::Touch => vec!["touch".into()],
         }
     }
 }
@@ -137,6 +150,15 @@ pub struct Run {
     pub reason: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Project the run was started for; `None` for a run in the daemon's own directory.
+    #[serde(default)]
+    pub project_id: Option<u64>,
+    /// Branch created for the run's isolated worktree.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Absolute path of the run's isolated worktree.
+    #[serde(default)]
+    pub worktree_path: Option<String>,
 }
 
 /// Facts recorded together with a state transition.
@@ -188,6 +210,26 @@ pub(crate) fn start(connection: &mut Connection, scenario: &Scenario) -> io::Res
     let run = read(&transaction, id)?.ok_or_else(|| io::Error::other("new run vanished"))?;
     transaction.commit().map_err(sql_error)?;
     Ok(run)
+}
+
+/// Records the isolated worktree a run uses, before the agent is spawned.
+pub(crate) fn set_worktree(
+    connection: &Connection,
+    id: u64,
+    project_id: u64,
+    branch: &str,
+    worktree_path: &str,
+) -> io::Result<()> {
+    let changed = connection
+        .execute(
+            "UPDATE runs SET project_id = ?1, branch = ?2, worktree_path = ?3 WHERE id = ?4",
+            params![to_sql(project_id)?, branch, worktree_path, to_sql(id)?],
+        )
+        .map_err(sql_error)?;
+    if changed == 0 {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "run not found"));
+    }
+    Ok(())
 }
 
 pub(crate) fn transition(
@@ -305,7 +347,7 @@ pub(crate) fn output(
 }
 
 const SELECT: &str = "SELECT id, state, scenario_json, pid, exit_code, reason, created_at,
-    updated_at FROM runs";
+    updated_at, project_id, branch, worktree_path FROM runs";
 
 fn read(connection: &Connection, id: u64) -> io::Result<Option<Run>> {
     connection
@@ -338,6 +380,12 @@ fn row_to_run(row: &Row<'_>) -> rusqlite::Result<Run> {
         reason: row.get(5)?,
         created_at: sqlite_u64(row.get(6)?, 6)?,
         updated_at: sqlite_u64(row.get(7)?, 7)?,
+        project_id: row
+            .get::<_, Option<i64>>(8)?
+            .map(|value| sqlite_u64(value, 8))
+            .transpose()?,
+        branch: row.get(9)?,
+        worktree_path: row.get(10)?,
     })
 }
 

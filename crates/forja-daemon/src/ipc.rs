@@ -117,8 +117,14 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
-                    Command::StartRun { scenario } => {
-                        let result = supervisor.start(scenario).await.map(ResponseBody::Run);
+                    Command::StartRun {
+                        scenario,
+                        project_id,
+                    } => {
+                        let result = supervisor
+                            .start(scenario, project_id)
+                            .await
+                            .map(ResponseBody::Run);
                         if connection
                             .respond(&run_response(request_id, result))
                             .await

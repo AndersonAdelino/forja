@@ -167,7 +167,7 @@ async fn run_daemon() -> io::Result<ExitCode> {
     let mut shutdown_wait =
         tokio::task::spawn_blocking(move || instance::wait_for_shutdown(raw_handle));
 
-    let supervisor = supervisor::Supervisor::new(store.handle())?;
+    let supervisor = supervisor::Supervisor::new(store.handle(), paths.clone())?;
     let ipc = ipc::serve(
         ipc_server,
         token,
