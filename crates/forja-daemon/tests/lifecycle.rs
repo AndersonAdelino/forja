@@ -132,6 +132,8 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
             IpcCommand::StartRun {
                 scenario: Scenario::Stream { lines: 1 },
                 project_id: None,
+                prompt: None,
+                runtime: None,
             },
         )
         .await;
@@ -158,6 +160,8 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
                 IpcCommand::StartRun {
                     scenario: Scenario::Flood { bytes: u64::MAX },
                     project_id: None,
+                    prompt: None,
+                    runtime: None,
                 }
             )
             .await,
@@ -235,6 +239,8 @@ fn a_run_with_a_project_works_in_an_isolated_worktree() {
         let unknown = IpcCommand::StartRun {
             scenario: Scenario::Touch,
             project_id: Some(project.id + 99),
+            prompt: None,
+            runtime: None,
         };
         assert_eq!(error_code(&mut client, unknown).await, ErrorCode::NotFound);
 
@@ -281,6 +287,8 @@ fn a_run_with_a_project_works_in_an_isolated_worktree() {
         let refused = IpcCommand::StartRun {
             scenario: Scenario::Touch,
             project_id: Some(project.id),
+            prompt: None,
+            runtime: None,
         };
         assert_eq!(error_code(&mut client, refused).await, ErrorCode::Conflict);
         assert_eq!(
@@ -625,6 +633,8 @@ async fn heartbeat_benchmark() {
                         IpcCommand::StartRun {
                             scenario: Scenario::Hang,
                             project_id: None,
+                            prompt: None,
+                            runtime: None,
                         },
                     ))
                     .await
@@ -735,6 +745,8 @@ async fn workshop_benchmark() {
             .call(IpcCommand::StartRun {
                 scenario: Scenario::Hang,
                 project_id: Some(project.id),
+                prompt: None,
+                runtime: None,
             })
             .await
             .unwrap()
@@ -900,6 +912,8 @@ async fn start_in(client: &mut IpcClient, scenario: Scenario, project_id: Option
     let command = IpcCommand::StartRun {
         scenario,
         project_id,
+        prompt: None,
+        runtime: None,
     };
     match client.call(command).await.unwrap() {
         ResponseBody::Run(run) => run,
@@ -1134,6 +1148,76 @@ fn projects_are_added_listed_and_removed_over_ipc_without_touching_disk() {
 }
 
 /// A repository with one commit; returns its HEAD.
+#[test]
+fn the_opencode_runtime_runs_a_prompt_in_the_worktree_with_a_scripted_server() {
+    let directory = TestDirectory::new("acp");
+    let repository = TestDirectory::new("acp-repository");
+    let head = make_repository(repository.path());
+    // The fake agent answers `acp --cwd <dir>` like a scripted ACP server (no LLM, no network).
+    let fake = Path::new(binary()).with_file_name("fake-agent.exe");
+    let child = command(directory.path(), "run")
+        .env("FORJA_OPENCODE_PATH", &fake)
+        .env_remove("FORJA_OPENCODE_MODEL")
+        .spawn()
+        .expect("daemon should start");
+    let mut daemon = ChildGuard(Some(child));
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project_id = add_project(&mut client, repository.path()).await;
+        let opencode =
+            |project_id: Option<u64>, prompt: Option<&str>, runtime: &str| IpcCommand::StartRun {
+                scenario: Scenario::Hang,
+                project_id,
+                prompt: prompt.map(str::to_owned),
+                runtime: Some(runtime.to_owned()),
+            };
+
+        // Bad requests are refused before any run exists.
+        for bad in [
+            opencode(None, Some("hi"), "opencode"),
+            opencode(Some(project_id), None, "opencode"),
+            opencode(Some(project_id), Some("  "), "opencode"),
+            opencode(Some(project_id), Some("hi"), "claude"),
+            opencode(Some(project_id), Some("hi"), "fake"),
+        ] {
+            assert_eq!(
+                error_code(&mut client, bad).await,
+                ErrorCode::InvalidRequest
+            );
+        }
+
+        let started = client
+            .call(opencode(Some(project_id), Some("say hello"), "opencode"))
+            .await
+            .unwrap();
+        let ResponseBody::Run(run) = started else {
+            panic!("unexpected start response: {started:?}")
+        };
+        assert_eq!(run.id, 1, "refused starts must not consume a run");
+        let done = wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+        assert_eq!(done.exit_code, Some(0));
+        let worktree = done.worktree_path.clone().unwrap();
+        let printed = text_of(&journal(&mut client).await, run.id, "stdout");
+        assert!(
+            printed.starts_with("model=opencode-go/deepseek-v4.1-flash;prompt=say hello;cwd="),
+            "{printed}"
+        );
+        assert!(
+            printed.to_lowercase().ends_with(&worktree.to_lowercase()),
+            "{printed} vs {worktree}"
+        );
+        assert_repository_clean(repository.path(), &head);
+    });
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
 fn make_repository(path: &Path) -> String {
     fs::create_dir_all(path).unwrap();
     git(path, &["init", "-q"]);

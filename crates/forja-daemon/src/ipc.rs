@@ -120,9 +120,11 @@ pub(crate) async fn serve(
                     Command::StartRun {
                         scenario,
                         project_id,
+                        prompt,
+                        runtime,
                     } => {
                         let result = supervisor
-                            .start(scenario, project_id)
+                            .start(scenario, project_id, prompt, runtime)
                             .await
                             .map(ResponseBody::Run);
                         if connection
