@@ -12,7 +12,8 @@
 //! toolsfail (message, tool call with a secret, tool update, then an error).
 //! Other modes: v2err (refuses protocolVersion 2), crash (exit 7 at initialize, noisy
 //! stderr with credential-looking lines), inithang (never answers initialize), authfail
-//! (session/new fails like a missing login), tree (descendants, never answers).
+//! (session/new fails like a missing login), tree (descendants, never answers), deaf (stops
+//! reading stdin after the handshake, so a large prompt cannot be written).
 //! Failure modes of the prompt phase: hang (says "working", then ignores everything,
 //! `session/cancel` included), waitcancel (says "working", answers `cancelled` to
 //! `session/cancel`), chatty (a message every 200 ms, forever), crashprompt (exit 9 mid
@@ -116,6 +117,11 @@ pub fn run(mode: &str) -> ExitCode {
                 update(
                     json!({"sessionUpdate":"config_option_update","configOptions":["y".repeat(40_000)]}),
                 );
+                if mode == "deaf" {
+                    loop {
+                        sleep(Duration::from_secs(3600));
+                    }
+                }
             }
             Some("session/prompt") => {
                 let prompt = params["prompt"][0]["text"].as_str().unwrap_or_default();
