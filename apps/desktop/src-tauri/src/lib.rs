@@ -161,6 +161,18 @@ async fn cancel_run(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, Stri
     expect_run(request(state, Command::CancelRun { id }).await?)
 }
 
+/// One run with its list of changed files (`list_runs` leaves it out).
+#[tauri::command]
+async fn get_run(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, String> {
+    expect_run(request(state, Command::GetRun { id }).await?)
+}
+
+/// Deletes only the branch the run kept; the daemon enforces that.
+#[tauri::command]
+async fn discard_result(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, String> {
+    expect_run(request(state, Command::DiscardResult { id }).await?)
+}
+
 fn expect_run(body: ResponseBody) -> Result<Run, String> {
     match body {
         ResponseBody::Run(run) => Ok(run),
@@ -181,6 +193,8 @@ pub fn run() {
             start_run,
             opencode_model,
             cancel_run,
+            get_run,
+            discard_result,
             list_pending_permissions,
             answer_permission,
             add_project,

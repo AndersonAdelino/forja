@@ -27,7 +27,7 @@ Forja is a local-first desktop app for software engineering. A small background 
 Honest limits (details in [docs/INTELLIGENCE_VALIDATION.md](docs/INTELLIGENCE_VALIDATION.md) and [docs/SECURITY.md](docs/SECURITY.md)):
 
 - A worktree is not a sandbox. OpenCode edits inside its worktree without asking, so permission requests are only a partial view of what it does.
-- The agent's branch and commits are deleted with the worktree; nothing the agent produces is kept yet.
+- Changes are committed to the local branch `forja/run-<id>` (never pushed, never merged) and the worktree is removed. Files ignored by `.gitignore` are not kept.
 - ACP cannot rewind a session. Cancelling ends the run; it does not undo anything.
 - Forja does not log you in to OpenCode or manage its keys or quota.
 

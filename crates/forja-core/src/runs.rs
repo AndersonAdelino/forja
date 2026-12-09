@@ -166,6 +166,29 @@ pub struct Run {
     /// Absolute path of the run's isolated worktree.
     #[serde(default)]
     pub worktree_path: Option<String>,
+    /// Commit the worktree was created from.
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    /// What happened to the worktree's changes; `None` until the run's worktree is settled.
+    #[serde(default)]
+    pub result: Option<RunResult>,
+}
+
+/// Outcome of preserving a run's work.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RunResult {
+    /// The run's branch holds the work. `files` is bounded; `total_files` is not.
+    Kept {
+        files: Vec<String>,
+        total_files: u64,
+    },
+    /// Nothing changed: worktree and branch were removed.
+    NoChanges,
+    /// The work could not be committed: worktree and branch were left untouched.
+    Preserved { error: String },
+    /// The user discarded the kept branch.
+    Discarded,
 }
 
 /// Facts recorded together with a state transition.
@@ -226,11 +249,33 @@ pub(crate) fn set_worktree(
     project_id: u64,
     branch: &str,
     worktree_path: &str,
+    base_commit: &str,
 ) -> io::Result<()> {
     let changed = connection
         .execute(
-            "UPDATE runs SET project_id = ?1, branch = ?2, worktree_path = ?3 WHERE id = ?4",
-            params![to_sql(project_id)?, branch, worktree_path, to_sql(id)?],
+            "UPDATE runs SET project_id = ?1, branch = ?2, worktree_path = ?3, base_commit = ?4
+                 WHERE id = ?5",
+            params![
+                to_sql(project_id)?,
+                branch,
+                worktree_path,
+                base_commit,
+                to_sql(id)?
+            ],
+        )
+        .map_err(sql_error)?;
+    if changed == 0 {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "run not found"));
+    }
+    Ok(())
+}
+
+pub(crate) fn set_result(connection: &Connection, id: u64, result: &RunResult) -> io::Result<()> {
+    let json = serde_json::to_string(result).map_err(io::Error::other)?;
+    let changed = connection
+        .execute(
+            "UPDATE runs SET result_json = ?1 WHERE id = ?2",
+            params![json, to_sql(id)?],
         )
         .map_err(sql_error)?;
     if changed == 0 {
@@ -358,7 +403,7 @@ pub(crate) fn output(
 }
 
 const SELECT: &str = "SELECT id, state, scenario_json, pid, exit_code, reason, created_at,
-    updated_at, project_id, branch, worktree_path FROM runs";
+    updated_at, project_id, branch, worktree_path, base_commit, result_json FROM runs";
 
 fn read(connection: &Connection, id: u64) -> io::Result<Option<Run>> {
     connection
@@ -397,6 +442,12 @@ fn row_to_run(row: &Row<'_>) -> rusqlite::Result<Run> {
             .transpose()?,
         branch: row.get(9)?,
         worktree_path: row.get(10)?,
+        base_commit: row.get(11)?,
+        result: row
+            .get::<_, Option<String>>(12)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|error| conversion(12, Box::new(error)))?,
     })
 }
 

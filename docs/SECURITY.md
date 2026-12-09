@@ -28,3 +28,9 @@ Rules that hold in every mode:
 - Approvals are bound to the exact request (daemon-assigned `request_id`, per run). Answers are accepted only for the active run.
 
 Known limits: path proof is lexical plus canonicalization at decision time (a path can change between the decision and the write); 8.3 short names that differ from the canonical form ask instead of being allowed; the agent's own claim about which paths it touches is trusted for `auto_edits`.
+
+## Run results (v0.0.5, FOR-34)
+
+When a run on a project ends, its changes (untracked files included, `.gitignore` respected) are committed to the local branch `forja/run-<id>` as `Forja <forja@localhost>`, without a shell, hooks, fsmonitor or signing. The commit is built through the repository's own worktree metadata, not the `.git` file the agent can edit; HEAD and other branches are never moved, and nothing is pushed. The worktree folder is removed only after the result is recorded. If committing fails, folder and branch stay. The branch is deleted only when nothing changed, or when the user discards the result (which can delete only that run's own branch).
+
+Limits: ignored files are lost with the worktree; clean filters configured by the user (for example Git LFS) still run during the commit; Git may follow junctions the agent created and store their contents in the local branch; whatever the agent writes, secrets included, stays in the local repository until discarded.

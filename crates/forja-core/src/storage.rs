@@ -10,10 +10,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, projects, runs};
+use crate::{AppPaths, Project, Run, RunResult, RunState, RunUpdate, Scenario, projects, runs};
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,11 +225,25 @@ impl StoreHandle {
         project_id: u64,
         branch: String,
         worktree_path: String,
+        base_commit: String,
     ) -> io::Result<()> {
         self.with(move |connection| {
-            runs::set_worktree(connection, id, project_id, &branch, &worktree_path)
+            runs::set_worktree(
+                connection,
+                id,
+                project_id,
+                &branch,
+                &worktree_path,
+                &base_commit,
+            )
         })
         .await
+    }
+
+    /// Records what happened to a run's work.
+    pub async fn set_run_result(&self, id: u64, result: RunResult) -> io::Result<()> {
+        self.with(move |connection| runs::set_result(connection, id, &result))
+            .await
     }
 
     pub async fn recover_runs(&self) -> io::Result<Option<Run>> {
@@ -421,6 +435,15 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
                 "ALTER TABLE runs ADD COLUMN project_id INTEGER;
                  ALTER TABLE runs ADD COLUMN branch TEXT;
                  ALTER TABLE runs ADD COLUMN worktree_path TEXT;",
+            )
+            .map_err(sql_error)?;
+    }
+    if current < 5 {
+        // Additive: older runs keep NULLs (unknown base, no recorded result).
+        transaction
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN base_commit TEXT;
+                 ALTER TABLE runs ADD COLUMN result_json TEXT;",
             )
             .map_err(sql_error)?;
     }
@@ -653,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v3_database_with_runs_upgrades_to_v4_keeping_its_data() {
+    fn a_v3_database_with_runs_upgrades_keeping_its_data() {
         let mut connection = Connection::open_in_memory().unwrap();
         configure(&connection).unwrap();
         connection.execute_batch(super::SCHEMA_V1).unwrap();
@@ -682,7 +705,7 @@ mod tests {
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, super::SCHEMA_VERSION);
         let kept = crate::runs::get(&connection, run_id).unwrap().unwrap();
         assert_eq!(kept.scenario, crate::Scenario::Hang);
         assert_eq!(kept.state, crate::RunState::Starting);
@@ -692,7 +715,7 @@ mod tests {
         );
         assert_eq!(crate::projects::list(&connection, 5).unwrap().len(), 1);
 
-        crate::runs::set_worktree(&connection, run_id, 1, "forja/run-1", "C:\\w").unwrap();
+        crate::runs::set_worktree(&connection, run_id, 1, "forja/run-1", "C:\\w", "abc").unwrap();
         let updated = crate::runs::get(&connection, run_id).unwrap().unwrap();
         assert_eq!(updated.project_id, Some(1));
         assert_eq!(updated.branch.as_deref(), Some("forja/run-1"));
@@ -700,7 +723,41 @@ mod tests {
     }
 
     #[test]
-    fn a_v4_database_keeps_its_data_and_takes_the_normalized_event_kinds_without_migrating() {
+    fn a_v4_database_upgrades_to_v5_keeping_runs_and_takes_a_result() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::projects::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN project_id INTEGER;
+                 ALTER TABLE runs ADD COLUMN branch TEXT;
+                 ALTER TABLE runs ADD COLUMN worktree_path TEXT;
+                 INSERT INTO runs (state, scenario_json, created_at, updated_at, project_id,
+                         branch, worktree_path)
+                     VALUES ('succeeded', '{\"name\":\"hang\"}', 1, 1, 7, 'forja/run-1', 'w');",
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 4).unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let run = crate::runs::get(&connection, 1).unwrap().unwrap();
+        assert_eq!(run.branch.as_deref(), Some("forja/run-1"));
+        assert_eq!(run.project_id, Some(7));
+        assert_eq!((run.base_commit, run.result), (None, None));
+        let result = crate::RunResult::Kept {
+            files: vec!["a b.txt".to_owned()],
+            total_files: 3,
+        };
+        crate::runs::set_result(&connection, 1, &result).unwrap();
+        let run = crate::runs::get(&connection, 1).unwrap().unwrap();
+        assert_eq!(run.result, Some(result));
+    }
+
+    #[test]
+    fn a_current_database_keeps_its_data_and_takes_the_normalized_event_kinds_without_migrating() {
         let mut connection = Connection::open_in_memory().unwrap();
         configure(&connection).unwrap();
         migrate(&mut connection).unwrap();
@@ -713,12 +770,12 @@ mod tests {
             )
             .unwrap();
 
-        // Re-opening a v4 database is a no-op: same version, data intact.
+        // Re-opening a current database is a no-op: same version, data intact.
         migrate(&mut connection).unwrap();
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, super::SCHEMA_VERSION);
         connection
             .execute(
                 "INSERT INTO events (event_type, payload_json, created_at)

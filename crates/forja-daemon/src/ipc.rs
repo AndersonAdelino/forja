@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
-use forja_core::{AppPaths, Event, StoreHandle, VERSION};
+use forja_core::{AppPaths, Event, RunResult, StoreHandle, VERSION};
 use forja_protocol::{
     AuthToken, Command, ErrorCode, ErrorInfo, IpcServer, MAX_FRAME_BYTES, Response, ResponseBody,
 };
@@ -192,10 +192,15 @@ pub(crate) async fn serve(
                         }
                     }
                     Command::ListRuns { limit } => {
-                        let result = store
-                            .list_runs(limit as usize)
-                            .await
-                            .map(|runs| ResponseBody::Runs { runs });
+                        // File lists would not fit one frame; `GetRun` carries them.
+                        let result = store.list_runs(limit as usize).await.map(|mut runs| {
+                            for run in &mut runs {
+                                if let Some(RunResult::Kept { files, .. }) = &mut run.result {
+                                    files.clear();
+                                }
+                            }
+                            ResponseBody::Runs { runs }
+                        });
                         if connection
                             .respond(&run_response(request_id, result))
                             .await
@@ -206,6 +211,16 @@ pub(crate) async fn serve(
                     }
                     Command::CancelRun { id } => {
                         let result = supervisor.cancel(id).await.map(ResponseBody::Run);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::DiscardResult { id } => {
+                        let result = supervisor.discard_result(id).await.map(ResponseBody::Run);
                         if connection
                             .respond(&run_response(request_id, result))
                             .await
