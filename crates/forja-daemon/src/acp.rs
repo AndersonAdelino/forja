@@ -231,6 +231,7 @@ fn wait_for_exit(
     grace: Duration,
 ) -> (io::Result<ExitStatus>, bool) {
     let mut done_at: Option<Instant> = None;
+    let mut gave_up_at: Option<Instant> = None;
     let mut forced = false;
     loop {
         match child.try_wait() {
@@ -241,7 +242,10 @@ fn wait_for_exit(
         let grace_over = cancel_at
             .lock()
             .is_ok_and(|at| at.is_some_and(|at| at.elapsed() > grace));
-        if !forced && (grace_over || kill_now.load(Ordering::SeqCst)) {
+        // A short moment first: an agent that is already exiting keeps its own exit status.
+        let given_up = kill_now.load(Ordering::SeqCst)
+            && gave_up_at.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(300);
+        if !forced && (grace_over || given_up) {
             forced = true;
             job.terminate();
         }
@@ -1226,5 +1230,45 @@ mod tests {
             .output();
         assert_eq!(end(&seen).reason, EndReason::Completed, "{seen:?}");
         assert!(!reply.trim().is_empty());
+    }
+
+    /// Real opencode, one real call, cancelled mid-prompt. Run explicitly:
+    /// `cargo test -p forja-daemon real_opencode_cancel -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a logged-in opencode and makes one real LLM call"]
+    fn real_opencode_cancel_ends_cancelled_and_leaves_no_process() {
+        let repo = std::env::temp_dir().join(format!("forja-acp-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let runtime = AcpRuntime {
+            model: model_from_env(),
+            limits: Limits::default(),
+            prompt: Some("Count from 1 to 300, one number per line, nothing else.".to_owned()),
+        };
+        let spec = StartSpec {
+            executable: resolve_opencode().expect("opencode"),
+            args: vec!["acp".into(), "--cwd".into(), repo.clone().into_os_string()],
+            cwd: Some(repo.clone()),
+            env: Vec::new(),
+        };
+        let (session, events) = runtime.start(spec).unwrap();
+        loop {
+            match events
+                .recv_timeout(Duration::from_secs(120))
+                .expect("a message")
+            {
+                Event::Message { .. } => break,
+                Event::End(end) => panic!("ended before any output: {end:?}"),
+                _ => {}
+            }
+        }
+        let started = Instant::now();
+        session.cancel();
+        let seen = drain(&events);
+        eprintln!("real cancel took {:?}: {:?}", started.elapsed(), end(&seen));
+        session.shutdown();
+        let left = session.process_ids().unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&repo);
+        assert_eq!(end(&seen).reason, EndReason::Cancelled);
+        assert!(left.is_empty(), "{left:?}");
     }
 }

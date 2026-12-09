@@ -1397,3 +1397,161 @@ async fn a_killed_daemon_leaves_no_worktree_after_restart_and_only_run_folders_a
     );
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }
+
+/// A daemon whose `opencode` is the scripted fake ACP server in `mode`, plus one project.
+struct AcpDaemon {
+    directory: TestDirectory,
+    repository: TestDirectory,
+    head: String,
+    daemon: ChildGuard,
+    client: IpcClient,
+    project: u64,
+}
+
+impl AcpDaemon {
+    async fn new(label: &str, mode: &str, env: &[(&str, &str)]) -> Self {
+        let directory = TestDirectory::new(label);
+        let repository = TestDirectory::new(&format!("{label}-repo"));
+        let head = make_repository(repository.path());
+        let fake = Path::new(binary()).with_file_name("fake-agent.exe");
+        let mut command = command(directory.path(), "run");
+        command
+            .env("FORJA_OPENCODE_PATH", &fake)
+            .env("FORJA_FAKE_ACP_MODE", mode);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let daemon = ChildGuard(Some(command.spawn().expect("daemon should start")));
+        wait_for_status(directory.path(), "running", Duration::from_secs(5));
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project = add_project(&mut client, repository.path()).await;
+        Self {
+            directory,
+            repository,
+            head,
+            daemon,
+            client,
+            project,
+        }
+    }
+
+    async fn start(&mut self) -> (Run, PathBuf) {
+        let started = self
+            .client
+            .call(IpcCommand::StartRun {
+                scenario: Scenario::Hang,
+                project_id: Some(self.project),
+                prompt: Some("do it".to_owned()),
+                runtime: Some("opencode".to_owned()),
+            })
+            .await
+            .unwrap();
+        let ResponseBody::Run(run) = started else {
+            panic!("unexpected start response: {started:?}")
+        };
+        let path = PathBuf::from(wait_for_worktree(&mut self.client, run.id).await);
+        (run, path)
+    }
+
+    /// No agent, no worktree directory, no branch, nothing left in the repository.
+    fn assert_nothing_leaked(&self, run: &Run, worktree: &Path) {
+        let pid = run.pid.expect("the run recorded the agent pid");
+        assert!(!is_alive(pid), "agent {pid} survived");
+        assert!(!worktree.exists(), "{worktree:?} was left behind");
+        assert_repository_clean(self.repository.path(), &self.head);
+    }
+
+    async fn stop(mut self) {
+        drop(self.client);
+        let stop = command(self.directory.path(), "stop").output().unwrap();
+        assert!(stop.status.success(), "{}", stderr(&stop));
+        assert!(self.daemon.wait_timeout(Duration::from_secs(5)).success());
+    }
+}
+
+#[tokio::test]
+async fn acp_failures_end_failed_with_a_reason_and_leak_nothing() {
+    // (mode, extra env, what the reason must say)
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+    let cases: [Case; 8] = [
+        (
+            "hang",
+            &[("FORJA_AGENT_IDLE_SECS", "1")],
+            &["agent idle timeout"],
+        ),
+        (
+            "chatty",
+            &[
+                ("FORJA_AGENT_IDLE_SECS", "30"),
+                ("FORJA_AGENT_MAX_SECS", "2"),
+            ],
+            &["agent run timeout"],
+        ),
+        (
+            "inithang",
+            &[("FORJA_AGENT_STEP_SECS", "1")],
+            &["timed out waiting for initialize"],
+        ),
+        (
+            "crash",
+            &[],
+            &[
+                "during initialize",
+                "exit code: 7",
+                "cannot reach the model server",
+            ],
+        ),
+        (
+            "crashprompt",
+            &[],
+            &[
+                "during session/prompt",
+                "exit code: 9",
+                "the model process died",
+            ],
+        ),
+        ("garbage", &[], &["non-JSON lines"]),
+        ("longline", &[], &["a line over"]),
+        ("authfail", &[], &["not logged in", "opencode auth login"]),
+    ];
+    for (mode, env, expected) in cases {
+        let mut acp = AcpDaemon::new(&format!("acp-{mode}"), mode, env).await;
+        let (run, worktree) = acp.start().await;
+        let done = wait_for_state(&mut acp.client, run.id, RunState::Failed).await;
+        let reason = done.reason.clone().expect("a failed run has a reason");
+        for part in expected {
+            assert!(reason.contains(part), "{mode}: {reason}");
+        }
+        for secret in ["sk-should-never-show", "Bearer", "hunter2", "API_KEY"] {
+            assert!(!reason.contains(secret), "{mode}: {reason}");
+        }
+        acp.assert_nothing_leaked(&run, &worktree);
+        acp.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_an_acp_run_is_graceful_then_forceful() {
+    // waitcancel honours session/cancel; hang ignores it until the 3 s grace is over.
+    for (mode, slow) in [("waitcancel", false), ("hang", true)] {
+        let mut acp = AcpDaemon::new(&format!("acp-cancel-{mode}"), mode, &[]).await;
+        let (run, worktree) = acp.start().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !text_of(&journal(&mut acp.client).await, run.id, "stdout").contains("working") {
+            assert!(Instant::now() < deadline, "{mode} never started the prompt");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let started = Instant::now();
+        let done = cancel(&mut acp.client, run.id).await;
+        let took = started.elapsed();
+        assert_eq!(done.state, RunState::Cancelled, "{mode}: {done:?}");
+        assert_eq!(done.reason.as_deref(), Some("cancelled by user"));
+        if slow {
+            assert!(took >= Duration::from_millis(2800), "{mode}: {took:?}");
+        } else {
+            assert!(took < Duration::from_millis(2500), "{mode}: {took:?}");
+        }
+        acp.assert_nothing_leaked(&run, &worktree);
+        acp.stop().await;
+    }
+}
