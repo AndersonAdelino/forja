@@ -131,6 +131,7 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
             &mut client,
             IpcCommand::StartRun {
                 scenario: Scenario::Stream { lines: 1 },
+                project_id: None,
             },
         )
         .await;
@@ -156,6 +157,7 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
                 &mut client,
                 IpcCommand::StartRun {
                     scenario: Scenario::Flood { bytes: u64::MAX },
+                    project_id: None,
                 }
             )
             .await,
@@ -174,6 +176,126 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
             }
             other => panic!("unexpected list response: {other:?}"),
         }
+    });
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Runs `git` in `dir` with a fixed identity and returns trimmed stdout.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Forja Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git should run");
+    assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
+    stdout(&output).trim().to_owned()
+}
+
+#[test]
+fn a_run_with_a_project_works_in_an_isolated_worktree() {
+    let directory = TestDirectory::new("worktree");
+    let repository = TestDirectory::new("repository");
+    git(repository.path(), &["init", "-q"]);
+    fs::write(repository.path().join("README.md"), "hello\n").unwrap();
+    git(repository.path(), &["add", "README.md"]);
+    git(repository.path(), &["commit", "-q", "-m", "initial"]);
+    let head = git(repository.path(), &["rev-parse", "HEAD"]);
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project = match client
+            .call(IpcCommand::AddProject {
+                path: repository.path().to_string_lossy().into_owned(),
+                name: None,
+            })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Project(project) => project,
+            other => panic!("unexpected add response: {other:?}"),
+        };
+
+        // An unknown project is refused before any run exists.
+        let unknown = IpcCommand::StartRun {
+            scenario: Scenario::Touch,
+            project_id: Some(project.id + 99),
+        };
+        assert_eq!(error_code(&mut client, unknown).await, ErrorCode::NotFound);
+
+        let run = start_in(&mut client, Scenario::Touch, Some(project.id)).await;
+        assert_eq!(run.id, 1, "the refused start must not consume a run");
+        let done = wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+        let branch = format!("forja/run-{}", run.id);
+        assert_eq!(done.project_id, Some(project.id));
+        assert_eq!(done.branch.as_deref(), Some(branch.as_str()));
+        let worktree = PathBuf::from(done.worktree_path.as_deref().unwrap());
+        assert!(
+            worktree.starts_with(directory.path().join("worktrees")),
+            "{worktree:?}"
+        );
+
+        // The agent wrote its file in the worktree and never in the user's repository.
+        let marker = "forja-agent-was-here.txt";
+        assert!(worktree.join(marker).is_file());
+        assert!(!repository.path().join(marker).exists());
+        let events = journal(&mut client).await;
+        let printed = text_of(&events, run.id, "stdout");
+        let cwd = printed.trim().strip_prefix("cwd ").expect(&printed);
+        assert!(
+            Path::new(cwd)
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&worktree.to_string_lossy()),
+            "agent ran in {cwd}, expected {worktree:?}"
+        );
+
+        // The repository itself is untouched; only a branch was added.
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]), "");
+        assert_eq!(git(repository.path(), &["rev-parse", "HEAD"]), head);
+        // The branch exists and points at the commit the repository was on.
+        let reference = format!("refs/heads/{branch}");
+        assert_eq!(
+            git(repository.path(), &["rev-parse", "--verify", &reference]),
+            head
+        );
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
+
+        // Still one active run at a time, with or without a project.
+        let hang = start_in(&mut client, Scenario::Hang, Some(project.id)).await;
+        assert_eq!(hang.state, RunState::Running);
+        let refused = IpcCommand::StartRun {
+            scenario: Scenario::Touch,
+            project_id: Some(project.id),
+        };
+        assert_eq!(error_code(&mut client, refused).await, ErrorCode::Conflict);
+        assert_eq!(
+            cancel(&mut client, hang.id).await.state,
+            RunState::Cancelled
+        );
+
+        // Without a project nothing changes: no worktree fields, no branch.
+        let plain = start(&mut client, Scenario::Stream { lines: 1 }).await;
+        let plain = wait_for_state(&mut client, plain.id, RunState::Succeeded).await;
+        assert_eq!(
+            (plain.project_id, plain.branch, plain.worktree_path),
+            (None, None, None)
+        );
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]), "");
     });
 
     let stop = command(directory.path(), "stop").output().unwrap();
@@ -500,6 +622,7 @@ async fn heartbeat_benchmark() {
                         "race",
                         IpcCommand::StartRun {
                             scenario: Scenario::Hang,
+                            project_id: None,
                         },
                     ))
                     .await
@@ -650,11 +773,15 @@ fn state_seq(events: &[Event], run_id: u64, state: &str) -> u64 {
 }
 
 async fn start(client: &mut IpcClient, scenario: Scenario) -> Run {
-    match client
-        .call(IpcCommand::StartRun { scenario })
-        .await
-        .unwrap()
-    {
+    start_in(client, scenario, None).await
+}
+
+async fn start_in(client: &mut IpcClient, scenario: Scenario, project_id: Option<u64>) -> Run {
+    let command = IpcCommand::StartRun {
+        scenario,
+        project_id,
+    };
+    match client.call(command).await.unwrap() {
         ResponseBody::Run(run) => run,
         other => panic!("unexpected start response: {other:?}"),
     }

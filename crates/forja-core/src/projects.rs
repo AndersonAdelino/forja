@@ -105,6 +105,12 @@ pub(crate) fn add(
     read(connection, id)?.ok_or_else(|| io::Error::other("new project vanished"))
 }
 
+pub(crate) fn get(connection: &Connection, id: u64) -> io::Result<Project> {
+    let id = i64::try_from(id).map_err(|_| invalid("project id out of range"))?;
+    read(connection, id)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))
+}
+
 /// Newest first.
 pub(crate) fn list(connection: &Connection, limit: usize) -> io::Result<Vec<Project>> {
     if limit == 0 || limit > MAX_LIST_PROJECTS {

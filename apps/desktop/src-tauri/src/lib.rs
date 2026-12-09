@@ -61,7 +61,16 @@ async fn run_output(
 
 #[tauri::command]
 async fn start_run(state: State<'_, SharedDaemon>, scenario: Scenario) -> Result<Run, String> {
-    expect_run(request(state, Command::StartRun { scenario }).await?)
+    expect_run(
+        request(
+            state,
+            Command::StartRun {
+                scenario,
+                project_id: None,
+            },
+        )
+        .await?,
+    )
 }
 
 #[tauri::command]

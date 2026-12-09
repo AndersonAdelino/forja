@@ -6,16 +6,19 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use forja_core::{Run, RunState, RunUpdate, Scenario, StoreHandle};
+use forja_core::paths::{ensure_inside, worktree_path};
+use forja_core::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, StoreHandle};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::git;
 use crate::job::{Job, spawn_in_job};
 use crate::output::{Budget, spawn_pump};
 
 #[derive(Clone)]
 pub(crate) struct Supervisor {
     store: StoreHandle,
+    paths: AppPaths,
     agent: PathBuf,
     slot: Arc<Mutex<Slot>>,
 }
@@ -35,32 +38,60 @@ struct Active {
 }
 
 impl Supervisor {
-    pub(crate) fn new(store: StoreHandle) -> io::Result<Self> {
+    pub(crate) fn new(store: StoreHandle, paths: AppPaths) -> io::Result<Self> {
         // ponytail: the agent is the test-only fake-agent beside forjad.exe; real runtimes
         // replace this lookup in a later version.
         let agent = std::env::current_exe()?.with_file_name("fake-agent.exe");
         Ok(Self {
             store,
+            paths,
             agent,
             slot: Arc::default(),
         })
     }
 
-    pub(crate) async fn start(&self, scenario: Scenario) -> io::Result<Run> {
+    /// With a `project_id` the agent runs in a fresh git worktree of that project (branch
+    /// `forja/run-<id>`), never in the user's working tree.
+    pub(crate) async fn start(
+        &self,
+        scenario: Scenario,
+        project_id: Option<u64>,
+    ) -> io::Result<Run> {
         scenario.validate()?;
         // Held across the spawn so shutdown cannot miss a run that is still starting.
         let mut slot = self.slot.lock().await;
         if slot.closed {
             return Err(io::Error::other("daemon is stopping"));
         }
+        let project = match project_id {
+            Some(id) => Some(self.store.get_project(id).await?),
+            None => None,
+        };
         let run = self.store.start_run(scenario).await?;
 
-        match self.launch(run.id, scenario).await {
+        let worktree = match &project {
+            Some(project) => match self.create_worktree(run.id, project).await {
+                Ok(worktree) => Some((project, worktree)),
+                Err(error) => {
+                    self.fail(run.id, format!("could not create the worktree: {error}"))
+                        .await?;
+                    return Err(io::Error::other("could not create the worktree"));
+                }
+            },
+            None => None,
+        };
+        let cwd = worktree.as_ref().map(|(_, (_, path))| path.clone());
+
+        match self.launch(run.id, scenario, cwd).await {
             Ok((running, active)) => {
                 slot.active = Some(active);
                 Ok(running)
             }
             Err(error) => {
+                // FOR-22: the general end-of-run cleanup replaces this start-failure removal.
+                if let Some((project, (branch, path))) = worktree {
+                    remove_worktree(project.path.clone().into(), path, branch).await;
+                }
                 // Dropping the job inside `launch` already killed whatever had started.
                 let update = RunUpdate {
                     reason: Some(format!("could not start the agent: {error}")),
@@ -72,6 +103,49 @@ impl Supervisor {
                 Err(io::Error::other("could not start the agent"))
             }
         }
+    }
+
+    /// Creates the run's branch and worktree off the project's HEAD and records them.
+    async fn create_worktree(&self, id: u64, project: &Project) -> io::Result<(String, PathBuf)> {
+        let (repo, base) = (PathBuf::from(&project.path), self.paths.worktrees_dir());
+        let branch = format!("forja/run-{id}");
+        let creation = branch.clone();
+        // Git is blocking and can take seconds: keep it off the IPC runtime threads.
+        let path = tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
+            std::fs::create_dir_all(&base)?;
+            let path = ensure_inside(&base, &worktree_path(&base, id))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            git::worktree_add(&repo, &path, &creation, "HEAD")
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(path)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let recorded = self
+            .store
+            .set_run_worktree(
+                id,
+                project.id,
+                branch.clone(),
+                path.to_string_lossy().into_owned(),
+            )
+            .await;
+        if let Err(error) = recorded {
+            remove_worktree(project.path.clone().into(), path, branch).await;
+            return Err(error);
+        }
+        Ok((branch, path))
+    }
+
+    async fn fail(&self, id: u64, reason: String) -> io::Result<()> {
+        let update = RunUpdate {
+            reason: Some(reason),
+            ..RunUpdate::default()
+        };
+        self.store
+            .transition_run(id, RunState::Failed, update)
+            .await
+            .map(drop)
     }
 
     /// Refuses new runs, terminates the active tree and waits until its outcome is recorded.
@@ -100,13 +174,21 @@ impl Supervisor {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run not found"))
     }
 
-    async fn launch(&self, id: u64, scenario: Scenario) -> io::Result<(Run, Active)> {
+    async fn launch(
+        &self,
+        id: u64,
+        scenario: Scenario,
+        cwd: Option<PathBuf>,
+    ) -> io::Result<(Run, Active)> {
         let mut command = Command::new(&self.agent);
         command
             .args(scenario.args())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         let (mut child, job) = spawn_in_job(&mut command)?;
 
         let update = RunUpdate {
@@ -157,6 +239,15 @@ impl Supervisor {
         };
         Ok((running, active))
     }
+}
+
+/// Best effort: used only when the run never started, so nothing else references the worktree.
+async fn remove_worktree(repo: PathBuf, path: PathBuf, branch: String) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = git::worktree_remove(&repo, &path);
+        let _ = git::branch_delete(&repo, &branch);
+    })
+    .await;
 }
 
 impl Active {
