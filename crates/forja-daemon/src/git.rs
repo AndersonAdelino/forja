@@ -250,19 +250,19 @@ pub(crate) fn worktree_add(
     validate_path(worktree_path)?;
     validate_ref(new_branch)?;
     validate_ref(start_point)?;
-    git(
-        Some(repo),
-        &[
-            OsStr::new("worktree"),
-            OsStr::new("add"),
-            OsStr::new("-b"),
-            OsStr::new(new_branch),
-            OsStr::new("--"),
-            worktree_path.as_os_str(),
-            OsStr::new(start_point),
-        ],
-    )
-    .map(drop)
+    // No hooks here either (post-checkout, reference-transaction). Checkout filters such as
+    // Git LFS's smudge are configuration, not hooks, and still run.
+    let mut args: Vec<&OsStr> = QUIET.iter().map(OsStr::new).collect();
+    args.extend([
+        OsStr::new("worktree"),
+        OsStr::new("add"),
+        OsStr::new("-b"),
+        OsStr::new(new_branch),
+        OsStr::new("--"),
+        worktree_path.as_os_str(),
+        OsStr::new(start_point),
+    ]);
+    git(Some(repo), &args).map(drop)
 }
 
 /// Force-removes a worktree. Succeeds when it is already gone.
@@ -631,6 +631,35 @@ mod tests {
         branch_delete(&repo, "forja/run-1").unwrap();
         branch_delete(&repo, "forja/run-1").unwrap();
         worktree_prune(&repo).unwrap();
+    }
+
+    #[test]
+    fn creating_a_worktree_runs_no_hook() {
+        let repo = init_repo("wt-hook");
+        let marker = repo.join("hook-ran");
+        let script = format!(
+            "#!/bin/sh\necho x > '{}'\n",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(
+            repo.join(".git").join("hooks").join("post-checkout"),
+            script,
+        )
+        .unwrap();
+        let root = temp_dir("wt-hook-path");
+        let wt = root.join("w");
+        worktree_add(&repo, &wt, "forja/run-1", "HEAD").unwrap();
+        assert!(wt.is_dir());
+        assert!(!marker.exists(), "post-checkout ran");
+        // Without Forja's options the same hook does run: the check above is meaningful.
+        let control = root.join("c");
+        let args = [
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            control.as_os_str(),
+        ];
+        git(Some(&repo), &args).unwrap();
+        assert!(marker.exists(), "the control hook did not run");
     }
 
     /// A repository with `.gitignore`, plus a worktree on `forja/run-1` and its base commit.
