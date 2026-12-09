@@ -537,9 +537,10 @@ impl Driver {
         Ok(match result["stopReason"].as_str() {
             Some("end_turn") => Outcome::Completed,
             Some("cancelled") => Outcome::Cancelled("the agent reported cancelled".to_owned()),
+            // Agent text, like an error message: bounded and masked before it is a reason.
             other => Outcome::Failed(format!(
                 "agent stopped: {}",
-                other.unwrap_or("no stopReason")
+                crate::output::redact(&cap(other.unwrap_or("no stopReason"), MAX_TOOL_BYTES))
             )),
         })
     }
@@ -1195,6 +1196,16 @@ mod tests {
         let end = end(&seen);
         assert_eq!(end.reason, EndReason::Failed);
         assert_eq!(end.detail.as_deref(), Some("agent stopped: refusal"));
+    }
+
+    #[test]
+    fn an_unknown_stop_reason_is_a_failure_with_a_redacted_reason() {
+        let seen = run("oddstop", "x");
+        let end = end(&seen);
+        assert_eq!(end.reason, EndReason::Failed);
+        let detail = end.detail.clone().unwrap_or_default();
+        assert!(detail.starts_with("agent stopped: rejected"), "{detail}");
+        assert!(!detail.contains("oddstopsecret"), "{detail}");
     }
 
     #[test]

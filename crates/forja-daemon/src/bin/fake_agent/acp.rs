@@ -9,7 +9,8 @@
 //! the worktree; after the reply it waits for `session/cancel`), permtwo (two requests, one
 //! after the other; says the two picks), permaftercancel (an edit request inside the cwd sent
 //! only after `session/cancel`).
-//! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, promptfail, big,
+//! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, oddstop (an unknown
+//! stop reason holding a credential), promptfail, big,
 //! toolsfail (message, tool call with a secret, tool update, then an error).
 //! Other modes: v2err (refuses protocolVersion 2), crash (exit 7 at initialize, noisy
 //! stderr with credential-looking lines), inithang (never answers initialize), authfail
@@ -243,6 +244,7 @@ fn prompting(
             return "refusal";
         }
         "cancelled" => return "cancelled",
+        "oddstop" => return "rejected: api_key=sk-oddstopsecret1234567890",
         "hang" => {
             chunk("working");
             loop {
