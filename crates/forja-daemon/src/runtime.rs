@@ -85,7 +85,8 @@ pub(crate) trait Session: Send + Sync {
     fn process_ids(&self) -> io::Result<Vec<u32>>;
     /// `ErrorKind::Unsupported` for runtimes that take no input.
     fn send_prompt(&self, text: &str) -> io::Result<()>;
-    /// Kills the whole process tree. Idempotent; the stream still ends with `End`.
+    /// Ends the run: the whole process tree dies (an ACP agent first gets a short grace after
+    /// `session/cancel`; `shutdown` never waits). Idempotent; the stream still ends with `End`.
     fn cancel(&self);
     /// Cancels if still running and releases every thread and handle. Idempotent.
     fn shutdown(&self);

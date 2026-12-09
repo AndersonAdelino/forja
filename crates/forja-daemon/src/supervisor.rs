@@ -10,7 +10,7 @@ use forja_core::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, StoreHan
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::acp::{AcpRuntime, model_from_env, resolve_opencode};
+use crate::acp::{AcpRuntime, Limits, model_from_env, resolve_opencode};
 use crate::cleanup::Target;
 use crate::git;
 use crate::logging::Logger;
@@ -260,6 +260,7 @@ impl Supervisor {
                 };
                 let runtime = AcpRuntime {
                     model: model_from_env(),
+                    limits: Limits::from_env(),
                     prompt: Some(prompt),
                 };
                 let (session, events) = runtime.start(spec)?;
