@@ -314,17 +314,36 @@ mod tests {
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// A temp directory removed on drop (git object files are read-only on Windows).
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("cmd")
+                .args(["/c", "rmdir", "/s", "/q"])
+                .arg(&self.0)
+                .output();
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "forja-git-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
-    fn init_repo(tag: &str) -> PathBuf {
+    fn init_repo(tag: &str) -> TempDir {
         let repo = temp_dir(tag);
         run(&repo, &["init", "-q", "-b", "main"]).unwrap();
         run(
@@ -358,7 +377,8 @@ mod tests {
     #[test]
     fn worktree_add_list_remove_is_idempotent() {
         let repo = init_repo("wt");
-        let wt = temp_dir("wt-path").join("w1");
+        let wt_root = temp_dir("wt-path");
+        let wt = wt_root.join("w1");
         worktree_add(&repo, &wt, "forja/run-1", "HEAD").unwrap();
         assert!(wt.is_dir());
         let list = worktree_list(&repo).unwrap();
@@ -385,7 +405,8 @@ mod tests {
     #[test]
     fn invalid_arguments_are_rejected() {
         let repo = init_repo("invalid");
-        let wt = temp_dir("invalid-path").join("w");
+        let wt_root = temp_dir("invalid-path");
+        let wt = wt_root.join("w");
         for bad in [
             "", "-x", "a..b", "a b", "a;b", "a\nb", "/abs", "x/", "x.lock", "a$b",
         ] {
