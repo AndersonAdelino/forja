@@ -20,7 +20,7 @@ An employee (role Full Stack) belongs to a project. It keeps curated memory note
 | `scripts/smoke-installer.ps1 -InstallerPath ...Forja_0.0.5_x64-setup.exe` | passed (daemon survives UI close, one startup, data kept on uninstall) |
 | `scripts/check-security.ps1` | cargo-deny: advisories, bans, licenses, sources ok. `pnpm audit`: no known vulnerabilities. gitleaks: 89 commits and the working tree, no leaks |
 
-Installer: `Forja_0.0.5_x64-setup.exe`, 3,369,624 bytes, SHA-256 `33a51c279c98696976b0407565c91111a54f5417d4212cf440bc43396536389f`, unsigned. Built with `pnpm --dir apps/desktop tauri build`. The build is not reproducible bit for bit: this hash identifies that file only.
+Installer: `Forja_0.0.5_x64-setup.exe`, 3,368,181 bytes, SHA-256 `6252ad6b19d8061ddba84620dcb5b4fcd38a0fa37d52d745c7cc1bae4dc0ec84`, unsigned. Built with `pnpm --dir apps/desktop tauri build`. The build is not reproducible bit for bit: this hash identifies that file only.
 
 ## Real end-to-end (real opencode, through UI, Tauri and daemon)
 
@@ -86,3 +86,11 @@ Reproduced on the base commit `70186c1` (branch `employee/v0.0.5`, without FOR-3
 - No automatic database backup before a migration (see rollback).
 - Only one role (Full Stack) and one active run at a time.
 - Not done: Linux/macOS, installer signing, other runtimes, cost reporting, a screen reader pass by a person.
+
+## FOR-40: flaky lifecycle tests
+
+Found after the checks above. Two causes: `TerminateJobObject` is asynchronous, so a run could be recorded as finished while processes of its tree were still alive (product bug, fixed, with a regression test); and git-heavy requests crossed fixed 5 s and 10 s deadlines on slow windows (client timeouts and test waits raised to 30 s). The lifecycle suite then passed 20 of 20 consecutive runs on the fix branch, and `cargo test --workspace --exclude forja-desktop` passed on the merged branch.
+
+The installer listed above was rebuilt after this fix. The installer, upgrade, rollback, UI smoke, real-agent and benchmark checks in this document were run on the build before it and were not repeated.
+
+Not reproduced: an agent surviving a hard daemon kill. The cause of the slow windows on the test machine is unknown.
