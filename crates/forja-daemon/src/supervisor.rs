@@ -26,6 +26,7 @@ struct Slot {
 }
 
 struct Active {
+    id: u64,
     job: Arc<Job>,
     /// Set before terminating the job, so the monitor records why the run ended.
     stop_reason: Arc<OnceLock<&'static str>>,
@@ -79,12 +80,23 @@ impl Supervisor {
             slot.closed = true;
             slot.active.take()
         };
-        let Some(active) = active else { return };
-        if !active.monitor.is_finished() {
-            let _ = active.stop_reason.set("daemon stopped");
-            active.job.terminate();
+        if let Some(active) = active {
+            active.stop("daemon stopped").await;
         }
-        let _ = active.monitor.await;
+    }
+
+    /// Hard-terminates the whole tree of an active run and returns the recorded outcome.
+    /// Idempotent: a run that already ended is returned unchanged.
+    pub(crate) async fn cancel(&self, id: u64) -> io::Result<Run> {
+        // Held until the outcome is recorded, so a concurrent cancel sees the final state.
+        let mut slot = self.slot.lock().await;
+        if let Some(active) = slot.active.take_if(|active| active.id == id) {
+            active.stop("cancelled by user").await;
+        }
+        self.store
+            .get_run(id)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run not found"))
     }
 
     async fn launch(&self, id: u64, scenario: Scenario) -> io::Result<(Run, Active)> {
@@ -137,11 +149,23 @@ impl Supervisor {
             stop_reason.clone(),
         ));
         let active = Active {
+            id,
             job,
             stop_reason,
             monitor,
         };
         Ok((running, active))
+    }
+}
+
+impl Active {
+    /// Job termination cannot be intercepted or ignored by the processes inside it.
+    async fn stop(self, reason: &'static str) {
+        if !self.monitor.is_finished() {
+            let _ = self.stop_reason.set(reason);
+            self.job.terminate();
+        }
+        let _ = self.monitor.await;
     }
 }
 
@@ -155,6 +179,8 @@ async fn monitor(
 ) {
     let waited = tokio::task::spawn_blocking(move || {
         let status = child.wait();
+        // Read now: a stop requested after the agent exited on its own did not cause the exit.
+        let stopped = stop_reason.get().copied();
         let leftover = job.process_ids().map_or(0, |ids| ids.len());
         // Kills descendants that outlived the agent, which also closes the pipes they
         // inherited, so the readers always reach end of stream.
@@ -163,16 +189,16 @@ async fn monitor(
         for reader in readers {
             let _ = reader.join();
         }
-        (status, leftover)
+        (status, leftover, stopped)
     })
     .await;
 
     let (state, update) = match waited {
-        Ok((Ok(status), leftover)) => {
+        Ok((Ok(status), leftover, stopped)) => {
             let note = (leftover > 0)
                 .then(|| format!("{leftover} descendant process(es) terminated at exit"));
-            let (state, reason) = if let Some(reason) = stop_reason.get() {
-                (RunState::Cancelled, Some((*reason).to_owned()))
+            let (state, reason) = if let Some(reason) = stopped {
+                (RunState::Cancelled, Some(reason.to_owned()))
             } else if status.success() {
                 (RunState::Succeeded, note)
             } else {

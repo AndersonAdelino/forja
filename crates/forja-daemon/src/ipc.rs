@@ -149,6 +149,16 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
+                    Command::CancelRun { id } => {
+                        let result = supervisor.cancel(id).await.map(ResponseBody::Run);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Command::Shutdown => {
                         let response =
                             Response::success(request_id, ResponseBody::ShutdownAccepted);
