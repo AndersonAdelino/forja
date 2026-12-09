@@ -1,13 +1,10 @@
 //! Bounded capture of an agent's stdout and stderr into the event journal.
 //!
-//! Pipes (no PTY) are read in blocking threads. Each batch is written through the SQLite
+//! Pipes (no PTY) are read by the runtime; `Journal` writes each batch is written through the SQLite
 //! thread's bounded queue, so a slow disk fills the pipe and slows the agent instead of
 //! growing daemon memory. Past the per-run budget output is drained and counted, not stored.
 
-use std::io::{self, Read};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
 
 use forja_core::{OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, StoreHandle};
 use tokio::runtime::Handle;
@@ -20,7 +17,7 @@ const BATCH_EVENTS: usize = 16;
 
 /// Shared by the stdout and stderr readers of one run.
 #[derive(Default)]
-pub(crate) struct Budget {
+struct Budget {
     bytes: AtomicU64,
     events: AtomicU64,
 }
@@ -35,94 +32,87 @@ impl Budget {
     }
 }
 
-pub(crate) fn spawn_pump(
-    pipe: impl Read + Send + 'static,
-    stream: &'static str,
+/// Journals a run's `Message` events: one consumer for both streams, so the budget is shared.
+/// Blocking: call it from a thread, not from the async runtime.
+pub(crate) struct Journal {
     run_id: u64,
-    budget: Arc<Budget>,
     store: StoreHandle,
     runtime: Handle,
-) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new()
-        .name(format!("forja-{stream}"))
-        .spawn(move || pump(pipe, stream, run_id, &budget, &store, &runtime))
+    budget: Budget,
+    batch: Vec<(String, String)>,
+    /// Dropped bytes per stream: [stdout, stderr].
+    dropped: [u64; 2],
+    storing: bool,
 }
 
-fn pump(
-    mut pipe: impl Read,
-    stream: &str,
-    run_id: u64,
-    budget: &Budget,
-    store: &StoreHandle,
-    runtime: &Handle,
-) {
-    let mut buffer = [0_u8; MAX_EVENT_BYTES];
-    let mut carry: Vec<u8> = Vec::new();
-    let mut batch: Vec<(String, String)> = Vec::new();
-    let mut dropped = 0_u64;
-    let mut storing = true;
+impl Journal {
+    pub(crate) fn new(run_id: u64, store: StoreHandle, runtime: Handle) -> Self {
+        Self {
+            run_id,
+            store,
+            runtime,
+            budget: Budget::default(),
+            batch: Vec::new(),
+            dropped: [0; 2],
+            storing: true,
+        }
+    }
 
-    let flush = |batch: &mut Vec<(String, String)>, storing: &mut bool| {
-        if !*storing || batch.is_empty() {
+    pub(crate) fn message(&mut self, stream: &'static str, text: String) {
+        if self.storing && self.budget.admit(text.len()) {
+            let payload = serde_json::json!({
+                "run_id": self.run_id,
+                "stream": stream,
+                "text": text,
+            });
+            self.batch
+                .push((OUTPUT_EVENT.to_owned(), payload.to_string()));
+        } else {
+            self.dropped[usize::from(stream == "stderr")] += text.len() as u64;
+        }
+        if self.batch.len() >= BATCH_EVENTS {
+            self.flush();
+        }
+    }
+
+    /// Writes what is batched. Called whenever the event queue runs dry, which keeps the
+    /// first-output latency low.
+    pub(crate) fn flush(&mut self) {
+        if !self.storing || self.batch.is_empty() {
             return;
         }
-        if runtime
-            .block_on(store.append_events(std::mem::take(batch)))
+        let batch = std::mem::take(&mut self.batch);
+        if self
+            .runtime
+            .block_on(self.store.append_events(batch))
             .is_err()
         {
-            *storing = false;
+            self.storing = false;
         }
-    };
+    }
 
-    loop {
-        let start = carry.len();
-        buffer[..start].copy_from_slice(&carry);
-        carry.clear();
-        let read = match pipe.read(&mut buffer[start..]) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => read,
-        };
-        let filled = start + read;
-        let (text, tail) = decode(&buffer[..filled]);
-        carry = tail;
-        if !text.is_empty() {
-            if storing && budget.admit(text.len()) {
+    /// Flushes and records how much output was not stored.
+    pub(crate) fn finish(&mut self) {
+        self.flush();
+        for (stream, dropped) in ["stdout", "stderr"].into_iter().zip(self.dropped) {
+            if dropped > 0 {
                 let payload = serde_json::json!({
-                    "run_id": run_id,
+                    "run_id": self.run_id,
                     "stream": stream,
-                    "text": text,
+                    "dropped_bytes": dropped,
                 });
-                batch.push((OUTPUT_EVENT.to_owned(), payload.to_string()));
-            } else {
-                dropped += text.len() as u64;
+                self.batch
+                    .push((OUTPUT_TRUNCATED_EVENT.to_owned(), payload.to_string()));
             }
         }
-        // A full read suggests more data is waiting: batch it. A short read means the pipe is
-        // drained, so write now and keep the first-output latency low.
-        if batch.len() >= BATCH_EVENTS || filled < buffer.len() {
-            flush(&mut batch, &mut storing);
-        }
-    }
-
-    if !carry.is_empty() {
-        dropped += carry.len() as u64;
-    }
-    flush(&mut batch, &mut storing);
-    if dropped > 0 {
-        let payload = serde_json::json!({
-            "run_id": run_id,
-            "stream": stream,
-            "dropped_bytes": dropped,
-        });
-        batch.push((OUTPUT_TRUNCATED_EVENT.to_owned(), payload.to_string()));
-        storing = true;
-        flush(&mut batch, &mut storing);
+        self.storing = true;
+        self.flush();
     }
 }
 
 /// Splits `bytes` into storable text and an incomplete UTF-8 tail to prepend to the next read.
 /// Invalid bytes become U+FFFD, so one event can exceed `MAX_EVENT_BYTES` by at most 3x.
-fn decode(bytes: &[u8]) -> (String, Vec<u8>) {
+pub(crate) fn decode(bytes: &[u8]) -> (String, Vec<u8>) {
     match std::str::from_utf8(bytes) {
         Ok(text) => (text.to_owned(), Vec::new()),
         Err(error) if error.error_len().is_none() => {

@@ -6,6 +6,7 @@ mod job;
 mod logging;
 mod metrics;
 mod output;
+mod runtime;
 mod supervisor;
 
 use std::env;
