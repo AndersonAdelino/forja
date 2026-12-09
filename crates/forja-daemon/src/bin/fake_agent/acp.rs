@@ -3,8 +3,15 @@
 //!
 //! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, promptfail, big,
 //! toolsfail (message, tool call with a secret, tool update, then an error).
-//! Other modes: v2err (refuses protocolVersion 2), crash (exit 7 at initialize), tree
-//! (descendants, never answers).
+//! Other modes: v2err (refuses protocolVersion 2), crash (exit 7 at initialize, noisy
+//! stderr with credential-looking lines), inithang (never answers initialize), authfail
+//! (session/new fails like a missing login), tree (descendants, never answers).
+//! Failure modes of the prompt phase: hang (says "working", then ignores everything,
+//! `session/cancel` included), waitcancel (says "working", answers `cancelled` to
+//! `session/cancel`), chatty (a message every 200 ms, forever), crashprompt (exit 9 mid
+//! prompt), garbage (floods non-JSON lines), longline (one 1.1 MiB line).
+//! When the mode is `--cwd` (the daemon starts this binary as `opencode acp --cwd`), the
+//! environment variable FORJA_FAKE_ACP_MODE picks the mode.
 use std::io::{self, BufRead, Write};
 use std::process::{Command, ExitCode};
 use std::thread::sleep;
@@ -33,12 +40,11 @@ fn reply(id: &Value, result: Value) {
 }
 
 pub fn run(mode: &str) -> ExitCode {
-    // The daemon starts `acp --cwd <dir>`; tests pick the scenario through the environment.
     let from_env = std::env::var("FORJA_FAKE_ACP_MODE").ok();
-    let mode = from_env
-        .as_deref()
-        .filter(|_| mode == "--cwd")
-        .unwrap_or(mode);
+    let mode = match from_env.as_deref() {
+        Some(picked) if mode == "--cwd" => picked,
+        _ => mode,
+    };
     let mut model = String::new();
     let mut cwd = String::new();
     let mut input = io::stdin().lock();
@@ -56,7 +62,16 @@ pub fn run(mode: &str) -> ExitCode {
             Some("initialize") => {
                 println!("not json, must be ignored");
                 match mode {
-                    "crash" => return ExitCode::from(7),
+                    "crash" => {
+                        eprintln!("fatal: cannot reach the model server");
+                        eprintln!("API_KEY=sk-should-never-show");
+                        eprintln!("Authorization: Bearer abc123");
+                        eprintln!("hint: run opencode auth login");
+                        return ExitCode::from(7);
+                    }
+                    "inithang" => loop {
+                        sleep(Duration::from_secs(3600));
+                    },
                     "tree" => {
                         #[allow(clippy::zombie_processes)] // it lives until the job is killed
                         let _child = Command::new(std::env::current_exe().expect("own path"))
@@ -76,6 +91,10 @@ pub fn run(mode: &str) -> ExitCode {
                     ),
                 }
             }
+            Some("session/new") if mode == "authfail" => send(&json!({
+                "jsonrpc":"2.0","id":id,
+                "error":{"code":-32000,"message":"not logged in: run `opencode auth login`"}
+            })),
             Some("session/new") => {
                 cwd = params["cwd"].as_str().unwrap_or_default().to_owned();
                 // Like the real one: a big configOptions list.
@@ -172,6 +191,47 @@ fn prompting(
             return "refusal";
         }
         "cancelled" => return "cancelled",
+        "hang" => {
+            chunk("working");
+            loop {
+                sleep(Duration::from_secs(3600));
+            }
+        }
+        "waitcancel" => {
+            chunk("working");
+            let mut line = String::new();
+            while input.read_line(&mut line).unwrap_or(0) > 0 {
+                if line.contains("session/cancel") {
+                    return "cancelled";
+                }
+                line.clear();
+            }
+        }
+        "chatty" => loop {
+            chunk("tick");
+            sleep(Duration::from_millis(200));
+        },
+        "crashprompt" => {
+            chunk("working");
+            eprintln!("panic: the model process died");
+            eprintln!("secret = hunter2");
+            std::process::exit(9);
+        }
+        "garbage" => {
+            for n in 0..500 {
+                println!("this is not json {n}");
+            }
+            let _ = io::stdout().flush();
+            sleep(Duration::from_secs(3600));
+        }
+        "longline" => {
+            chunk("working");
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{}", "x".repeat(1_100_000));
+            let _ = out.flush();
+            drop(out);
+            sleep(Duration::from_secs(3600));
+        }
         "big" => chunk(&"x".repeat(100_000)),
         _ => {}
     }

@@ -28,27 +28,80 @@ use crate::runtime::{
 };
 
 pub(crate) const DEFAULT_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
-/// Longest accepted line from the agent; longer ones (never seen: updates reach 45 KB) are skipped.
+/// Longest accepted line from the agent (updates reach 45 KB); a longer one fails the run.
 const MAX_LINE_BYTES: usize = 1 << 20;
+/// Non-JSON lines tolerated per run (opencode may print the odd stray line); more fails it.
+const MAX_STRAY_LINES: usize = 50;
+/// Last bytes of the agent's stderr kept for the failure reason.
+const STDERR_TAIL_BYTES: usize = 4096;
+/// Stderr lines mentioning any of these (case-insensitive) never reach a reason.
+const SECRET_WORDS: [&str; 4] = ["key", "token", "secret", "authorization"];
 /// Longest text of one `Message` event; the rest of that chunk is dropped.
 // ponytail: truncates instead of splitting; the journal has its own per-run budget anyway.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_TOOL_BYTES: usize = 2048;
-/// Per handshake step. `session/prompt` has no limit here (hang policy is FOR-31).
-const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the process may outlive a finished session (stdin closed) before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
+/// Hang policy. Every wait for the agent ends within these, or the run fails and the tree dies.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// No ACP message at all for this long (`FORJA_AGENT_IDLE_SECS`).
+    pub(crate) idle: Duration,
+    /// Whole run, handshake included (`FORJA_AGENT_MAX_SECS`).
+    pub(crate) max: Duration,
+    /// One handshake step (`FORJA_AGENT_STEP_SECS`).
+    pub(crate) step: Duration,
+    /// After `session/cancel`, how long the agent gets before the tree is killed.
+    pub(crate) grace: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(120),
+            max: Duration::from_secs(30 * 60),
+            step: Duration::from_secs(60),
+            grace: Duration::from_secs(3),
+        }
+    }
+}
+
+impl Limits {
+    pub(crate) fn from_env() -> Self {
+        let default = Self::default();
+        let secs = |name: &str, fallback: Duration| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .filter(|secs| *secs > 0)
+                .map_or(fallback, Duration::from_secs)
+        };
+        Self {
+            idle: secs("FORJA_AGENT_IDLE_SECS", default.idle),
+            max: secs("FORJA_AGENT_MAX_SECS", default.max),
+            step: secs("FORJA_AGENT_STEP_SECS", default.step),
+            grace: default.grace,
+        }
+    }
+}
+
 pub(crate) struct AcpRuntime {
     pub(crate) model: String,
+    pub(crate) limits: Limits,
     /// Sent once the session is ready. `None` waits for [`Session::send_prompt`].
     pub(crate) prompt: Option<String>,
 }
 
 enum Input {
     Line(Value),
+    /// A dropped payload line: proof of life only.
+    Noise,
+    /// The output is not a usable ACP stream; the run fails with this reason.
+    Garbage(String),
     Eof,
     Prompt(String),
+    Cancel,
 }
 
 enum Outcome {
@@ -67,7 +120,7 @@ impl Runtime for AcpRuntime {
             .envs(spec.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(cwd) = &spec.cwd {
             command.current_dir(cwd);
         }
@@ -78,7 +131,9 @@ impl Runtime for AcpRuntime {
         let (mut child, job) = spawn_in_job(&mut command)?;
         let pid = child.id();
         let job = Arc::new(job);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        // Set once by `cancel`; also tells the waiter when the grace period started.
+        let cancel_at = Arc::new(Mutex::new(None::<Instant>));
+        let kill_now = Arc::new(AtomicBool::new(false));
         let (events, receiver) = sync_channel(EVENT_QUEUE);
         let (input, inputs) = sync_channel(EVENT_QUEUE);
 
@@ -91,6 +146,10 @@ impl Runtime for AcpRuntime {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("no stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("no stderr"))?;
         if let Some(prompt) = &self.prompt {
             let _ = input.try_send(Input::Prompt(prompt.clone()));
         }
@@ -100,7 +159,15 @@ impl Runtime for AcpRuntime {
                 .name("forja-acp-read".to_owned())
                 .spawn(move || read_lines(stdout, &input))?
         };
+        let tail = Arc::new(Mutex::new(Tail::default()));
+        let drain = {
+            let tail = tail.clone();
+            thread::Builder::new()
+                .name("forja-acp-err".to_owned())
+                .spawn(move || drain_stderr(stderr, &tail))?
+        };
         let driver = {
+            let now = Instant::now();
             let driver = Driver {
                 stdin,
                 inputs,
@@ -108,6 +175,11 @@ impl Runtime for AcpRuntime {
                 next_id: 0,
                 session_id: String::new(),
                 pending_prompt: None,
+                limits: self.limits,
+                started: now,
+                last: now,
+                cancelling: false,
+                kill_now: kill_now.clone(),
             };
             let (model, cwd) = (self.model.clone(), cwd.to_string_lossy().into_owned());
             thread::Builder::new()
@@ -115,27 +187,31 @@ impl Runtime for AcpRuntime {
                 .spawn(move || driver.drive(&model, &cwd))?
         };
         let waiter = {
-            let (job, cancelled) = (job.clone(), cancelled.clone());
+            let (job, cancel_at) = (job.clone(), cancel_at.clone());
+            let grace = self.limits.grace;
             thread::Builder::new()
                 .name("forja-acp-wait".to_owned())
                 .spawn(move || {
-                    let (status, forced) = wait_for_exit(&mut child, &job, &driver);
-                    let stopped = cancelled.load(Ordering::SeqCst);
+                    let (status, forced) =
+                        wait_for_exit(&mut child, &job, &driver, &cancel_at, &kill_now, grace);
+                    let stopped = cancel_at.lock().is_ok_and(|at| at.is_some());
                     let leftover = count_leftover(&job);
-                    // Also closes pipes inherited by descendants, so the reader finishes.
+                    // Also closes pipes inherited by descendants, so the readers finish.
                     job.terminate();
                     let _ = reader.join();
+                    let _ = drain.join();
                     let outcome = driver
                         .join()
                         .unwrap_or_else(|_| Outcome::Failed("the ACP driver panicked".to_owned()));
-                    let end = end_of(status, outcome, leftover, stopped, forced);
+                    let tail = tail.lock().map(|tail| tail.redacted()).unwrap_or_default();
+                    let end = end_of(status, outcome, leftover, stopped, forced, &tail);
                     let _ = events.send(Event::End(end));
                 })?
         };
         let session = AcpSession {
             pid,
             job,
-            cancelled,
+            cancel_at,
             input,
             waiter: Mutex::new(Some(waiter)),
         };
@@ -143,20 +219,35 @@ impl Runtime for AcpRuntime {
     }
 }
 
-/// Waits for the agent to exit. Once the driver is done (stdin closed) a process that does
-/// not leave within [`EXIT_GRACE`] is killed; the flag says that happened.
+/// Waits for the agent to exit. The tree is killed (the flag says so) when the driver gave
+/// up on the run, when the cancel grace ran out, or when a process outstays [`EXIT_GRACE`]
+/// after the driver finished (stdin closed).
 fn wait_for_exit(
     child: &mut std::process::Child,
     job: &Job,
     driver: &JoinHandle<Outcome>,
+    cancel_at: &Mutex<Option<Instant>>,
+    kill_now: &AtomicBool,
+    grace: Duration,
 ) -> (io::Result<ExitStatus>, bool) {
     let mut done_at: Option<Instant> = None;
+    let mut gave_up_at: Option<Instant> = None;
     let mut forced = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return (Ok(status), forced),
             Ok(None) => {}
             Err(error) => return (Err(error), forced),
+        }
+        let grace_over = cancel_at
+            .lock()
+            .is_ok_and(|at| at.is_some_and(|at| at.elapsed() > grace));
+        // A short moment first: an agent that is already exiting keeps its own exit status.
+        let given_up = kill_now.load(Ordering::SeqCst)
+            && gave_up_at.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(300);
+        if !forced && (grace_over || given_up) {
+            forced = true;
+            job.terminate();
         }
         if driver.is_finished()
             && !forced
@@ -175,6 +266,7 @@ fn end_of(
     leftover: usize,
     stopped: bool,
     forced: bool,
+    stderr: &str,
 ) -> End {
     let Ok(status) = status else {
         return End {
@@ -189,7 +281,9 @@ fn end_of(
     } else {
         match outcome {
             Outcome::Cancelled(note) => (EndReason::Cancelled, Some(note)),
-            Outcome::Failed(message) if status.success() => (EndReason::Failed, Some(message)),
+            Outcome::Failed(message) if status.success() || forced => {
+                (EndReason::Failed, Some(message))
+            }
             Outcome::Failed(message) => (
                 EndReason::Failed,
                 Some(format!("{message}; agent exited with {status}")),
@@ -209,6 +303,13 @@ fn end_of(
             ),
         }
     };
+    let detail = match (&reason, stderr.is_empty()) {
+        (EndReason::Failed, false) => Some(match detail {
+            Some(detail) => format!("{detail}; stderr: {stderr}"),
+            None => format!("stderr: {stderr}"),
+        }),
+        _ => detail,
+    };
     End {
         reason,
         exit_code,
@@ -216,12 +317,60 @@ fn end_of(
     }
 }
 
-/// Parses stdout lines into messages. Non-JSON lines, oversized lines and the huge
-/// `available_commands_update` / `config_option_update` payloads are dropped here.
+/// The last [`STDERR_TAIL_BYTES`] of the agent's stderr.
+#[derive(Default)]
+struct Tail {
+    bytes: Vec<u8>,
+    /// Older bytes were dropped, so the first line is probably cut.
+    cut: bool,
+}
+
+impl Tail {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+        if self.bytes.len() > STDERR_TAIL_BYTES {
+            self.bytes.drain(..self.bytes.len() - STDERR_TAIL_BYTES);
+            self.cut = true;
+        }
+    }
+
+    /// One line of text for a failure reason: lines that could carry a credential are dropped.
+    fn redacted(&self) -> String {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let mut lines = text.lines();
+        if self.cut {
+            lines.next();
+        }
+        lines
+            .map(str::trim)
+            .filter(|line| {
+                let lower = line.to_lowercase();
+                !line.is_empty() && !SECRET_WORDS.iter().any(|word| lower.contains(word))
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+fn drain_stderr(mut stderr: std::process::ChildStderr, tail: &Mutex<Tail>) {
+    let mut buffer = [0_u8; 1024];
+    while let Ok(read) = stderr.read(&mut buffer) {
+        if read == 0 {
+            break;
+        }
+        if let Ok(mut tail) = tail.lock() {
+            tail.push(&buffer[..read]);
+        }
+    }
+}
+
+/// Parses stdout lines into messages. Payload lines the driver never needs (the huge
+/// `available_commands_update` / `config_option_update`) are dropped here. An oversized line
+/// or a flood of non-JSON lines is not an ACP stream: it fails the run.
 fn read_lines(stdout: ChildStdout, input: &SyncSender<Input>) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
-    let mut skipping = false;
+    let mut strays = 0;
     loop {
         line.clear();
         let read = (&mut reader)
@@ -231,18 +380,32 @@ fn read_lines(stdout: ChildStdout, input: &SyncSender<Input>) {
         if read == 0 {
             break;
         }
-        let complete = line.last() == Some(&b'\n');
-        if skipping || (!complete && read > MAX_LINE_BYTES) {
-            skipping = !complete;
-            continue;
+        if line.last() != Some(&b'\n') && read > MAX_LINE_BYTES {
+            let _ = input.send(Input::Garbage(format!(
+                "the agent sent a line over {MAX_LINE_BYTES} bytes"
+            )));
+            return;
         }
-        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
-            continue;
+        let message = match serde_json::from_slice::<Value>(&line) {
+            Ok(value) if value.is_object() => {
+                if is_noise(&value) {
+                    Input::Noise
+                } else {
+                    Input::Line(value)
+                }
+            }
+            _ => {
+                strays += 1;
+                if strays > MAX_STRAY_LINES {
+                    let _ = input.send(Input::Garbage(format!(
+                        "the agent sent more than {MAX_STRAY_LINES} non-JSON lines"
+                    )));
+                    return;
+                }
+                continue;
+            }
         };
-        if is_noise(&value) {
-            continue;
-        }
-        if input.send(Input::Line(value)).is_err() {
+        if input.send(message).is_err() {
             return;
         }
     }
@@ -264,6 +427,14 @@ struct Driver {
     next_id: u64,
     session_id: String,
     pending_prompt: Option<String>,
+    limits: Limits,
+    started: Instant,
+    /// Last message from the agent (or the last request sent to it).
+    last: Instant,
+    /// A cancel was requested; `session/cancel` is sent once a session exists.
+    cancelling: bool,
+    /// Tells the waiter to kill the tree now: the run is over and nothing will clean up.
+    kill_now: Arc<AtomicBool>,
 }
 
 type Reply = Result<Value, Value>;
@@ -274,7 +445,11 @@ impl Driver {
         match self.session(model, cwd) {
             Ok(outcome) => outcome,
             Err(message) => {
-                let _ = self.events.send(Event::Error(message.clone()));
+                // The run is lost either way; do not wait for an agent that may be stuck.
+                self.kill_now.store(true, Ordering::SeqCst);
+                if !self.cancelling {
+                    let _ = self.events.send(Event::Error(message.clone()));
+                }
                 Outcome::Failed(message)
             }
         }
@@ -282,9 +457,9 @@ impl Driver {
 
     fn session(&mut self, model: &str, cwd: &str) -> Result<Outcome, String> {
         // Offer v2 (opencode 1.19 answers v1 anyway); fall back to v1 on an error.
-        let mut reply = self.request("initialize", init_params(2), Some(STEP_TIMEOUT))?;
+        let mut reply = self.call_raw("initialize", init_params(2))?;
         if reply.is_err() {
-            reply = self.request("initialize", init_params(1), Some(STEP_TIMEOUT))?;
+            reply = self.call_raw("initialize", init_params(1))?;
         }
         let version = reply.map_err(|e| failure("initialize", &e))?["protocolVersion"]
             .as_u64()
@@ -319,8 +494,24 @@ impl Driver {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.request(method, params, Some(STEP_TIMEOUT))?
+        self.call_raw(method, params)?
             .map_err(|e| failure(method, &e))
+    }
+
+    /// A handshake step: limited by the step timeout on top of the run-wide ones.
+    fn call_raw(&mut self, method: &str, params: Value) -> Result<Reply, String> {
+        let step = self.limits.step;
+        self.request(method, params, Some(step))
+    }
+
+    /// `session/cancel` is a notification; the prompt then answers `cancelled`.
+    fn on_cancel(&mut self) {
+        self.cancelling = true;
+        if !self.session_id.is_empty() {
+            let note = json!({"jsonrpc": "2.0", "method": "session/cancel",
+                              "params": {"sessionId": self.session_id}});
+            let _ = self.write(&note);
+        }
     }
 
     /// The prompt, or `None` when the session was dropped before one came.
@@ -334,6 +525,9 @@ impl Driver {
                 Ok(Input::Line(message)) => {
                     self.handle(&message, 0)?;
                 }
+                Ok(Input::Noise) => {}
+                Ok(Input::Garbage(message)) => return Err(message),
+                Ok(Input::Cancel) => return Ok(None),
                 Ok(Input::Eof) => return Err("the agent closed before a prompt arrived".into()),
                 Err(_) => return Ok(None),
             }
@@ -350,33 +544,60 @@ impl Driver {
         self.next_id += 1;
         let id = self.next_id;
         self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let deadline = limit.map(|limit| Instant::now() + limit);
+        self.last = Instant::now();
+        let step_deadline = limit.map(|limit| Instant::now() + limit);
         loop {
-            let input = match deadline {
-                None => self
-                    .inputs
-                    .recv()
-                    .map_err(|_| "session dropped".to_owned())?,
-                Some(deadline) => self
-                    .inputs
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|error| match error {
-                        RecvTimeoutError::Timeout => format!("timed out waiting for {method}"),
-                        RecvTimeoutError::Disconnected => "session dropped".to_owned(),
-                    })?,
+            let overall = self.started + self.limits.max;
+            let mut deadline = overall.min(self.last + self.limits.idle);
+            if let Some(step) = step_deadline {
+                deadline = deadline.min(step);
+            }
+            let input = match self
+                .inputs
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(input) => input,
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    return Err(if now >= overall {
+                        format!(
+                            "agent run timeout: still running after {} s",
+                            self.limits.max.as_secs()
+                        )
+                    } else if step_deadline.is_some_and(|step| now >= step) {
+                        format!("timed out waiting for {method}")
+                    } else {
+                        format!(
+                            "agent idle timeout: no message for {} s during {method}",
+                            self.limits.idle.as_secs()
+                        )
+                    });
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err("session dropped".to_owned()),
             };
+            self.last = Instant::now();
             match input {
                 Input::Line(message) => {
                     if let Some(reply) = self.handle(&message, id)? {
                         return Ok(reply);
                     }
                 }
+                Input::Noise => {}
+                Input::Garbage(message) => return Err(message),
                 Input::Prompt(prompt) => {
                     if method != "session/prompt" {
                         self.pending_prompt = Some(prompt);
                     }
                 }
-                Input::Eof => return Err("the agent closed the connection".to_owned()),
+                Input::Cancel => {
+                    self.on_cancel();
+                    if method != "session/prompt" {
+                        return Err("cancelled".to_owned());
+                    }
+                }
+                Input::Eof => {
+                    return Err(format!("the agent closed the connection during {method}"));
+                }
             }
         }
     }
@@ -492,7 +713,7 @@ fn cap(text: &str, max: usize) -> String {
 pub(crate) struct AcpSession {
     pid: u32,
     job: Arc<Job>,
-    cancelled: Arc<AtomicBool>,
+    cancel_at: Arc<Mutex<Option<Instant>>>,
     input: SyncSender<Input>,
     waiter: Mutex<Option<JoinHandle<()>>>,
 }
@@ -517,15 +738,16 @@ impl Session for AcpSession {
             })
     }
 
+    /// Graceful: `session/cancel`, then the tree dies when the grace period runs out. The
+    /// run ends Cancelled either way. Never blocks.
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        // ponytail: hard kill of the tree, same as every runtime; a graceful session/cancel
-        // can come with the timeout policy (FOR-31).
-        self.job.terminate();
+        if self.mark_cancelled() && self.input.try_send(Input::Cancel).is_err() {
+            self.job.terminate();
+        }
     }
 
     fn shutdown(&self) {
-        self.cancel();
+        self.hard_cancel();
         let waiter = self.waiter.lock().ok().and_then(|mut waiter| waiter.take());
         if let Some(waiter) = waiter {
             let _ = waiter.join();
@@ -533,9 +755,26 @@ impl Session for AcpSession {
     }
 }
 
+impl AcpSession {
+    /// Records the first cancel (the grace period runs from it); false for any later one.
+    fn mark_cancelled(&self) -> bool {
+        let Ok(mut at) = self.cancel_at.lock() else {
+            return true;
+        };
+        let first = at.is_none();
+        at.get_or_insert_with(Instant::now);
+        first
+    }
+
+    fn hard_cancel(&self) {
+        self.mark_cancelled();
+        self.job.terminate();
+    }
+}
+
 impl Drop for AcpSession {
     fn drop(&mut self) {
-        self.cancel();
+        self.hard_cancel();
     }
 }
 
@@ -610,6 +849,7 @@ mod tests {
     fn runtime(prompt: Option<&str>) -> AcpRuntime {
         AcpRuntime {
             model: "test/model".to_owned(),
+            limits: Limits::default(),
             prompt: prompt.map(str::to_owned),
         }
     }
@@ -744,6 +984,169 @@ mod tests {
         session.shutdown();
     }
 
+    fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    /// Runs `mode` to its end under `limits`; the tree must be gone afterwards.
+    fn run_limited(mode: &str, limits: Limits) -> End {
+        let runtime = AcpRuntime {
+            model: "test/model".to_owned(),
+            limits,
+            prompt: Some("x".to_owned()),
+        };
+        let (session, events) = runtime.start(spec(mode)).unwrap();
+        let seen = drain(&events);
+        session.shutdown();
+        assert!(session.process_ids().unwrap_or_default().is_empty());
+        end(&seen).clone()
+    }
+
+    fn failed_detail(mode: &str, limits: Limits) -> String {
+        let end = run_limited(mode, limits);
+        assert_eq!(end.reason, EndReason::Failed, "{end:?}");
+        end.detail.expect("a failure has a reason")
+    }
+
+    #[test]
+    fn an_idle_agent_fails_the_run_with_a_reason_and_dies() {
+        let limits = Limits {
+            idle: secs(1),
+            ..Limits::default()
+        };
+        let detail = failed_detail("hang", limits);
+        assert!(detail.contains("agent idle timeout"), "{detail}");
+    }
+
+    #[test]
+    fn a_chatty_agent_still_hits_the_overall_timeout() {
+        let limits = Limits {
+            idle: secs(30),
+            max: secs(1),
+            ..Limits::default()
+        };
+        let detail = failed_detail("chatty", limits);
+        assert!(detail.contains("agent run timeout"), "{detail}");
+    }
+
+    #[test]
+    fn a_silent_handshake_times_out() {
+        let limits = Limits {
+            step: secs(1),
+            ..Limits::default()
+        };
+        let detail = failed_detail("inithang", limits);
+        assert!(
+            detail.contains("timed out waiting for initialize"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn an_agent_that_exits_before_the_handshake_reports_exit_and_safe_stderr() {
+        let detail = failed_detail("crash", Limits::default());
+        assert!(
+            detail.contains("closed the connection during initialize"),
+            "{detail}"
+        );
+        assert!(detail.contains("exit code: 7"), "{detail}");
+        assert!(detail.contains("cannot reach the model server"), "{detail}");
+        assert!(detail.contains("opencode auth login"), "{detail}");
+        for secret in ["sk-should-never-show", "Bearer", "API_KEY"] {
+            assert!(!detail.contains(secret), "{detail}");
+        }
+    }
+
+    #[test]
+    fn an_agent_that_crashes_mid_prompt_fails_the_run() {
+        let detail = failed_detail("crashprompt", Limits::default());
+        assert!(detail.contains("during session/prompt"), "{detail}");
+        assert!(detail.contains("exit code: 9"), "{detail}");
+        assert!(detail.contains("the model process died"), "{detail}");
+        assert!(!detail.contains("hunter2"), "{detail}");
+    }
+
+    #[test]
+    fn protocol_garbage_fails_the_run_and_the_agent_is_killed() {
+        let detail = failed_detail("garbage", Limits::default());
+        assert!(detail.contains("non-JSON lines"), "{detail}");
+        let detail = failed_detail("longline", Limits::default());
+        assert!(detail.contains("a line over"), "{detail}");
+    }
+
+    #[test]
+    fn a_login_error_from_the_agent_is_the_reason() {
+        let detail = failed_detail("authfail", Limits::default());
+        assert!(
+            detail.contains("session/new failed: not logged in"),
+            "{detail}"
+        );
+    }
+
+    /// Starts a prompt that says "working", waits for that, then cancels.
+    fn cancel_after_working(mode: &str, limits: Limits) -> (End, Duration) {
+        let runtime = AcpRuntime {
+            model: "test/model".to_owned(),
+            limits,
+            prompt: Some("x".to_owned()),
+        };
+        let (session, events) = runtime.start(spec(mode)).unwrap();
+        loop {
+            match events.recv_timeout(secs(20)).expect("working") {
+                Event::Message { text, .. } if text == "working" => break,
+                Event::End(end) => panic!("ended early: {end:?}"),
+                _ => {}
+            }
+        }
+        let started = Instant::now();
+        session.cancel();
+        session.cancel(); // idempotent
+        let seen = drain(&events);
+        let took = started.elapsed();
+        session.shutdown();
+        assert!(session.process_ids().unwrap_or_default().is_empty());
+        (end(&seen).clone(), took)
+    }
+
+    #[test]
+    fn cancel_sends_session_cancel_and_a_cooperative_agent_ends_cancelled_fast() {
+        let limits = Limits {
+            grace: secs(15),
+            ..Limits::default()
+        };
+        let (end, took) = cancel_after_working("waitcancel", limits);
+        assert_eq!(end.reason, EndReason::Cancelled, "{end:?}");
+        assert!(took < secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn an_agent_that_ignores_cancel_is_killed_after_the_grace_period() {
+        let limits = Limits {
+            grace: secs(1),
+            ..Limits::default()
+        };
+        let (end, took) = cancel_after_working("hang", limits);
+        assert_eq!(end.reason, EndReason::Cancelled, "{end:?}");
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn the_stderr_tail_is_bounded_and_drops_credential_looking_lines() {
+        let mut tail = Tail::default();
+        tail.push(b"first line that gets cut off\n");
+        tail.push("filler\n".repeat(1000).as_bytes());
+        tail.push(
+            b"token: abc\nAuthorization: x\nmy SECRET\nGOOGLE_API_KEY=1\nfine one\nfine two\n",
+        );
+        assert!(tail.bytes.len() <= STDERR_TAIL_BYTES);
+        let text = tail.redacted();
+        assert!(text.ends_with("fine one | fine two"), "{text}");
+        for bad in ["abc", "Authorization", "SECRET", "API_KEY", "first line"] {
+            assert!(!text.contains(bad), "{text}");
+        }
+    }
+
     #[test]
     fn opencode_is_resolved_from_the_shim_directory_or_the_override() {
         let root = std::env::temp_dir().join(format!("forja-acp-resolve-{}", std::process::id()));
@@ -794,6 +1197,7 @@ mod tests {
         let started = Instant::now();
         let runtime = AcpRuntime {
             model: model_from_env(),
+            limits: Limits::default(),
             prompt: Some("Reply with exactly the word: ok".to_owned()),
         };
         let spec = StartSpec {
@@ -828,5 +1232,45 @@ mod tests {
             .output();
         assert_eq!(end(&seen).reason, EndReason::Completed, "{seen:?}");
         assert!(!reply.trim().is_empty());
+    }
+
+    /// Real opencode, one real call, cancelled mid-prompt. Run explicitly:
+    /// `cargo test -p forja-daemon real_opencode_cancel -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a logged-in opencode and makes one real LLM call"]
+    fn real_opencode_cancel_ends_cancelled_and_leaves_no_process() {
+        let repo = std::env::temp_dir().join(format!("forja-acp-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let runtime = AcpRuntime {
+            model: model_from_env(),
+            limits: Limits::default(),
+            prompt: Some("Count from 1 to 300, one number per line, nothing else.".to_owned()),
+        };
+        let spec = StartSpec {
+            executable: resolve_opencode().expect("opencode"),
+            args: vec!["acp".into(), "--cwd".into(), repo.clone().into_os_string()],
+            cwd: Some(repo.clone()),
+            env: Vec::new(),
+        };
+        let (session, events) = runtime.start(spec).unwrap();
+        loop {
+            match events
+                .recv_timeout(Duration::from_secs(120))
+                .expect("a message")
+            {
+                Event::Message { .. } => break,
+                Event::End(end) => panic!("ended before any output: {end:?}"),
+                _ => {}
+            }
+        }
+        let started = Instant::now();
+        session.cancel();
+        let seen = drain(&events);
+        eprintln!("real cancel took {:?}: {:?}", started.elapsed(), end(&seen));
+        session.shutdown();
+        let left = session.process_ids().unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&repo);
+        assert_eq!(end(&seen).reason, EndReason::Cancelled);
+        assert!(left.is_empty(), "{left:?}");
     }
 }
