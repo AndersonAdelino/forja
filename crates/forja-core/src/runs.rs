@@ -10,8 +10,8 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-use crate::sanitize_log_message;
-use crate::storage::{sql_error, sqlite_u64, unix_timestamp};
+use crate::storage::{row_to_event, sql_error, sqlite_u64, unix_timestamp};
+use crate::{Event, sanitize_log_message};
 
 pub const MAX_LIST_RUNS: usize = 50;
 pub const RECOVERED_REASON: &str = "daemon exited before recording the outcome; not retried";
@@ -270,6 +270,36 @@ pub(crate) fn list(connection: &Connection, limit: usize) -> io::Result<Vec<Run>
         .map_err(sql_error)?;
     let rows = statement
         .query_map(params![limit as i64], row_to_run)
+        .map_err(sql_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
+}
+
+// ponytail: scans the journal after the cursor; add a run_id column and index if it grows large.
+pub(crate) fn output(
+    connection: &Connection,
+    id: u64,
+    after: u64,
+    limit: usize,
+) -> io::Result<Vec<Event>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT seq, event_type, payload_json, created_at FROM events
+             WHERE seq > ?1 AND event_type IN (?2, ?3)
+                 AND json_extract(payload_json, '$.run_id') = ?4
+             ORDER BY seq LIMIT ?5",
+        )
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map(
+            params![
+                to_sql(after)?,
+                OUTPUT_EVENT,
+                OUTPUT_TRUNCATED_EVENT,
+                to_sql(id)?,
+                limit as i64
+            ],
+            row_to_event,
+        )
         .map_err(sql_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
 }

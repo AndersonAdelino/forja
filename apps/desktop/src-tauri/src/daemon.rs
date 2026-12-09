@@ -87,6 +87,27 @@ impl DaemonManager {
         })
     }
 
+    /// Sends one command to an already running daemon. It never starts one: this is what the
+    /// UI polls, and polling must not revive a daemon the installer or the user just stopped.
+    pub(crate) async fn request(
+        &mut self,
+        paths: &AppPaths,
+        command: IpcCommand,
+    ) -> Result<ResponseBody, String> {
+        let client = match &mut self.client {
+            Some(client) => client,
+            None => self.client.insert(
+                IpcClient::connect(paths)
+                    .await
+                    .map_err(|error| public_error("daemon is not reachable", &error))?,
+            ),
+        };
+        client.call(command).await.map_err(|error| {
+            self.client = None;
+            sanitize_log_message(&error.to_string())
+        })
+    }
+
     async fn ensure_ready(&mut self, paths: &AppPaths) -> Result<String, String> {
         if let Some(client) = &mut self.client {
             match client.call(IpcCommand::Ping).await {
@@ -201,6 +222,7 @@ fn public_error(context: &str, error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use forja_core::{AppPaths, DaemonStatus, Event};
@@ -283,6 +305,17 @@ mod tests {
         assert!(error.contains("could not start forjad"), "{error}");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn polling_never_starts_a_daemon() {
+        let directory = TestDirectory::new();
+        let paths = AppPaths::at(directory.path());
+        AuthToken::load_or_create(&paths).unwrap();
+        let mut manager = DaemonManager::new();
+        manager.daemon_path_override = Some(directory.path().join("missing-forjad.exe"));
+        let error = manager.request(&paths, Command::Ping).await.unwrap_err();
+        assert!(error.starts_with("daemon is not reachable"), "{error}");
+    }
+
     struct TestDirectory(PathBuf);
 
     impl TestDirectory {
@@ -291,9 +324,12 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
+            // The clock alone can repeat between parallel tests, which would share a pipe.
+            static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "forja-desktop-test-{}-{unique}",
-                std::process::id()
+                "forja-desktop-test-{}-{unique}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             Self(path)
         }

@@ -14,6 +14,7 @@ pub enum Command {
     GetRun { id: u64 },
     ListRuns { limit: u32 },
     CancelRun { id: u64 },
+    RunOutput { id: u64, after: u64, limit: u32 },
     Shutdown,
 }
 
