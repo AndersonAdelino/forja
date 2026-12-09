@@ -210,6 +210,18 @@ fn prompting(
                 }
             }
         }
+        // What the UI smoke drives: a message, a tool call that asks, then the outcome.
+        "demo" => {
+            chunk("starting work\n");
+            update(
+                json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"Write hello.txt","status":"pending","rawInput":{"path":"hello.txt"}}),
+            );
+            let picked = ask(input, "edit", Some(&format!("{cwd}\\hello.txt")));
+            update(
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","rawOutput":{"ok":true}}),
+            );
+            chunk(&format!("perm={picked}\n"));
+        }
         "tools" => {
             update(
                 json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}),

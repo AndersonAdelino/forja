@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn version_tracks_the_workspace_package() {
-        assert_eq!(VERSION, "0.0.3");
+        assert_eq!(VERSION, "0.0.4");
     }
 
     #[test]

@@ -1,5 +1,7 @@
 // Drives the release desktop window over WebView2's local debugging port: start, stream, cancel,
-// failure, truncation, daemon stop (must stay stopped) and reconnect. Opens one window.
+// failure, truncation, an OpenCode-runtime run against the FAKE ACP server (message, tool call, a
+// pending permission that is denied, run finishes; no real LLM or login), daemon stop (must stay
+// stopped) and reconnect. Opens one window briefly. Honors CARGO_TARGET_DIR for the release dir.
 // Usage: node scripts/smoke-runs.mjs [--axe <axe.min.js>] [--screenshot <file.png>]
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -11,13 +13,16 @@ const option = (name) => {
   const index = process.argv.indexOf(name);
   return index < 0 ? null : process.argv[index + 1];
 };
-const release = resolve(import.meta.dirname, "..", "target", "release");
+const release = join(process.env.CARGO_TARGET_DIR ?? resolve(import.meta.dirname, "..", "target"), "release");
 const data = mkdtempSync(join(tmpdir(), "forja-runs-smoke-"));
 const port = 9333;
 const env = {
   ...process.env,
   FORJA_DATA_DIR: data,
   FORJA_DAEMON_PATH: join(release, "forjad.exe"),
+  FORJA_OPENCODE_PATH: join(release, "fake-agent.exe"),
+  FORJA_FAKE_ACP_MODE: "demo",
+  FORJA_PERMISSION_TIMEOUT_SECS: "90",
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
   WEBVIEW2_USER_DATA_FOLDER: join(data, "webview"),
 };
@@ -98,6 +103,20 @@ try {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
       input.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
+  const typeArea = (selector, value) =>
+    evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(selector)});
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+  // Runs axe-core on whatever is on screen now (the file is loaded once per page).
+  const axe = async () => {
+    if (!option("--axe")) return null;
+    await evaluate(readFileSync(option("--axe"), "utf8"));
+    return evaluate(`axe.run(document).then((r) => r.violations.map((v) => ({
+      id: v.id, impact: v.impact, nodes: v.nodes.map((n) => n.target.join(" ")).slice(0, 5) })))`);
+  };
+  const startDisabled = () => evaluate(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Start").disabled`);
   dump = () => evaluate(`location.href + " " + document.readyState + " " + document.documentElement?.outerHTML.slice(0, 2500)`);
   const checks = [];
   const passed = (name) => checks.push(name);
@@ -141,6 +160,38 @@ try {
   await shows(".run-meta", "forja/run-");
   await shows(".run-meta", basename(repo));
   passed("project added, run shows branch and worktree");
+
+  // OpenCode runtime against the fake ACP server: prompt rules, mode warning, pending permission.
+  await choose("#runtime", "OpenCode (real agent)");
+  assert.equal(await evaluate(`document.querySelector("#model").value`), "opencode-go/deepseek-v4.1-flash");
+  assert(await startDisabled(), "Start must wait for a prompt");
+  await shows("#prompt-hint", "Write a prompt");
+  await typeArea("#prompt", "x".repeat(65_537));
+  await shows("#prompt-hint", "the limit is 65536 bytes");
+  assert(await startDisabled(), "an oversized prompt must not start");
+  await choose("#permission-mode", "Full access (allow everything)");
+  await shows("#mode-help", "Warning: full access");
+  await choose("#permission-mode", "Supervised (ask for every request)");
+  await typeArea("#prompt", "create a file hello.txt containing hi");
+  await click("Start");
+  await shows(".permissions", "Waiting for you");
+  await shows(".permission-info", "hello.txt");
+  await shows(".permission-info", "kind: edit");
+  const seconds = Number(/in (\d+) s/.exec(await text(".permission-timer"))?.[1]);
+  assert(seconds > 0 && seconds <= 90, `countdown ${seconds}`);
+  await shows(".log", "starting work");
+  await shows(".log", "[tool] Write hello.txt");
+  assert.match(await text('[role="alert"].sr-only'), /waiting for you/);
+  assert(await evaluate(`[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Cancel" && !b.disabled)`), "Cancel stays available");
+  // Agent form and the permission panel are visible now: audit this state too.
+  const agentViolations = await axe();
+  await click("Deny");
+  await shows(".run-summary", "Succeeded");
+  await shows(".log", "perm=reject");
+  await shows(".log", "[permission denied]");
+  assert.equal(await evaluate(`document.querySelector(".permissions") === null`), true);
+  passed("opencode runtime (fake ACP): message, tool call, pending permission, deny, run finishes");
+  await choose("#runtime", "Test agent (fake)");
   await click("Remove");
   await shows(".project-confirm", "Files on disk are not deleted");
   await click("Remove");
@@ -157,12 +208,7 @@ try {
     await shows(".run-summary", "Cancelled");
   }
 
-  let violations = null;
-  if (option("--axe")) {
-    await evaluate(readFileSync(option("--axe"), "utf8"));
-    violations = await evaluate(`axe.run(document).then((r) => r.violations.map((v) => ({
-      id: v.id, impact: v.impact, nodes: v.nodes.map((n) => n.target.join(" ")).slice(0, 5) })))`);
-  }
+  const violations = option("--axe") ? [...agentViolations, ...(await axe())] : null;
 
   assert.equal(forjad("stop").status, 0);
   await shows(".connection-label", "Offline");

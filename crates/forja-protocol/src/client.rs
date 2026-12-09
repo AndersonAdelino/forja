@@ -15,6 +15,10 @@ use crate::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// A cancel answers only after the run's end is recorded and its worktree is removed: an ACP
+/// agent that ignores `session/cancel` is killed after a 3 s grace, then git cleans up. On a
+/// loaded machine that could exceed `IO_TIMEOUT`, so the caller saw a failure for a cancel that worked.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -79,10 +83,14 @@ impl IpcClient {
 
     pub async fn request(&mut self, request: Request) -> io::Result<Response> {
         let expected_id = request.request_id.clone();
+        let response_timeout = match request.command {
+            Command::CancelRun { .. } => CANCEL_TIMEOUT,
+            _ => IO_TIMEOUT,
+        };
         timeout(IO_TIMEOUT, write_frame(&mut self.stream, &request))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request timed out"))??;
-        let response: Response = timeout(IO_TIMEOUT, read_frame(&mut self.stream))
+        let response: Response = timeout(response_timeout, read_frame(&mut self.stream))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC response timed out"))??;
         if response.protocol_version != PROTOCOL_VERSION || response.request_id != expected_id {
