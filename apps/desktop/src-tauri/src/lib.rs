@@ -1,7 +1,9 @@
 mod daemon;
 
 use daemon::{DaemonManager, DiagnosticsSnapshot};
-use forja_core::{AppPaths, Event, Project, Run, Scenario, sanitize_log_message};
+use forja_core::{
+    AppPaths, Employee, Event, MemoryNote, Project, Run, Scenario, WorkItem, sanitize_log_message,
+};
 use forja_protocol::{Command, PendingPermission, ResponseBody};
 use tauri::State;
 use tokio::sync::Mutex;
@@ -11,6 +13,8 @@ struct SharedDaemon(Mutex<DaemonManager>);
 const RUN_LIST_LIMIT: u32 = 10;
 const OUTPUT_PAGE: u32 = 100;
 const PROJECT_LIST_LIMIT: u32 = 100;
+const EMPLOYEE_LIST_LIMIT: u32 = 100;
+const WORK_ITEM_LIST_LIMIT: u32 = 50;
 
 fn data_paths() -> Result<AppPaths, String> {
     AppPaths::discover().map_err(|error| {
@@ -123,6 +127,169 @@ fn expect_project(body: ResponseBody) -> Result<Project, String> {
     }
 }
 
+#[tauri::command]
+async fn hire_employee(
+    state: State<'_, SharedDaemon>,
+    project_id: u64,
+    name: String,
+    role_id: String,
+    role_version: u32,
+) -> Result<Employee, String> {
+    let command = Command::HireEmployee {
+        project_id,
+        name,
+        role_id,
+        role_version,
+    };
+    expect_employee(request(state, command).await?)
+}
+
+#[tauri::command]
+async fn list_employees(
+    state: State<'_, SharedDaemon>,
+    project_id: u64,
+) -> Result<Vec<Employee>, String> {
+    let command = Command::ListEmployees {
+        project_id,
+        limit: EMPLOYEE_LIST_LIMIT,
+    };
+    match request(state, command).await? {
+        ResponseBody::Employees { employees } => Ok(employees),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn remove_employee(state: State<'_, SharedDaemon>, id: u64) -> Result<Employee, String> {
+    expect_employee(request(state, Command::RemoveEmployee { id }).await?)
+}
+
+fn expect_employee(body: ResponseBody) -> Result<Employee, String> {
+    match body {
+        ResponseBody::Employee(employee) => Ok(employee),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn create_work_item(
+    state: State<'_, SharedDaemon>,
+    employee_id: u64,
+    title: String,
+    description: String,
+) -> Result<WorkItem, String> {
+    let command = Command::CreateWorkItem {
+        employee_id,
+        title,
+        description,
+    };
+    expect_work_item(request(state, command).await?)
+}
+
+/// One work item with its description (`list_work_items` leaves it out).
+#[tauri::command]
+async fn get_work_item(state: State<'_, SharedDaemon>, id: u64) -> Result<WorkItem, String> {
+    expect_work_item(request(state, Command::GetWorkItem { id }).await?)
+}
+
+#[tauri::command]
+async fn list_work_items(
+    state: State<'_, SharedDaemon>,
+    project_id: u64,
+    employee_id: Option<u64>,
+) -> Result<Vec<WorkItem>, String> {
+    let command = Command::ListWorkItems {
+        project_id,
+        employee_id,
+        limit: WORK_ITEM_LIST_LIMIT,
+    };
+    match request(state, command).await? {
+        ResponseBody::WorkItems { work_items } => Ok(work_items),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn start_work_item(
+    state: State<'_, SharedDaemon>,
+    id: u64,
+    permission_mode: Option<String>,
+) -> Result<Run, String> {
+    let command = Command::StartWorkItem {
+        id,
+        permission_mode,
+    };
+    expect_run(request(state, command).await?)
+}
+
+#[tauri::command]
+async fn accept_work_item(state: State<'_, SharedDaemon>, id: u64) -> Result<WorkItem, String> {
+    expect_work_item(request(state, Command::AcceptWorkItem { id }).await?)
+}
+
+#[tauri::command]
+async fn reject_work_item(state: State<'_, SharedDaemon>, id: u64) -> Result<WorkItem, String> {
+    expect_work_item(request(state, Command::RejectWorkItem { id }).await?)
+}
+
+/// The daemon refuses while the item runs; runs and result branches stay.
+#[tauri::command]
+async fn delete_work_item(state: State<'_, SharedDaemon>, id: u64) -> Result<WorkItem, String> {
+    expect_work_item(request(state, Command::DeleteWorkItem { id }).await?)
+}
+
+fn expect_work_item(body: ResponseBody) -> Result<WorkItem, String> {
+    match body {
+        ResponseBody::WorkItem(item) => Ok(item),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn add_memory_note(
+    state: State<'_, SharedDaemon>,
+    employee_id: u64,
+    content: String,
+) -> Result<MemoryNote, String> {
+    let command = Command::AddMemoryNote {
+        employee_id,
+        content,
+    };
+    expect_note(request(state, command).await?)
+}
+
+#[tauri::command]
+async fn edit_memory_note(
+    state: State<'_, SharedDaemon>,
+    id: u64,
+    content: String,
+) -> Result<MemoryNote, String> {
+    expect_note(request(state, Command::EditMemoryNote { id, content }).await?)
+}
+
+#[tauri::command]
+async fn delete_memory_note(state: State<'_, SharedDaemon>, id: u64) -> Result<MemoryNote, String> {
+    expect_note(request(state, Command::DeleteMemoryNote { id }).await?)
+}
+
+#[tauri::command]
+async fn list_memory_notes(
+    state: State<'_, SharedDaemon>,
+    employee_id: u64,
+) -> Result<Vec<MemoryNote>, String> {
+    match request(state, Command::ListMemoryNotes { employee_id }).await? {
+        ResponseBody::MemoryNotes { notes } => Ok(notes),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+fn expect_note(body: ResponseBody) -> Result<MemoryNote, String> {
+    match body {
+        ResponseBody::MemoryNote(note) => Ok(note),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
 /// Permission requests of an active run that wait for the human .
 #[tauri::command]
 async fn list_pending_permissions(
@@ -161,6 +328,18 @@ async fn cancel_run(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, Stri
     expect_run(request(state, Command::CancelRun { id }).await?)
 }
 
+/// One run with its list of changed files (`list_runs` leaves it out).
+#[tauri::command]
+async fn get_run(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, String> {
+    expect_run(request(state, Command::GetRun { id }).await?)
+}
+
+/// Deletes only the branch the run kept; the daemon enforces that.
+#[tauri::command]
+async fn discard_result(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, String> {
+    expect_run(request(state, Command::DiscardResult { id }).await?)
+}
+
 fn expect_run(body: ResponseBody) -> Result<Run, String> {
     match body {
         ResponseBody::Run(run) => Ok(run),
@@ -181,11 +360,27 @@ pub fn run() {
             start_run,
             opencode_model,
             cancel_run,
+            get_run,
+            discard_result,
             list_pending_permissions,
             answer_permission,
             add_project,
             list_projects,
-            remove_project
+            remove_project,
+            hire_employee,
+            list_employees,
+            remove_employee,
+            create_work_item,
+            get_work_item,
+            list_work_items,
+            start_work_item,
+            accept_work_item,
+            reject_work_item,
+            delete_work_item,
+            add_memory_note,
+            edit_memory_note,
+            delete_memory_note,
+            list_memory_notes
         ])
         .run(tauri::generate_context!())
         .expect("error while running Forja desktop");

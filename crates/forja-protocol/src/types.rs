@@ -1,4 +1,4 @@
-use forja_core::{Event, Project, Run, Scenario};
+use forja_core::{Employee, Event, MemoryNote, Project, Run, Scenario, WorkItem};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -41,6 +41,10 @@ pub enum Command {
     CancelRun {
         id: u64,
     },
+    /// Deletes the branch `forja/run-<id>` kept by a finished run. Answers with the run.
+    DiscardResult {
+        id: u64,
+    },
     RunOutput {
         id: u64,
         after: u64,
@@ -55,6 +59,74 @@ pub enum Command {
     },
     RemoveProject {
         id: u64,
+    },
+    /// Gives a project a new employee with a built-in role at an exact version.
+    HireEmployee {
+        project_id: u64,
+        name: String,
+        role_id: String,
+        role_version: u32,
+    },
+    ListEmployees {
+        project_id: u64,
+        limit: u32,
+    },
+    RemoveEmployee {
+        id: u64,
+    },
+    /// Assigns a new task to an employee.
+    CreateWorkItem {
+        employee_id: u64,
+        title: String,
+        #[serde(default)]
+        description: String,
+    },
+    /// One work item with its description.
+    GetWorkItem {
+        id: u64,
+    },
+    /// Work items of a project, optionally of one employee. Newest first, without descriptions.
+    ListWorkItems {
+        project_id: u64,
+        #[serde(default)]
+        employee_id: Option<u64>,
+        limit: u32,
+    },
+    /// Runs an open, reviewed or rejected item with the opencode runtime. Answers with the run.
+    /// The role limits `permission_mode`; absent means the role's default.
+    StartWorkItem {
+        id: u64,
+        #[serde(default)]
+        permission_mode: Option<String>,
+    },
+    /// The human's verdict on an item in review. Never merges, pushes or deletes anything.
+    AcceptWorkItem {
+        id: u64,
+    },
+    RejectWorkItem {
+        id: u64,
+    },
+    /// Deletes only the item record: runs, journal and result branches stay. Refused while it
+    /// runs. Answers with the deleted item.
+    DeleteWorkItem {
+        id: u64,
+    },
+    /// Curated memory of an employee, written only by the human. Refused when the content
+    /// looks like it holds a credential.
+    AddMemoryNote {
+        employee_id: u64,
+        content: String,
+    },
+    EditMemoryNote {
+        id: u64,
+        content: String,
+    },
+    DeleteMemoryNote {
+        id: u64,
+    },
+    /// All notes of an employee (bounded), oldest first.
+    ListMemoryNotes {
+        employee_id: u64,
     },
     /// Permission requests of the active run that wait for a human answer.
     ListPendingPermissions {
@@ -187,6 +259,18 @@ pub enum ResponseBody {
     Projects {
         projects: Vec<Project>,
     },
+    Employee(Employee),
+    Employees {
+        employees: Vec<Employee>,
+    },
+    WorkItem(WorkItem),
+    WorkItems {
+        work_items: Vec<WorkItem>,
+    },
+    MemoryNote(MemoryNote),
+    MemoryNotes {
+        notes: Vec<MemoryNote>,
+    },
     Permissions {
         run_id: u64,
         permissions: Vec<PendingPermission>,
@@ -264,7 +348,8 @@ pub(crate) enum HandshakeResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientHello, Command, ErrorCode, Request};
+    use super::{ClientHello, Command, ErrorCode, Request, ResponseBody};
+    use forja_core::Employee;
 
     #[test]
     fn request_ids_and_versions_are_validated() {
@@ -308,6 +393,59 @@ mod tests {
         // `once` has no default: an ambiguous answer is refused, not guessed.
         let missing = r#"{"answer_permission":{"run_id":3,"request_id":"p1","allow":true}}"#;
         assert!(serde_json::from_str::<Command>(missing).is_err());
+    }
+
+    #[test]
+    fn employee_messages_are_additive_to_protocol_v1() {
+        // Messages an older client sends keep their meaning.
+        let old = r#"{"remove_project":{"id":2}}"#;
+        assert_eq!(
+            serde_json::from_str::<Command>(old).unwrap(),
+            Command::RemoveProject { id: 2 }
+        );
+
+        let hire = r#"{"hire_employee":{"project_id":1,"name":"Ada","role_id":"full-stack","role_version":1}}"#;
+        let command = serde_json::from_str::<Command>(hire).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), hire);
+        // The role version is explicit: there is no "latest".
+        let unversioned =
+            r#"{"hire_employee":{"project_id":1,"name":"Ada","role_id":"full-stack"}}"#;
+        assert!(serde_json::from_str::<Command>(unversioned).is_err());
+
+        let body = ResponseBody::Employee(Employee {
+            id: 3,
+            project_id: 1,
+            name: "Ada".to_owned(),
+            role_id: "full-stack".to_owned(),
+            role_version: 1,
+            created_at: 9,
+        });
+        let json = serde_json::to_string(&body).unwrap();
+        assert!(json.starts_with(r#"{"kind":"employee","id":3,"#), "{json}");
+        assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
+    }
+
+    #[test]
+    fn work_item_messages_are_additive_to_protocol_v1() {
+        // A run record from before work items still parses.
+        let old = r#"{"kind":"run","id":1,"state":"failed","scenario":{"name":"hang"},"pid":null,"exit_code":null,"reason":null,"created_at":1,"updated_at":1}"#;
+        match serde_json::from_str::<ResponseBody>(old).unwrap() {
+            ResponseBody::Run(run) => assert_eq!(run.work_item_id, None),
+            other => panic!("unexpected body: {other:?}"),
+        }
+        let start = r#"{"start_work_item":{"id":4}}"#;
+        assert_eq!(
+            serde_json::from_str::<Command>(start).unwrap(),
+            Command::StartWorkItem {
+                id: 4,
+                permission_mode: None
+            }
+        );
+        let list = r#"{"list_work_items":{"project_id":1,"limit":5}}"#;
+        assert!(serde_json::from_str::<Command>(list).is_ok());
+        let note = r#"{"add_memory_note":{"employee_id":1,"content":"x"}}"#;
+        let command = serde_json::from_str::<Command>(note).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), note);
     }
 
     #[test]

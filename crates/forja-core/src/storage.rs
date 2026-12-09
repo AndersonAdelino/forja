@@ -10,10 +10,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{AppPaths, Project, Run, RunState, RunUpdate, Scenario, projects, runs};
+use crate::{
+    AppPaths, Employee, MemoryNote, Project, Run, RunResult, RunState, RunUpdate, Scenario,
+    WorkItem, employees, memory, projects, runs, work_items,
+};
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 8;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -214,7 +217,86 @@ impl StoreHandle {
 
     /// Records a new `starting` run; fails with `AlreadyExists` while another run is active.
     pub async fn start_run(&self, scenario: Scenario) -> io::Result<Run> {
-        self.with(move |connection| runs::start(connection, &scenario))
+        self.with(move |connection| runs::start(connection, &scenario, None))
+            .await
+    }
+
+    /// Like [`Self::start_run`] for a work item, which moves to `running` with it.
+    /// `AlreadyExists` when the item cannot start.
+    pub async fn start_work_item_run(&self, scenario: Scenario, item: u64) -> io::Result<Run> {
+        self.with(move |connection| runs::start(connection, &scenario, Some(item)))
+            .await
+    }
+
+    pub async fn create_work_item(
+        &self,
+        employee_id: u64,
+        title: String,
+        description: String,
+    ) -> io::Result<WorkItem> {
+        self.with(move |connection| {
+            work_items::create(connection, employee_id, &title, &description)
+        })
+        .await
+    }
+
+    /// `NotFound` for an unknown id.
+    pub async fn get_work_item(&self, id: u64) -> io::Result<WorkItem> {
+        self.with(move |connection| work_items::get(connection, id))
+            .await
+    }
+
+    /// Newest first, without descriptions.
+    pub async fn list_work_items(
+        &self,
+        project_id: u64,
+        employee_id: Option<u64>,
+        limit: usize,
+    ) -> io::Result<Vec<WorkItem>> {
+        self.with(move |connection| work_items::list(connection, project_id, employee_id, limit))
+            .await
+    }
+
+    /// The human accepts or rejects an item in review. Nothing else changes.
+    pub async fn decide_work_item(&self, id: u64, accept: bool) -> io::Result<WorkItem> {
+        self.with(move |connection| work_items::decide(connection, id, accept))
+            .await
+    }
+
+    /// `AlreadyExists` while the item runs. Runs, journal and result branches stay.
+    pub async fn delete_work_item(&self, id: u64) -> io::Result<WorkItem> {
+        self.with(move |connection| work_items::delete(connection, id))
+            .await
+    }
+
+    pub async fn add_memory_note(
+        &self,
+        employee_id: u64,
+        content: String,
+    ) -> io::Result<MemoryNote> {
+        self.with(move |connection| memory::add(connection, employee_id, &content))
+            .await
+    }
+
+    pub async fn edit_memory_note(&self, id: u64, content: String) -> io::Result<MemoryNote> {
+        self.with(move |connection| memory::edit(connection, id, &content))
+            .await
+    }
+
+    pub async fn delete_memory_note(&self, id: u64) -> io::Result<MemoryNote> {
+        self.with(move |connection| memory::delete(connection, id))
+            .await
+    }
+
+    /// Oldest first. `NotFound` for an unknown employee.
+    pub async fn list_memory_notes(&self, employee_id: u64) -> io::Result<Vec<MemoryNote>> {
+        self.with(move |connection| memory::list(connection, employee_id))
+            .await
+    }
+
+    /// `NotFound` for an unknown id.
+    pub async fn get_employee(&self, id: u64) -> io::Result<Employee> {
+        self.with(move |connection| employees::get(connection, id))
             .await
     }
 
@@ -225,11 +307,25 @@ impl StoreHandle {
         project_id: u64,
         branch: String,
         worktree_path: String,
+        base_commit: String,
     ) -> io::Result<()> {
         self.with(move |connection| {
-            runs::set_worktree(connection, id, project_id, &branch, &worktree_path)
+            runs::set_worktree(
+                connection,
+                id,
+                project_id,
+                &branch,
+                &worktree_path,
+                &base_commit,
+            )
         })
         .await
+    }
+
+    /// Records what happened to a run's work.
+    pub async fn set_run_result(&self, id: u64, result: RunResult) -> io::Result<()> {
+        self.with(move |connection| runs::set_result(connection, id, &result))
+            .await
     }
 
     pub async fn recover_runs(&self) -> io::Result<Option<Run>> {
@@ -275,9 +371,37 @@ impl StoreHandle {
             .await
     }
 
-    /// Forgets the project. Files on disk are never touched.
+    /// Forgets the project. Files on disk are never touched. `AlreadyExists` while it has
+    /// employees.
     pub async fn remove_project(&self, id: u64) -> io::Result<Project> {
         self.with(move |connection| projects::remove(connection, id))
+            .await
+    }
+
+    /// `NotFound` for an unknown project, `AlreadyExists` for a name taken in it,
+    /// `InvalidInput` for a bad name or unknown role.
+    pub async fn hire_employee(
+        &self,
+        project_id: u64,
+        name: String,
+        role_id: String,
+        role_version: u32,
+    ) -> io::Result<Employee> {
+        self.with(move |connection| {
+            employees::hire(connection, project_id, &name, &role_id, role_version)
+        })
+        .await
+    }
+
+    /// Newest first. `NotFound` for an unknown project.
+    pub async fn list_employees(&self, project_id: u64, limit: usize) -> io::Result<Vec<Employee>> {
+        self.with(move |connection| employees::list(connection, project_id, limit))
+            .await
+    }
+
+    /// `NotFound` for an unknown id.
+    pub async fn remove_employee(&self, id: u64) -> io::Result<Employee> {
+        self.with(move |connection| employees::remove(connection, id))
             .await
     }
 
@@ -422,6 +546,31 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
                  ALTER TABLE runs ADD COLUMN branch TEXT;
                  ALTER TABLE runs ADD COLUMN worktree_path TEXT;",
             )
+            .map_err(sql_error)?;
+    }
+    if current < 5 {
+        // Additive: older runs keep NULLs (unknown base, no recorded result).
+        transaction
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN base_commit TEXT;
+                 ALTER TABLE runs ADD COLUMN result_json TEXT;",
+            )
+            .map_err(sql_error)?;
+    }
+    if current < 6 {
+        transaction
+            .execute_batch(employees::SCHEMA)
+            .map_err(sql_error)?;
+    }
+    if current < 7 {
+        // Additive: existing runs keep a NULL work item.
+        transaction
+            .execute_batch(work_items::SCHEMA)
+            .map_err(sql_error)?;
+    }
+    if current < 8 {
+        transaction
+            .execute_batch(memory::SCHEMA)
             .map_err(sql_error)?;
     }
     transaction
@@ -653,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v3_database_with_runs_upgrades_to_v4_keeping_its_data() {
+    fn a_v3_database_with_runs_upgrades_keeping_its_data() {
         let mut connection = Connection::open_in_memory().unwrap();
         configure(&connection).unwrap();
         connection.execute_batch(super::SCHEMA_V1).unwrap();
@@ -682,7 +831,7 @@ mod tests {
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, super::SCHEMA_VERSION);
         let kept = crate::runs::get(&connection, run_id).unwrap().unwrap();
         assert_eq!(kept.scenario, crate::Scenario::Hang);
         assert_eq!(kept.state, crate::RunState::Starting);
@@ -692,7 +841,7 @@ mod tests {
         );
         assert_eq!(crate::projects::list(&connection, 5).unwrap().len(), 1);
 
-        crate::runs::set_worktree(&connection, run_id, 1, "forja/run-1", "C:\\w").unwrap();
+        crate::runs::set_worktree(&connection, run_id, 1, "forja/run-1", "C:\\w", "abc").unwrap();
         let updated = crate::runs::get(&connection, run_id).unwrap().unwrap();
         assert_eq!(updated.project_id, Some(1));
         assert_eq!(updated.branch.as_deref(), Some("forja/run-1"));
@@ -700,7 +849,120 @@ mod tests {
     }
 
     #[test]
-    fn a_v4_database_keeps_its_data_and_takes_the_normalized_event_kinds_without_migrating() {
+    fn a_v4_database_upgrades_to_v5_keeping_runs_and_takes_a_result() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::projects::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN project_id INTEGER;
+                 ALTER TABLE runs ADD COLUMN branch TEXT;
+                 ALTER TABLE runs ADD COLUMN worktree_path TEXT;
+                 INSERT INTO runs (state, scenario_json, created_at, updated_at, project_id,
+                         branch, worktree_path)
+                     VALUES ('succeeded', '{\"name\":\"hang\"}', 1, 1, 7, 'forja/run-1', 'w');",
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 4).unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let run = crate::runs::get(&connection, 1).unwrap().unwrap();
+        assert_eq!(run.branch.as_deref(), Some("forja/run-1"));
+        assert_eq!(run.project_id, Some(7));
+        assert_eq!((run.base_commit, run.result), (None, None));
+        let result = crate::RunResult::Kept {
+            files: vec!["a b.txt".to_owned()],
+            total_files: 3,
+        };
+        crate::runs::set_result(&connection, 1, &result).unwrap();
+        let run = crate::runs::get(&connection, 1).unwrap().unwrap();
+        assert_eq!(run.result, Some(result));
+    }
+
+    #[test]
+    fn a_v5_database_upgrades_to_v6_keeping_projects_runs_and_events() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::projects::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN project_id INTEGER;
+                 ALTER TABLE runs ADD COLUMN branch TEXT;
+                 ALTER TABLE runs ADD COLUMN worktree_path TEXT;
+                 ALTER TABLE runs ADD COLUMN base_commit TEXT;
+                 ALTER TABLE runs ADD COLUMN result_json TEXT;
+                 INSERT INTO projects (name, path, created_at) VALUES ('p', 'C:\\p', 1);
+                 INSERT INTO runs (state, scenario_json, created_at, updated_at, project_id,
+                         base_commit)
+                     VALUES ('succeeded', '{\"name\":\"hang\"}', 1, 1, 1, 'abc');
+                 INSERT INTO events (event_type, payload_json, created_at)
+                     VALUES ('run_state', '{}', 1);",
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 5).unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, super::SCHEMA_VERSION);
+        assert_eq!(crate::projects::list(&connection, 5).unwrap()[0].name, "p");
+        let run = crate::runs::get(&connection, 1).unwrap().unwrap();
+        assert_eq!(run.base_commit.as_deref(), Some("abc"));
+        let events: i64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+        crate::employees::hire(&mut connection, 1, "Ada", "full-stack", 1).unwrap();
+    }
+
+    #[test]
+    fn a_v6_database_upgrades_keeping_employees_runs_and_events() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        connection.execute_batch(super::SCHEMA_V1).unwrap();
+        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::projects::SCHEMA).unwrap();
+        connection.execute_batch(crate::employees::SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN project_id INTEGER;
+                 ALTER TABLE runs ADD COLUMN branch TEXT;
+                 ALTER TABLE runs ADD COLUMN worktree_path TEXT;
+                 ALTER TABLE runs ADD COLUMN base_commit TEXT;
+                 ALTER TABLE runs ADD COLUMN result_json TEXT;
+                 INSERT INTO projects (name, path, created_at) VALUES ('p', 'C:\\p', 1);
+                 INSERT INTO employees (project_id, name, role_id, role_version, created_at)
+                     VALUES (1, 'Ada', 'full-stack', 1, 1);
+                 INSERT INTO runs (state, scenario_json, created_at, updated_at, project_id)
+                     VALUES ('succeeded', '{\"name\":\"hang\"}', 1, 1, 1);
+                 INSERT INTO events (event_type, payload_json, created_at)
+                     VALUES ('run_state', '{}', 1);",
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 6).unwrap();
+
+        migrate(&mut connection).unwrap();
+
+        let run = crate::runs::get(&connection, 1).unwrap().unwrap();
+        assert_eq!((run.project_id, run.work_item_id), (Some(1), None));
+        assert_eq!(crate::employees::get(&connection, 1).unwrap().name, "Ada");
+        let events: i64 = connection
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
+        crate::work_items::create(&mut connection, 1, "t", "d").unwrap();
+        crate::memory::add(&connection, 1, "note").unwrap();
+    }
+
+    #[test]
+    fn a_current_database_keeps_its_data_and_takes_the_normalized_event_kinds_without_migrating() {
         let mut connection = Connection::open_in_memory().unwrap();
         configure(&connection).unwrap();
         migrate(&mut connection).unwrap();
@@ -713,12 +975,12 @@ mod tests {
             )
             .unwrap();
 
-        // Re-opening a v4 database is a no-op: same version, data intact.
+        // Re-opening a current database is a no-op: same version, data intact.
         migrate(&mut connection).unwrap();
         let version: u32 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, super::SCHEMA_VERSION);
         connection
             .execute(
                 "INSERT INTO events (event_type, payload_json, created_at)

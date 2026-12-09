@@ -2,25 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { DaemonEvent } from "./App";
 import Projects, { readable, type Project } from "./Projects";
+import RunResult, { STATES, type Run } from "./RunResult";
+import Team from "./Team";
 import {
   PERMISSION_EVENT, answerPermission, listPendingPermissions,
   type PendingPermission, type PermissionEventPayload, type PermissionMode,
 } from "./permissions";
-
-type RunState = "starting" | "running" | "succeeded" | "failed" | "cancelled";
-
-type Run = {
-  id: number;
-  state: RunState;
-  scenario: { name: string };
-  exit_code: number | null;
-  reason: string | null;
-  created_at: number;
-  updated_at: number;
-  project_id: number | null;
-  branch: string | null;
-  worktree_path: string | null;
-};
 
 type Chunk = { seq: number; kind: "stdout" | "stderr" | "note" | "tool" | "error" | "perm"; text: string };
 
@@ -50,9 +37,12 @@ const NAMES: Record<string, string> = {
   stream: "Lines", hang: "Long running", tree: "Process tree", crash: "Crash", flood: "Large output", silent: "Silent", touch: "Write a file",
 };
 
-const STATES: Record<RunState, string> = {
-  starting: "Starting", running: "Running", succeeded: "Succeeded", failed: "Failed", cancelled: "Cancelled",
-};
+// The run record has no runtime field. Task runs carry a work item; this window's opencode form
+// is the only thing that records the zero-length silent scenario.
+const runName = (run: Run) =>
+  run.work_item_id !== null || (run.scenario.name === "silent" && run.scenario.ms === 0)
+    ? "OpenCode"
+    : (NAMES[run.scenario.name] ?? run.scenario.name);
 
 const active = (run: Run) => run.state === "starting" || run.state === "running";
 
@@ -101,7 +91,7 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   const [now, setNow] = useState(() => Date.now());
   const [answering, setAnswering] = useState(false);
   const [permError, setPermError] = useState("");
-  const agentRuns = useRef(new Set<number>());
+  const section = useRef<HTMLElement>(null);
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(false);
   const [error, setError] = useState("");
@@ -114,6 +104,11 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   const poll = useCallback(async () => {
     // The state is read before the output: a finished run has all of its output journaled.
     const next = await invoke<Run[]>("list_runs");
+    // A task's run can be older than the newest ones the list carries.
+    if (selected !== null && !next.some((run) => run.id === selected)) {
+      const older = await invoke<Run>("get_run", { id: selected }).catch(() => null);
+      if (older) next.push(older);
+    }
     setRuns(next);
     setProjects(await invoke<Project[]>("list_projects"));
     const id = selected ?? next[0]?.id ?? null;
@@ -214,14 +209,26 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
     setAnswering(false);
   };
 
+  const adopt = (run: Run) => {
+    setRuns((current) => [run, ...current.filter((other) => other.id !== run.id)].sort((a, b) => b.id - a.id));
+    setSelected(run.id);
+  };
+
+  // From a task: show that run (live output, permission panel) and bring it into view.
+  const openRun = (id: number) => {
+    invoke<Run>("get_run", { id })
+      .then((run) => {
+        adopt(run);
+        section.current?.scrollIntoView();
+      })
+      .catch((failure) => setError(readable(failure)));
+  };
+
   const act = async (work: () => Promise<Run>) => {
     setBusy(true);
     setError("");
     try {
-      const run = await work();
-      if (runtime === "opencode") agentRuns.current.add(run.id);
-      setRuns((current) => [run, ...current.filter((other) => other.id !== run.id)].sort((a, b) => b.id - a.id));
-      setSelected(run.id);
+      adopt(await work());
     } catch (failure) {
       const text = String(failure);
       setError(text.startsWith("Conflict") ? "A run is already active. Cancel it or wait for it to finish." : readable(text));
@@ -247,10 +254,17 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   return (
     <>
     <Projects projects={projects} online={online} onChange={refreshProjects} />
-    <section className="runs" aria-labelledby="runs-title">
+    <Team
+      projects={projects}
+      online={online}
+      runsKey={runs.map((run) => `${run.id}:${run.state}:${run.result?.status}`).join()}
+      runActive={hasActive}
+      onOpenRun={openRun}
+    />
+    <section className="runs" aria-labelledby="runs-title" ref={section}>
       <div className="section-heading">
         <div>
-          <p className="eyebrow">Test agent</p>
+          <p className="eyebrow">Agent runs</p>
           <h2 id="runs-title">Runs</h2>
         </div>
         <div className="run-controls">
@@ -342,7 +356,7 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
                   onClick={() => setSelected(run.id)}
                 >
                   <span>#{run.id}</span>
-                  <span className="run-name">{agentRuns.current.has(run.id) ? "OpenCode" : (NAMES[run.scenario.name] ?? run.scenario.name)}</span>
+                  <span className="run-name">{runName(run)}</span>
                   <span className={`badge badge--${run.state}`}>{STATES[run.state]}</span>
                 </button>
               </li>
@@ -374,9 +388,14 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
                 <dt>Project</dt>
                 <dd>{runProject?.name ?? `#${current.project_id} (removed)`}</dd>
                 {current.branch && (<><dt>Branch</dt><dd>{current.branch}</dd></>)}
-                {current.worktree_path && (<><dt>Worktree</dt><dd>{current.worktree_path}</dd></>)}
+                {current.worktree_path && (active(current) || current.result?.status === "preserved") && (<><dt>Worktree</dt><dd>{current.worktree_path}</dd></>)}
               </dl>
             )}
+            <RunResult
+              run={current}
+              online={online}
+              onDiscarded={(run) => setRuns((all) => all.map((other) => (other.id === run.id ? run : other)))}
+            />
             {pending.runId === current.id && pending.items.length > 0 && (
               <section className="permissions" aria-labelledby="perm-title">
                 <h3 id="perm-title">

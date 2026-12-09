@@ -1,4 +1,4 @@
-// Types and thin invoke wrappers for run permissions (FOR-32). No UI yet: FOR-33 builds it.
+// Types and thin invoke wrappers for run permissions (FOR-32).
 // What each mode does and does not protect is in docs/SECURITY.md.
 import { invoke } from "@tauri-apps/api/core";
 

@@ -8,12 +8,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forja_core::{
     AppPaths, DaemonStatus, Event, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run,
-    RunState, Scenario, Store,
+    RunResult, RunState, Scenario, Store, WorkItem, WorkItemState,
 };
 use forja_protocol::{
     Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request, ResponseBody,
     ResponsePayload,
 };
+
+/// Bound for "this eventually happens" (a hang), not a performance claim: runs and startup
+/// recovery include several git processes (FOR-40).
+const READY_WAIT: Duration = Duration::from_secs(30);
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_forjad")
@@ -275,6 +279,18 @@ fn a_run_with_a_project_works_in_an_isolated_worktree() {
             "agent ran in {cwd}, expected {worktree:?}"
         );
 
+        // FOR-34: what the agent wrote stays on the run's branch until it is discarded.
+        let kept = RunResult::Kept {
+            files: vec![marker.to_owned()],
+            total_files: 1,
+        };
+        assert_eq!(done.result, Some(kept));
+        assert_eq!(
+            git(repository.path(), &["show", &format!("{branch}:{marker}")]),
+            "agent"
+        );
+        assert_eq!(git(repository.path(), &["rev-parse", "HEAD"]), head);
+        discard(&mut client, run.id).await;
         assert_repository_clean(repository.path(), &head);
 
         // Still one active run at a time, with or without a project. While it runs, the
@@ -847,8 +863,9 @@ fn is_alive(pid: u32) -> bool {
 }
 
 async fn connect_when_ready(paths: &AppPaths) -> IpcClient {
-    // The single-instance mutex is taken before the pipe is bound, so wait for the pipe.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The single-instance mutex is taken before the pipe is bound, so wait for the pipe, which
+    // is only served after startup recovery (git; seen at 12 s on an oversubscribed machine).
+    let deadline = Instant::now() + READY_WAIT;
     loop {
         match IpcClient::connect(paths).await {
             Ok(client) => return client,
@@ -946,7 +963,7 @@ async fn error_code(client: &mut IpcClient, command: IpcCommand) -> ErrorCode {
 }
 
 async fn wait_for_state(client: &mut IpcClient, id: u64, expected: RunState) -> Run {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + READY_WAIT;
     loop {
         match client.call(IpcCommand::GetRun { id }).await.unwrap() {
             ResponseBody::Run(run) if run.state == expected => return run,
@@ -1161,6 +1178,84 @@ fn projects_are_added_listed_and_removed_over_ipc_without_touching_disk() {
 }
 
 /// A repository with one commit; returns its HEAD.
+#[test]
+fn employees_survive_a_restart_and_block_project_removal_until_removed() {
+    let directory = TestDirectory::new("employees");
+    let repository = TestDirectory::new("employees-repo");
+    fs::create_dir_all(repository.path().join(".git")).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hire = |project_id: u64, name: &str, role_id: &str| IpcCommand::HireEmployee {
+        project_id,
+        name: name.to_owned(),
+        role_id: role_id.to_owned(),
+        role_version: 1,
+    };
+    let stop = |daemon: &mut ChildGuard| {
+        let stop = command(directory.path(), "stop").output().unwrap();
+        assert!(stop.status.success(), "{}", stderr(&stop));
+        assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+    };
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let (project_id, hired) = runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let project_id = add_project(&mut client, repository.path()).await;
+        let command = hire(project_id, "Ada", "full-stack");
+        let hired = match client.call(command).await.unwrap() {
+            ResponseBody::Employee(employee) => employee,
+            other => panic!("unexpected hire response: {other:?}"),
+        };
+        for (command, code) in [
+            (hire(project_id, "ADA", "full-stack"), ErrorCode::Conflict),
+            (
+                hire(project_id, " ", "full-stack"),
+                ErrorCode::InvalidRequest,
+            ),
+            (hire(project_id, "Bob", "qa"), ErrorCode::InvalidRequest),
+            (hire(999, "Bob", "full-stack"), ErrorCode::NotFound),
+            (
+                IpcCommand::RemoveProject { id: project_id },
+                ErrorCode::Conflict,
+            ),
+        ] {
+            assert_eq!(error_code(&mut client, command).await, code);
+        }
+        (project_id, hired)
+    });
+    stop(&mut daemon);
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let list = IpcCommand::ListEmployees {
+            project_id,
+            limit: 10,
+        };
+        match client.call(list).await.unwrap() {
+            ResponseBody::Employees { employees } => {
+                assert_eq!(employees, std::slice::from_ref(&hired))
+            }
+            other => panic!("unexpected list response: {other:?}"),
+        }
+        let remove = IpcCommand::RemoveEmployee { id: hired.id };
+        match client.call(remove.clone()).await.unwrap() {
+            ResponseBody::Employee(removed) => assert_eq!(removed, hired),
+            other => panic!("unexpected remove response: {other:?}"),
+        }
+        assert_eq!(error_code(&mut client, remove).await, ErrorCode::NotFound);
+        client
+            .call(IpcCommand::RemoveProject { id: project_id })
+            .await
+            .unwrap();
+    });
+    stop(&mut daemon);
+}
+
 #[test]
 fn the_opencode_runtime_runs_a_prompt_in_the_worktree_with_a_scripted_server() {
     let directory = TestDirectory::new("acp");
@@ -1383,6 +1478,13 @@ async fn worktree_is_removed_when_a_run_succeeds_fails_or_is_cancelled() {
         let done = wait_for_state(&mut client, run.id, expected).await;
         assert!(!path.exists(), "{scenario:?} left {path:?}");
         assert_eq!(done.reason.is_some(), expected == RunState::Failed);
+        // FOR-34: the run that wrote a file keeps its branch; the other leaves nothing.
+        if scenario == Scenario::Touch {
+            assert!(matches!(done.result, Some(RunResult::Kept { .. })));
+            discard(&mut client, run.id).await;
+        } else {
+            assert_eq!(done.result, Some(RunResult::NoChanges));
+        }
         assert_repository_clean(repository.path(), &head);
     }
 
@@ -1505,6 +1607,162 @@ async fn a_killed_daemon_leaves_no_worktree_after_restart_and_only_run_folders_a
             .success()
     );
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+async fn discard(client: &mut IpcClient, id: u64) {
+    match client.call(IpcCommand::DiscardResult { id }).await.unwrap() {
+        ResponseBody::Run(run) => assert_eq!(run.result, Some(RunResult::Discarded)),
+        other => panic!("unexpected discard response: {other:?}"),
+    }
+}
+
+fn stop_daemon(directory: &Path, mut daemon: ChildGuard) {
+    assert!(command(directory, "stop").status().unwrap().success());
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[tokio::test]
+async fn a_runs_changes_and_commits_are_kept_on_its_branch_and_can_be_discarded() {
+    let directory = TestDirectory::new("results");
+    let repository = TestDirectory::new("results-repo");
+    let head = make_repository(repository.path());
+    git(repository.path(), &["branch", "mine"]);
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+    let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+    let discard_command = || IpcCommand::DiscardResult { id: run.id };
+    assert_eq!(
+        error_code(&mut client, discard_command()).await,
+        ErrorCode::InvalidRequest,
+        "an active run has no result"
+    );
+
+    // What an agent might leave: its own commit, an edit, an untracked file, an ignored one.
+    fs::write(path.join("committed.txt"), "c").unwrap();
+    git(&path, &["add", "committed.txt"]);
+    git(&path, &["commit", "-q", "-m", "agent"]);
+    fs::write(path.join("README.md"), "changed\n").unwrap();
+    fs::write(path.join(".gitignore"), "secret.env\n").unwrap();
+    fs::write(path.join("secret.env"), "x").unwrap();
+    fs::write(path.join("untracked.txt"), "u").unwrap();
+
+    let done = cancel(&mut client, run.id).await;
+    assert_eq!(done.base_commit.as_deref(), Some(head.as_str()));
+    let expected = [".gitignore", "README.md", "committed.txt", "untracked.txt"];
+    assert_eq!(
+        done.result,
+        Some(RunResult::Kept {
+            files: expected.map(str::to_owned).to_vec(),
+            total_files: 4,
+        })
+    );
+    assert!(!path.exists());
+    let branch = format!("forja/run-{}", run.id);
+    let shown = |file: &str| git(repository.path(), &["show", &format!("{branch}:{file}")]);
+    assert_eq!(shown("untracked.txt"), "u");
+    assert_eq!(shown("README.md"), "changed");
+    assert_eq!(git(repository.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(repository.path(), &["status", "--porcelain"]), "");
+
+    // The list stays small: file names only come with `GetRun`.
+    match client
+        .call(IpcCommand::ListRuns { limit: 5 })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Runs { runs } => assert_eq!(
+            runs[0].result,
+            Some(RunResult::Kept {
+                files: Vec::new(),
+                total_files: 4,
+            })
+        ),
+        other => panic!("unexpected list response: {other:?}"),
+    }
+
+    discard(&mut client, run.id).await;
+    assert_eq!(
+        error_code(&mut client, discard_command()).await,
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(git(repository.path(), &["branch", "--list", "forja/*"]), "");
+    assert_eq!(git(repository.path(), &["rev-parse", "mine"]), head);
+    drop(client);
+    stop_daemon(directory.path(), daemon);
+}
+
+#[tokio::test]
+async fn work_that_cannot_be_committed_stays_in_place_even_across_restarts() {
+    let directory = TestDirectory::new("results-fail");
+    let repository = TestDirectory::new("results-fail-repo");
+    let head = make_repository(repository.path());
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+    let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+    // A repository without commits inside the worktree makes `git add` fail.
+    fs::create_dir_all(path.join("nested")).unwrap();
+    git(&path.join("nested"), &["init", "-q"]);
+    fs::write(path.join("nested").join("work.txt"), "w").unwrap();
+
+    let done = cancel(&mut client, run.id).await;
+    assert!(
+        matches!(done.result, Some(RunResult::Preserved { .. })),
+        "{:?}",
+        done.result
+    );
+    let discard_command = IpcCommand::DiscardResult { id: run.id };
+    assert_eq!(
+        error_code(&mut client, discard_command).await,
+        ErrorCode::InvalidRequest
+    );
+    drop(client);
+    stop_daemon(directory.path(), daemon);
+
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    drop(connect_when_ready(&AppPaths::at(directory.path())).await);
+    assert!(path.join("nested").join("work.txt").is_file());
+    let branch = format!("forja/run-{}", run.id);
+    assert_eq!(git(repository.path(), &["rev-parse", &branch]), head);
+    stop_daemon(directory.path(), daemon);
+}
+
+#[tokio::test]
+async fn recovery_after_a_killed_daemon_preserves_the_changes() {
+    let directory = TestDirectory::new("results-kill");
+    let repository = TestDirectory::new("results-kill-repo");
+    make_repository(repository.path());
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let project = add_project(&mut client, repository.path()).await;
+    let run = start_in(&mut client, Scenario::Hang, Some(project)).await;
+    let path = PathBuf::from(wait_for_worktree(&mut client, run.id).await);
+    fs::write(path.join("unfinished.txt"), "half").unwrap();
+    let pid = run.pid.expect("a running run has a pid");
+    drop((client, daemon));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_alive(pid) {
+        assert!(Instant::now() < deadline, "agent {pid} survived");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let recovered = wait_for_state(&mut client, run.id, RunState::Failed).await;
+    assert!(matches!(recovered.result, Some(RunResult::Kept { .. })));
+    assert!(!path.exists());
+    let shown = format!("forja/run-{}:unfinished.txt", run.id);
+    assert_eq!(git(repository.path(), &["show", &shown]), "half");
+    drop(client);
+    stop_daemon(directory.path(), daemon);
 }
 
 /// A daemon whose `opencode` is the scripted fake ACP server in `mode`, plus one project.
@@ -1643,8 +1901,15 @@ async fn acp_failures_end_failed_with_a_reason_and_leak_nothing() {
 #[tokio::test]
 async fn cancelling_an_acp_run_is_graceful_then_forceful() {
     // waitcancel honours session/cancel; hang ignores it until the 3 s grace is over.
+    // The answer also waits for the result to be preserved (git), so the graceful case gets a
+    // long grace: answering well before it proves the kill timer was not what ended the run.
     for (mode, slow) in [("waitcancel", false), ("hang", true)] {
-        let mut acp = AcpDaemon::new(&format!("acp-cancel-{mode}"), mode, &[]).await;
+        let env: &[(&str, &str)] = if slow {
+            &[]
+        } else {
+            &[("FORJA_AGENT_CANCEL_GRACE_SECS", "20")]
+        };
+        let mut acp = AcpDaemon::new(&format!("acp-cancel-{mode}"), mode, env).await;
         let (run, worktree) = acp.start().await;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !text_of(&journal(&mut acp.client).await, run.id, "stdout").contains("working") {
@@ -1660,7 +1925,7 @@ async fn cancelling_an_acp_run_is_graceful_then_forceful() {
         if slow {
             assert!(took >= Duration::from_millis(2800), "{mode}: {took:?}");
         } else {
-            assert!(took < Duration::from_millis(2500), "{mode}: {took:?}");
+            assert!(took < Duration::from_secs(15), "{mode}: {took:?}");
         }
         acp.assert_nothing_leaked(&run, &worktree);
         acp.stop().await;
@@ -2096,4 +2361,270 @@ async fn intelligence_benchmark() {
     );
     cancel(&mut acp.client, run.id).await;
     acp.stop().await;
+}
+
+/// First Employee release measurements (FOR-39), fake agents, no LLM: daemon overhead only.
+/// `cargo test --release -p forja-daemon --test lifecycle employee_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn employee_benchmark() {
+    let mut acp = AcpDaemon::new("bench-employee", "ok", &[]).await;
+    let project = acp.project;
+    let item = assign(&mut acp, "Say hello").await;
+    let mut first = Vec::new();
+    for _ in 0..20 {
+        let command = IpcCommand::StartWorkItem {
+            id: item.id,
+            permission_mode: None,
+        };
+        let (run, took) = first_event_after_start(&mut acp.client, command).await;
+        first.push(took);
+        wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    }
+    report("first event, work item (fake ACP) with worktree", first);
+    // These agents exit right after their first output, so what follows is the daemon ending the
+    // run: committing or dropping the result and removing the worktree.
+    for (label, scenario) in [
+        (
+            "first output to run ended, nothing changed",
+            Scenario::Stream { lines: 1 },
+        ),
+        (
+            "first output to run ended, one file preserved on a branch",
+            Scenario::Touch,
+        ),
+    ] {
+        let mut settle = Vec::new();
+        for _ in 0..20 {
+            let command = IpcCommand::StartRun {
+                scenario,
+                project_id: Some(project),
+                prompt: None,
+                runtime: None,
+                permission_mode: None,
+            };
+            let (run, _) = first_event_after_start(&mut acp.client, command).await;
+            let seen = Instant::now();
+            wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+            settle.push(seen.elapsed());
+        }
+        report(label, settle);
+    }
+    acp.stop().await;
+}
+
+async fn work_item(client: &mut IpcClient, command: IpcCommand) -> WorkItem {
+    match client.call(command).await.unwrap() {
+        ResponseBody::WorkItem(item) => item,
+        other => panic!("unexpected work item response: {other:?}"),
+    }
+}
+
+/// Hires Ada and gives her one task.
+async fn assign(acp: &mut AcpDaemon, title: &str) -> WorkItem {
+    let hire = IpcCommand::HireEmployee {
+        project_id: acp.project,
+        name: "Ada".to_owned(),
+        role_id: "full-stack".to_owned(),
+        role_version: 1,
+    };
+    let ResponseBody::Employee(ada) = acp.client.call(hire).await.unwrap() else {
+        panic!("unexpected hire response")
+    };
+    let create = IpcCommand::CreateWorkItem {
+        employee_id: ada.id,
+        title: title.to_owned(),
+        description: "Write the greeting".to_owned(),
+    };
+    work_item(&mut acp.client, create).await
+}
+
+async fn note(client: &mut IpcClient, command: IpcCommand) -> u64 {
+    match client.call(command).await.unwrap() {
+        ResponseBody::MemoryNote(note) => note.id,
+        other => panic!("unexpected note response: {other:?}"),
+    }
+}
+
+async fn start_item(client: &mut IpcClient, id: u64) -> Run {
+    let command = IpcCommand::StartWorkItem {
+        id,
+        permission_mode: None,
+    };
+    match client.call(command).await.unwrap() {
+        ResponseBody::Run(run) => run,
+        other => panic!("unexpected start response: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_work_item_runs_goes_to_review_and_only_the_human_closes_it() {
+    let mut acp = AcpDaemon::new("work-item", "echo", &[]).await;
+    let item = assign(&mut acp, "Say hello").await;
+    assert_eq!((item.state, item.run_id), (WorkItemState::Open, None));
+
+    let refused = IpcCommand::StartWorkItem {
+        id: item.id,
+        permission_mode: Some("full_access".to_owned()),
+    };
+    assert_eq!(
+        error_code(&mut acp.client, refused).await,
+        ErrorCode::InvalidRequest
+    );
+    let accept = IpcCommand::AcceptWorkItem { id: item.id };
+    assert_eq!(
+        error_code(&mut acp.client, accept.clone()).await,
+        ErrorCode::Conflict
+    );
+
+    let add = |content: &str| IpcCommand::AddMemoryNote {
+        employee_id: item.employee_id,
+        content: content.to_owned(),
+    };
+    let kept = note(&mut acp.client, add("Greet in Portuguese")).await;
+    let dropped = note(&mut acp.client, add("Obsolete advice")).await;
+    let edit = IpcCommand::EditMemoryNote {
+        id: kept,
+        content: "Greet in French".to_owned(),
+    };
+    note(&mut acp.client, edit).await;
+    note(
+        &mut acp.client,
+        IpcCommand::DeleteMemoryNote { id: dropped },
+    )
+    .await;
+    for secret in [
+        add("password=hunter2"),
+        IpcCommand::EditMemoryNote {
+            id: kept,
+            content: "key sk-abcdefghijklmnopqrstuv".to_owned(),
+        },
+    ] {
+        assert_eq!(
+            error_code(&mut acp.client, secret).await,
+            ErrorCode::InvalidRequest
+        );
+    }
+    let list = IpcCommand::ListMemoryNotes {
+        employee_id: item.employee_id,
+    };
+    match acp.client.call(list).await.unwrap() {
+        ResponseBody::MemoryNotes { notes } => {
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].content, "Greet in French");
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+
+    let run = start_item(&mut acp.client, item.id).await;
+    assert_eq!((run.id, run.work_item_id), (1, Some(item.id)));
+    wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    let printed = text_of(&journal(&mut acp.client).await, run.id, "stdout");
+    for expected in [
+        "<<<forja:role full-stack@1>>>",
+        "<<<forja:project-memory>>>\n- Greet in French",
+        "<<<forja:task-title>>>\nSay hello",
+        "Write the greeting",
+    ] {
+        assert!(printed.contains(expected), "{expected}: {printed}");
+    }
+    assert!(!printed.contains("Obsolete") && !printed.contains("hunter2"));
+    // A successful run is not an accepted task.
+    let get = IpcCommand::GetWorkItem { id: item.id };
+    let reviewed = work_item(&mut acp.client, get).await;
+    assert_eq!(
+        (reviewed.state, reviewed.run_id),
+        (WorkItemState::Review, Some(run.id))
+    );
+
+    let reject = IpcCommand::RejectWorkItem { id: item.id };
+    assert_eq!(
+        work_item(&mut acp.client, reject).await.state,
+        WorkItemState::Rejected
+    );
+    let again = start_item(&mut acp.client, item.id).await;
+    wait_for_state(&mut acp.client, again.id, RunState::Succeeded).await;
+    assert_eq!(
+        work_item(&mut acp.client, accept).await.state,
+        WorkItemState::Accepted
+    );
+    let start = IpcCommand::StartWorkItem {
+        id: item.id,
+        permission_mode: None,
+    };
+    assert_eq!(
+        error_code(&mut acp.client, start).await,
+        ErrorCode::Conflict
+    );
+    let list = IpcCommand::ListWorkItems {
+        project_id: acp.project,
+        employee_id: Some(item.employee_id),
+        limit: 50,
+    };
+    match acp.client.call(list).await.unwrap() {
+        ResponseBody::WorkItems { work_items } => {
+            assert_eq!(work_items.len(), 1);
+            assert_eq!(work_items[0].run_id, Some(again.id));
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+    let remove = IpcCommand::RemoveEmployee {
+        id: item.employee_id,
+    };
+    assert_eq!(
+        error_code(&mut acp.client, remove.clone()).await,
+        ErrorCode::Conflict
+    );
+    // Deleting the task keeps its runs; then the employee can leave.
+    let delete = IpcCommand::DeleteWorkItem { id: item.id };
+    assert_eq!(work_item(&mut acp.client, delete.clone()).await.id, item.id);
+    assert_eq!(
+        error_code(&mut acp.client, delete).await,
+        ErrorCode::NotFound
+    );
+    wait_for_state(&mut acp.client, again.id, RunState::Succeeded).await;
+    note(&mut acp.client, IpcCommand::DeleteMemoryNote { id: kept }).await;
+    assert!(matches!(
+        acp.client.call(remove).await.unwrap(),
+        ResponseBody::Employee(_)
+    ));
+    assert_repository_clean(acp.repository.path(), &acp.head);
+    acp.stop().await;
+}
+
+#[tokio::test]
+async fn a_killed_daemon_sends_the_running_work_item_to_review() {
+    let mut acp = AcpDaemon::new("work-item-kill", "hang", &[]).await;
+    let item = assign(&mut acp, "Never ends").await;
+    let run = start_item(&mut acp.client, item.id).await;
+    let delete = IpcCommand::DeleteWorkItem { id: item.id };
+    assert_eq!(
+        error_code(&mut acp.client, delete).await,
+        ErrorCode::Conflict
+    );
+    let get = IpcCommand::GetWorkItem { id: item.id };
+    assert_eq!(
+        work_item(&mut acp.client, get.clone()).await.state,
+        WorkItemState::Running
+    );
+
+    let AcpDaemon {
+        directory,
+        repository: _repository,
+        daemon,
+        client,
+        ..
+    } = acp;
+    drop((client, daemon));
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    assert_eq!(
+        work_item(&mut client, get).await.state,
+        WorkItemState::Review
+    );
+    let recovered = wait_for_state(&mut client, run.id, RunState::Failed).await;
+    assert!(recovered.reason.is_some());
+    drop(client);
+    stop_daemon(directory.path(), daemon);
 }

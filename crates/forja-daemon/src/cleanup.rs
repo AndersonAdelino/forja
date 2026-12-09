@@ -1,20 +1,22 @@
-//! Removes a run's git worktree when the run ends (FOR-22) and sweeps leftovers at startup
-//! (FOR-23). One idempotent function serves both.
+//! Settles a run's git worktree when the run ends (FOR-22) and sweeps leftovers at startup
+//! (FOR-23). One idempotent path serves both.
 //!
-//! The branch `forja/run-<id>` is deleted together with the worktree: agents (v0.0.4 included) have no way
-//! to publish their commits, so nothing on that branch is preserved.
+//! Work is never thrown away (FOR-34): changes are committed to `forja/run-<id>` and the
+//! outcome is recorded *before* the worktree folder is removed. If that fails, the folder and
+//! the branch stay. The branch is deleted only when the run changed nothing.
 //!
 //! Nothing outside `AppPaths::worktrees_dir()` is ever deleted: the path must be exactly
 //! `<worktrees>/run-<id>` (checked by `ensure_inside`, which also refuses reparse points).
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use forja_core::paths::{ensure_inside, worktree_path};
-use forja_core::{AppPaths, MAX_LIST_PROJECTS, MAX_LIST_RUNS, StoreHandle};
+use forja_core::{AppPaths, MAX_LIST_PROJECTS, MAX_LIST_RUNS, RunResult, StoreHandle};
 
 use crate::git;
 use crate::logging::Logger;
@@ -30,31 +32,80 @@ pub(crate) struct Target {
     pub repo: Option<PathBuf>,
     pub id: u64,
     pub path: PathBuf,
+    /// Commit the worktree started from, when known.
+    pub base_commit: Option<String>,
 }
 
 impl Target {
-    /// Off the async threads: git and file deletion block.
-    pub(crate) async fn clean(self) -> Result<(), String> {
-        tokio::task::spawn_blocking(move || clean(&self))
+    /// Preserves the work, records the outcome, then removes the folder. `Ok(Preserved)` means
+    /// everything was left in place. Off the async threads: git and file deletion block.
+    pub(crate) async fn settle(self, store: &StoreHandle) -> Result<RunResult, String> {
+        let target = self.clone();
+        let result = tokio::task::spawn_blocking(move || preserve(&target))
+            .await
+            .map_err(|error| error.to_string())??;
+        // A folder nobody has a record of is still removed.
+        match store.set_run_result(self.id, result.clone()).await {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("could not record the result: {error}"));
+            }
+            _ => {}
+        }
+        if !matches!(result, RunResult::Preserved { .. }) {
+            self.remove(result == RunResult::NoChanges).await?;
+        }
+        Ok(result)
+    }
+
+    async fn remove(self, delete_branch: bool) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || clean(&self, delete_branch))
             .await
             .map_err(|error| error.to_string())?
     }
 }
 
-/// Idempotent. Retries because a just-killed agent may still hold files for a moment.
-pub(crate) fn clean(target: &Target) -> Result<(), String> {
-    let path = guard(target)?;
-    let mut last = String::new();
-    for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            thread::sleep(RETRY_DELAY);
+/// Retries because a just-killed agent may still hold files for a moment.
+fn retry<T>(mut work: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let mut result = work();
+    for _ in 1..ATTEMPTS {
+        if result.is_ok() {
+            break;
         }
-        match remove(target, &path) {
-            Ok(()) => return Ok(()),
-            Err(error) => last = error,
-        }
+        thread::sleep(RETRY_DELAY);
+        result = work();
     }
-    Err(last)
+    result
+}
+
+/// Commits the work. `Err` only when the path is not this run's folder.
+fn preserve(target: &Target) -> Result<RunResult, String> {
+    let path = guard(target)?;
+    let failed = |error: String| RunResult::Preserved {
+        error: forja_core::sanitize_log_message(&error),
+    };
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(failed("the worktree folder is missing".to_owned()));
+    }
+    let Some(repo) = &target.repo else {
+        // Without the repository nothing can be committed, so a git worktree stays.
+        return Ok(if fs::symlink_metadata(path.join(".git")).is_ok() {
+            failed("the project of this worktree is unknown".to_owned())
+        } else {
+            RunResult::NoChanges
+        });
+    };
+    let branch = git::run_branch(target.id);
+    Ok(retry(|| {
+        git::preserve(repo, &path, &branch, target.base_commit.as_deref())
+            .map_err(|error| error.to_string())
+    })
+    .unwrap_or_else(failed))
+}
+
+/// Removes the folder (and the branch when asked). Idempotent.
+fn clean(target: &Target, delete_branch: bool) -> Result<(), String> {
+    let path = guard(target)?;
+    retry(|| remove(target, &path, delete_branch))
 }
 
 /// The only directory this run may delete is `<base>/run-<id>`.
@@ -72,13 +123,16 @@ fn guard(target: &Target) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn remove(target: &Target, path: &Path) -> Result<(), String> {
+fn remove(target: &Target, path: &Path, delete_branch: bool) -> Result<(), String> {
     let mut errors = Vec::new();
     if let Some(repo) = &target.repo {
-        let branch = format!("forja/run-{}", target.id);
         let steps = [
             git::worktree_remove(repo, path),
-            git::branch_delete(repo, &branch),
+            if delete_branch {
+                git::branch_delete(repo, &git::run_branch(target.id))
+            } else {
+                Ok(())
+            },
             git::worktree_prune(repo),
         ];
         errors.extend(
@@ -101,9 +155,9 @@ fn remove(target: &Target, path: &Path) -> Result<(), String> {
     }
 }
 
-/// Startup recovery, after `recover_runs()` and before serving IPC. Cleans the worktree of
-/// every inactive run that still has one, removes `run-<n>` folders nobody owns, and prunes
-/// stale git metadata. Anything else under the worktrees folder is left alone.
+/// Startup recovery, after `recover_runs()` and before serving IPC. Settles the worktree of
+/// every inactive run that still has one (preserving its changes), removes `run-<n>` folders
+/// nobody owns that are not git worktrees, and prunes stale git metadata. Anything else under the worktrees folder is left alone.
 pub(crate) async fn recover(store: &StoreHandle, paths: &AppPaths, logger: &Logger) {
     let base = paths.worktrees_dir();
     let mut ids = BTreeSet::new();
@@ -130,12 +184,14 @@ pub(crate) async fn recover(store: &StoreHandle, paths: &AppPaths, logger: &Logg
         if run.as_ref().is_some_and(|run| run.state.is_active()) {
             continue;
         }
-        let repo = match run.as_ref().and_then(|run| run.project_id) {
+        let project = run.as_ref().and_then(|run| run.project_id);
+        let repo: Option<PathBuf> = match project {
             Some(project) => store.get_project(project).await.ok().map(|p| p.path.into()),
             None => None,
         };
         let path = run
-            .and_then(|run| run.worktree_path)
+            .as_ref()
+            .and_then(|run| run.worktree_path.as_deref())
             .map_or_else(|| worktree_path(&base, id), PathBuf::from);
         if fs::symlink_metadata(&path).is_err() {
             continue;
@@ -145,9 +201,35 @@ pub(crate) async fn recover(store: &StoreHandle, paths: &AppPaths, logger: &Logg
             repo,
             id,
             path,
+            base_commit: run.as_ref().and_then(|run| run.base_commit.clone()),
         };
-        match target.clean().await {
-            Ok(()) => logger.info(&format!("removed leftover worktree of run {id}")),
+        let outcome = match run.and_then(|run| run.result) {
+            // Left in place on purpose by an earlier attempt.
+            Some(RunResult::Preserved { .. }) => continue,
+            // The result is already safe; only the removal was interrupted. Re-reading a
+            // half-deleted folder would record the deletions as work.
+            Some(result) => {
+                let delete_branch = result == RunResult::NoChanges;
+                target.remove(delete_branch).await.map(|()| result)
+            }
+            // The project was removed: keep its worktree whatever is in it.
+            None if project.is_some() && target.repo.is_none() => {
+                let result = RunResult::Preserved {
+                    error: "the project is no longer registered".to_owned(),
+                };
+                store
+                    .set_run_result(id, result.clone())
+                    .await
+                    .map(|()| result)
+                    .map_err(|error| error.to_string())
+            }
+            None => target.settle(store).await,
+        };
+        match outcome {
+            Ok(RunResult::Preserved { error }) => {
+                logger.info(&format!("kept the worktree of run {id}: {error}"));
+            }
+            Ok(_) => logger.info(&format!("removed leftover worktree of run {id}")),
             Err(error) => logger.info(&format!("leftover worktree of run {id}: {error}")),
         }
     }
@@ -199,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn removes_worktree_and_branch_and_is_idempotent() {
+    fn removes_an_unchanged_worktree_and_its_branch_and_is_idempotent() {
         let root = scratch("git");
         let (repo, base) = (root.join("repo"), root.join("worktrees"));
         fs::create_dir_all(&repo).unwrap();
@@ -210,16 +292,17 @@ mod tests {
         git_ok(&repo, &["commit", "-q", "-m", "init"]);
         let path = worktree_path(&base, 7);
         git::worktree_add(&repo, &path, "forja/run-7", "HEAD").unwrap();
-        fs::write(path.join("dirty.txt"), "x").unwrap();
 
         let target = Target {
             base,
             repo: Some(repo.clone()),
             id: 7,
             path: path.clone(),
+            base_commit: Some(git_ok(&repo, &["rev-parse", "HEAD"])),
         };
-        clean(&target).unwrap();
-        clean(&target).unwrap();
+        assert_eq!(preserve(&target).unwrap(), RunResult::NoChanges);
+        clean(&target, true).unwrap();
+        clean(&target, true).unwrap();
         assert!(!path.exists());
         assert_eq!(git_ok(&repo, &["branch", "--list", "forja/*"]), "");
         assert_eq!(
@@ -251,8 +334,10 @@ mod tests {
                 repo: None,
                 id: 1,
                 path,
+                base_commit: None,
             };
-            assert!(clean(&target).unwrap_err().contains("refusing"));
+            assert!(preserve(&target).unwrap_err().contains("refusing"));
+            assert!(clean(&target, true).unwrap_err().contains("refusing"));
         }
         assert!(outside.join("file.txt").is_file());
         assert!(base.join("keep-me").is_dir());
@@ -270,9 +355,11 @@ mod tests {
             repo: None,
             id: 3,
             path: worktree_path(&base, 3),
+            base_commit: None,
         };
-        clean(&target).unwrap();
-        clean(&target).unwrap();
+        assert_eq!(preserve(&target).unwrap(), RunResult::NoChanges);
+        clean(&target, true).unwrap();
+        clean(&target, true).unwrap();
         assert!(!base.join("run-3").exists());
         assert!(base.join("keep-me").is_dir());
         let _ = fs::remove_dir_all(&root);

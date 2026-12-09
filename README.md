@@ -8,26 +8,31 @@
 
 Forja is a local-first desktop app for software engineering. A small background daemon supervises agents on your machine, keeps their output and history, and stops them cleanly when asked. Its first customer is Forja itself.
 
-> **Early development (v0.0.4 Intelligence).** A real agent (OpenCode, over ACP) can now run in an isolated worktree of your project, with every permission request waiting for you by default. It is a first step, not a finished product: see the limits below.
+> **Early development (v0.0.5 First Employee).** You can hire a Full Stack employee for a project, give it memory notes and tasks, and review what it did on a local branch before accepting it. It is a first step, not a finished product: see the limits below.
 
 ![Run screen](docs/assets/run-screen.png)
 
-## What works today (v0.0.4 Intelligence)
+## What works today (v0.0.5 First Employee)
 
 | Capability | Detail |
 |---|---|
+| Employees | Per project, role Full Stack. Curated memory notes (50 notes, 2 KiB each, 24 KiB in total) written only by you and sent with every task |
+| Tasks and review | Create, start (`supervised` or `auto_edits`), watch live, then Accept or Reject with the evidence: run state, branch, changed files. Nothing is merged |
+| Kept results | Changes are committed to the local branch `forja/run-<id>`; you can discard it |
 | Real agent | OpenCode over ACP, model `opencode-go/deepseek-v4.1-flash` by default, in a fresh git worktree of a registered project. Needs `git` and a logged-in `opencode` on this machine |
 | Prompt and live output | A prompt (up to 64 KiB) per run; messages, tool calls and errors stream into the run screen |
 | Permissions | `supervised` (default: every request waits for you, Allow once or Deny, auto-denied after 120 s), `auto_edits`, `full_access` (explicit opt-in) |
 | Cancel | Graceful (`session/cancel`), then the whole process tree is ended after 3 s |
 | Supervised runs | One active run at a time; live output, hard cancel, crash recovery, test agent still available |
-| Isolation | One git worktree per run, removed when the run ends |
+| Isolation | One git worktree per run, removed when the run ends and its result is recorded |
 | Local and private | Authenticated named-pipe IPC with a per-user ACL; no network port. Forja never reads OpenCode's credentials |
 
-Honest limits (details in [docs/INTELLIGENCE_VALIDATION.md](docs/INTELLIGENCE_VALIDATION.md) and [docs/SECURITY.md](docs/SECURITY.md)):
+Honest limits (details in [docs/FIRST_EMPLOYEE_VALIDATION.md](docs/FIRST_EMPLOYEE_VALIDATION.md) and [docs/SECURITY.md](docs/SECURITY.md)):
 
 - A worktree is not a sandbox. OpenCode edits inside its worktree without asking, so permission requests are only a partial view of what it does.
-- The agent's branch and commits are deleted with the worktree; nothing the agent produces is kept yet.
+- An agent you allow to execute commands runs as your user and could accept its own task.
+- Going back to v0.0.4 needs another data folder (`FORJA_DATA_DIR`): the database was upgraded.
+- Changes are committed to the local branch `forja/run-<id>` (never pushed, never merged) and the worktree is removed. Files ignored by `.gitignore` are not kept.
 - ACP cannot rewind a session. Cancelling ends the run; it does not undo anything.
 - Forja does not log you in to OpenCode or manage its keys or quota.
 
@@ -73,8 +78,8 @@ After a release build, `node scripts/smoke-runs.mjs` drives the real window once
 | v0.0.1 Genesis | Daemon, IPC, SQLite, desktop shell, installer (done) |
 | v0.0.2 Heartbeat | Supervised runs, cancel, recovery, run screen (done) |
 | v0.0.3 Workshop | Projects, Git, one isolated worktree per run (done) |
-| v0.0.4 Intelligence | First real agent runtime (OpenCode over ACP), permissions (this release) |
-| v0.0.5 First Employee | First role with permissions and basic memory |
+| v0.0.4 Intelligence | First real agent runtime (OpenCode over ACP), permissions (done) |
+| v0.0.5 First Employee | First role with permissions and basic memory (this release) |
 | v0.1.0 Self-Build | Forja completes a real task on itself, with human approval |
 
 Details in [docs/ROADMAP.md](docs/ROADMAP.md).

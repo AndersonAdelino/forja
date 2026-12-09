@@ -169,6 +169,9 @@ h1 {
 .run-hint { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
 .run-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; margin: 0; padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
 p.run-meta { display: block; }
+.run-result { padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.run-result p { margin: 0 0 8px; color: var(--muted); }
+.run-result ul { max-height: 120px; overflow: auto; margin: 0 0 8px; padding-left: 18px; font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .run-meta dt { font-family: var(--mono); font-size: 10px; }
 .run-meta dd { margin: 0; color: var(--text); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .run-error { margin: 0 0 12px; padding: 10px 14px; border-left: 2px solid var(--bad); font-size: 12px; background: var(--panel); }
@@ -239,3 +242,23 @@ p.run-meta { display: block; }
 .permission-kind, .permission-paths, .permission-timer { color: var(--muted); font-family: var(--mono); font-size: 10px; overflow-wrap: anywhere; }
 .permission-actions { display: flex; gap: 8px; }
 .log-perm { color: var(--accent); }
+.team { margin-bottom: 38px; }
+.team-form { margin-bottom: 12px; }
+.team h3 { margin: 20px 0 8px; font-size: 13px; font-weight: 600; }
+.employee-pick { display: flex; align-items: baseline; gap: 10px; padding: 2px 0 2px 10px; border: 0; border-left: 2px solid transparent; color: var(--text); background: none; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.employee-pick span { color: var(--muted); font-family: var(--mono); font-size: 10px; }
+.employee-pick[aria-pressed="true"] { border-left-color: var(--accent); }
+.employee-pick:focus-visible, .text-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.text-input { width: 100%; padding: 7px 10px; border: 1px solid var(--line); color: var(--text); background: var(--panel); font-family: var(--mono); font-size: 12px; }
+.task { border-bottom: 1px solid var(--line); }
+.task:last-child { border-bottom: 0; }
+.task-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 12px 14px; }
+.task-state { color: var(--muted); font-family: var(--mono); font-size: 10px; }
+.task-state--running, .task-state--review { color: var(--accent); }
+.task-state--accepted { color: #79c9a5; }
+.task-state--rejected { color: var(--bad); }
+.review { padding: 10px 14px; border-top: 1px solid var(--line); border-left: 2px solid var(--accent); font-size: 12px; }
+.review > p { margin: 0 0 8px; overflow-wrap: anywhere; }
+.review .run-result, .review .run-meta { padding-left: 0; padding-right: 0; margin-bottom: 8px; }
+.review-description { color: var(--muted); white-space: pre-wrap; }
+.note-text { margin: 0; min-width: 0; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }

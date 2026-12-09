@@ -1,16 +1,26 @@
 //! Shared foundation for the Genesis daemon and desktop application.
 
+mod employees;
+mod memory;
 pub mod paths;
 mod projects;
+pub mod roles;
 mod runs;
 mod storage;
+mod work_items;
 
+pub use employees::{Employee, MAX_LIST_EMPLOYEES};
+pub use memory::{MAX_NOTE_BYTES, MAX_NOTES, MAX_NOTES_TOTAL_BYTES, MemoryNote};
 pub use projects::{MAX_LIST_PROJECTS, MAX_PROJECT_NAME_CHARS, Project};
 pub use runs::{
     ERROR_EVENT, EVENTS_TRUNCATED_EVENT, MAX_LIST_RUNS, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT,
-    PERMISSION_EVENT, RECOVERED_REASON, Run, RunState, RunUpdate, Scenario, TOOL_CALL_EVENT,
+    PERMISSION_EVENT, RECOVERED_REASON, Run, RunResult, RunState, RunUpdate, Scenario,
+    TOOL_CALL_EVENT,
 };
 pub use storage::{DaemonStatus, Event, StatusRecord, Store, StoreHandle};
+pub use work_items::{
+    MAX_DESCRIPTION_BYTES, MAX_LIST_WORK_ITEMS, MAX_TITLE_CHARS, WorkItem, WorkItemState,
+};
 
 use std::path::{Path, PathBuf};
 use std::{env, io};
@@ -105,7 +115,7 @@ mod tests {
 
     #[test]
     fn version_tracks_the_workspace_package() {
-        assert_eq!(VERSION, "0.0.4");
+        assert_eq!(VERSION, "0.0.5");
     }
 
     #[test]

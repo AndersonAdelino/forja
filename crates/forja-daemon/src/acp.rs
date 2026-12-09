@@ -93,7 +93,7 @@ impl Limits {
             idle: secs("FORJA_AGENT_IDLE_SECS", default.idle),
             max: secs("FORJA_AGENT_MAX_SECS", default.max),
             step: secs("FORJA_AGENT_STEP_SECS", default.step),
-            grace: default.grace,
+            grace: secs("FORJA_AGENT_CANCEL_GRACE_SECS", default.grace),
             permission: secs("FORJA_PERMISSION_TIMEOUT_SECS", default.permission),
         }
     }
@@ -218,6 +218,8 @@ impl Runtime for AcpRuntime {
                     job.terminate();
                     let _ = reader.join();
                     let _ = drain.join();
+                    // The run must not read as finished while any of its tree still lives.
+                    job.wait_gone();
                     let outcome = driver
                         .join()
                         .unwrap_or_else(|_| Outcome::Failed("the ACP driver panicked".to_owned()));
