@@ -3,7 +3,7 @@
 - v0.0.1 Genesis: workspace, daemon, IPC, SQLite, Tauri, diagnostics, tests and Windows installer.
 - v0.0.2 Heartbeat: fake agent, supervisor, Job Objects, bounded streaming, cancellation and recovery.
 - v0.0.3 Workshop: projects, Git CLI, one worktree per execution and cleanup.
-- v0.0.4 Intelligence: first real runtime (OpenCode ACP v1 as candidate); validate alternatives as needed.
+- v0.0.4 Intelligence: first real runtime, OpenCode over ACP v1 (validated, see docs/INTELLIGENCE_VALIDATION.md), with permission modes and a prompt and permission UI; other runtimes remain to be evaluated.
 - v0.0.5 First Employee: first Full Stack Role Pack, assignment, permissions and basic memory.
 - v0.1.0 Self-Build: a real task of Forja itself → validation → PR → human approval.
 

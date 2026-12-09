@@ -8,21 +8,30 @@
 
 Forja is a local-first desktop app for software engineering. A small background daemon supervises agents on your machine, keeps their output and history, and stops them cleanly when asked. Its first customer is Forja itself.
 
-> **Early development.** No real AI agent runs yet. Today it supervises a deterministic test agent so the foundation can be proven before anything real depends on it.
+> **Early development (v0.0.4 Intelligence).** A real agent (OpenCode, over ACP) can now run in an isolated worktree of your project, with every permission request waiting for you by default. It is a first step, not a finished product: see the limits below.
 
 ![Run screen](docs/assets/run-screen.png)
 
-## What works today (v0.0.2 Heartbeat)
+## What works today (v0.0.4 Intelligence)
 
 | Capability | Detail |
 |---|---|
-| Supervised runs | One active run at a time; a second start is refused |
-| Live output | Streamed to the UI, bounded, ordered, stored in SQLite |
-| Hard cancel | Ends the whole process tree through a Windows Job Object |
-| Crash recovery | A killed daemon leaves no stray agent; the orphan run is closed, never relaunched |
-| Local and private | Authenticated named-pipe IPC with a per-user ACL; no network port |
+| Real agent | OpenCode over ACP, model `opencode-go/deepseek-v4.1-flash` by default, in a fresh git worktree of a registered project. Needs `git` and a logged-in `opencode` on this machine |
+| Prompt and live output | A prompt (up to 64 KiB) per run; messages, tool calls and errors stream into the run screen |
+| Permissions | `supervised` (default: every request waits for you, Allow once or Deny, auto-denied after 120 s), `auto_edits`, `full_access` (explicit opt-in) |
+| Cancel | Graceful (`session/cancel`), then the whole process tree is ended after 3 s |
+| Supervised runs | One active run at a time; live output, hard cancel, crash recovery, test agent still available |
+| Isolation | One git worktree per run, removed when the run ends |
+| Local and private | Authenticated named-pipe IPC with a per-user ACL; no network port. Forja never reads OpenCode's credentials |
 
-Measured on a release build (see [validation](docs/HEARTBEAT_VALIDATION.md)): first event p95 136 ms, cancel p95 12 ms, zero duplicate jobs, daemon under 3 MB with a run active.
+Honest limits (details in [docs/INTELLIGENCE_VALIDATION.md](docs/INTELLIGENCE_VALIDATION.md) and [docs/SECURITY.md](docs/SECURITY.md)):
+
+- A worktree is not a sandbox. OpenCode edits inside its worktree without asking, so permission requests are only a partial view of what it does.
+- The agent's branch and commits are deleted with the worktree; nothing the agent produces is kept yet.
+- ACP cannot rewind a session. Cancelling ends the run; it does not undo anything.
+- Forja does not log you in to OpenCode or manage its keys or quota.
+
+Earlier measurements (release build, see [Heartbeat validation](docs/HEARTBEAT_VALIDATION.md)): first event p95 136 ms on a quiet machine, cancel p95 12 ms, daemon under 3 MB with a run active.
 
 ## Install
 
@@ -63,8 +72,8 @@ After a release build, `node scripts/smoke-runs.mjs` drives the real window once
 |---|---|
 | v0.0.1 Genesis | Daemon, IPC, SQLite, desktop shell, installer (done) |
 | v0.0.2 Heartbeat | Supervised runs, cancel, recovery, run screen (done) |
-| v0.0.3 Workshop | Projects, Git, one isolated worktree per run |
-| v0.0.4 Intelligence | First real agent runtime |
+| v0.0.3 Workshop | Projects, Git, one isolated worktree per run (done) |
+| v0.0.4 Intelligence | First real agent runtime (OpenCode over ACP), permissions (this release) |
 | v0.0.5 First Employee | First role with permissions and basic memory |
 | v0.1.0 Self-Build | Forja completes a real task on itself, with human approval |
 

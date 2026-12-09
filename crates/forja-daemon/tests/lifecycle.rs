@@ -1654,6 +1654,7 @@ async fn cancelling_an_acp_run_is_graceful_then_forceful() {
         let started = Instant::now();
         let done = cancel(&mut acp.client, run.id).await;
         let took = started.elapsed();
+        eprintln!("{mode}: cancel answered after {took:?}");
         assert_eq!(done.state, RunState::Cancelled, "{mode}: {done:?}");
         assert_eq!(done.reason.as_deref(), Some("cancelled by user"));
         if slow {
