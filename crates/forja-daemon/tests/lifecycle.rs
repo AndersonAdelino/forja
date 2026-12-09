@@ -1818,8 +1818,15 @@ async fn acp_failures_end_failed_with_a_reason_and_leak_nothing() {
 #[tokio::test]
 async fn cancelling_an_acp_run_is_graceful_then_forceful() {
     // waitcancel honours session/cancel; hang ignores it until the 3 s grace is over.
+    // The answer also waits for the result to be preserved (git), so the graceful case gets a
+    // long grace: answering well before it proves the kill timer was not what ended the run.
     for (mode, slow) in [("waitcancel", false), ("hang", true)] {
-        let mut acp = AcpDaemon::new(&format!("acp-cancel-{mode}"), mode, &[]).await;
+        let env: &[(&str, &str)] = if slow {
+            &[]
+        } else {
+            &[("FORJA_AGENT_CANCEL_GRACE_SECS", "20")]
+        };
+        let mut acp = AcpDaemon::new(&format!("acp-cancel-{mode}"), mode, env).await;
         let (run, worktree) = acp.start().await;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !text_of(&journal(&mut acp.client).await, run.id, "stdout").contains("working") {
@@ -1835,7 +1842,7 @@ async fn cancelling_an_acp_run_is_graceful_then_forceful() {
         if slow {
             assert!(took >= Duration::from_millis(2800), "{mode}: {took:?}");
         } else {
-            assert!(took < Duration::from_millis(2500), "{mode}: {took:?}");
+            assert!(took < Duration::from_secs(15), "{mode}: {took:?}");
         }
         acp.assert_nothing_leaked(&run, &worktree);
         acp.stop().await;

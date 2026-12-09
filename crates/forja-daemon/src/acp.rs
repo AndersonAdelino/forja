@@ -93,7 +93,7 @@ impl Limits {
             idle: secs("FORJA_AGENT_IDLE_SECS", default.idle),
             max: secs("FORJA_AGENT_MAX_SECS", default.max),
             step: secs("FORJA_AGENT_STEP_SECS", default.step),
-            grace: default.grace,
+            grace: secs("FORJA_AGENT_CANCEL_GRACE_SECS", default.grace),
             permission: secs("FORJA_PERMISSION_TIMEOUT_SECS", default.permission),
         }
     }
