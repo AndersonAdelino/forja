@@ -1,7 +1,8 @@
 // Drives the release desktop window over WebView2's local debugging port: start, stream, cancel,
 // failure, truncation, an OpenCode-runtime run against the FAKE ACP server (message, tool call, a
-// pending permission that is denied, run finishes; no real LLM or login), daemon stop (must stay
-// stopped) and reconnect. Opens one window briefly. Honors CARGO_TARGET_DIR for the release dir.
+// pending permission that is denied, run finishes; no real LLM or login), an employee (hire, memory
+// note, task, start, deny, review, accept, delete, remove), daemon stop (must stay stopped) and
+// reconnect. Opens one window briefly. Honors CARGO_TARGET_DIR for the release dir.
 // Usage: node scripts/smoke-runs.mjs [--axe <axe.min.js>] [--screenshot <file.png>]
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -192,6 +193,59 @@ try {
   assert.equal(await evaluate(`document.querySelector(".permissions") === null`), true);
   passed("opencode runtime (fake ACP): message, tool call, pending permission, deny, run finishes");
   await choose("#runtime", "Test agent (fake)");
+
+  // First Employee (fake ACP): the task's run uses the same live view and permission panel.
+  await type("#employee-name", "Ada");
+  await click("Hire");
+  await shows(".team .project-list", "Ada");
+  await typeArea("#note", "password=hunter2");
+  await click("Add note");
+  await shows(".memory .run-error", "password or key");
+  await typeArea("#note", "end every file with the line # forja");
+  await click("Add note");
+  await shows(".memory .project-list", "# forja");
+  await shows(".memory .run-hint", "1 / 50 notes");
+  passed("employee hired, memory note added, credential-looking note refused in plain words");
+  await type("#task-title", "Say hello");
+  await typeArea("#task-description", "Create hello.txt containing hi");
+  await click("Create task");
+  await shows(".task-state", "Open");
+  await click("Start task");
+  await shows(".permissions", "Waiting for you");
+  await shows(".task-state", "Running");
+  await shows(".run-list .run-item[aria-current=true] .run-name", "OpenCode");
+  assert.equal(await evaluate(`[...document.querySelectorAll(".tasks button")].some((b) => b.textContent.trim() === "Delete task")`), false, "a running task cannot be deleted");
+  const runningViolations = await axe();
+  await click("Deny");
+  await shows(".run-summary", "Succeeded");
+  await shows(".log", "perm=reject");
+  await shows(".task-state", "Waiting for your review");
+  await shows(".review", "Succeeded");
+  await shows(".review", "No changes");
+  await shows(".review", "Create hello.txt containing hi");
+  const reviewViolations = await axe();
+  passed("task started, permission denied, task waits for review with its evidence");
+  await click("Accept");
+  await shows(".task-state", "Accepted");
+  assert.equal(await evaluate(`document.querySelector(".review") === null`), true);
+  passed("task accepted");
+  await click("Remove employee");
+  await click("Remove employee");
+  await shows(".team .run-error", "still has tasks");
+  await click("Keep");
+  await click("Delete task");
+  await shows(".project-confirm", "result branches stay");
+  const confirmViolations = await axe();
+  await click("Delete task");
+  await shows(".tasks", "No tasks yet");
+  await click("Delete note");
+  await click("Delete note");
+  await shows(".memory .run-hint", "0 / 50 notes");
+  await click("Remove employee");
+  await click("Remove employee");
+  await shows(".team", "No employees");
+  passed("task and note deleted, employee removed after confirmation");
+
   await click("Remove");
   await shows(".project-confirm", "Files on disk are not deleted");
   await click("Remove");
@@ -208,7 +262,9 @@ try {
     await shows(".run-summary", "Cancelled");
   }
 
-  const violations = option("--axe") ? [...agentViolations, ...(await axe())] : null;
+  const violations = option("--axe")
+    ? [...agentViolations, ...runningViolations, ...reviewViolations, ...confirmViolations, ...(await axe())]
+    : null;
 
   assert.equal(forjad("stop").status, 0);
   await shows(".connection-label", "Offline");
@@ -220,6 +276,12 @@ try {
   await shows(".connection-label", "Online");
   await shows(".run-list", "Cancelled");
   passed("reconnects with history");
+  // A new window knows nothing about earlier runs: the labels come from the run records.
+  await evaluate("location.reload()");
+  await shows(".connection-label", "Online");
+  await shows(".run-list", "OpenCode");
+  assert.equal(await evaluate(`[...document.querySelectorAll(".run-name")].filter((n) => n.textContent === "OpenCode").length`), 2);
+  passed("opencode runs keep their label after a reload");
 
   console.log(JSON.stringify({ passed: checks, axeViolations: violations }, null, 2));
   socket.close();

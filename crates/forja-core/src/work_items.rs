@@ -196,6 +196,33 @@ pub(crate) fn decide(connection: &mut Connection, id: u64, accept: bool) -> io::
     Ok(item)
 }
 
+/// Deletes the item record only. Its runs, the journal and result branches stay; ids are never
+/// reused. Refused while it runs.
+pub(crate) fn delete(connection: &mut Connection, id: u64) -> io::Result<WorkItem> {
+    let now = now()?;
+    let transaction = connection.transaction().map_err(sql_error)?;
+    let item = get(&transaction, id)?;
+    if item.state == WorkItemState::Running {
+        return Err(conflict("a running work item cannot be deleted"));
+    }
+    transaction
+        .execute(
+            "DELETE FROM work_items WHERE id = ?1",
+            params![id_to_sql(id)?],
+        )
+        .map_err(sql_error)?;
+    let payload = serde_json::json!({ "work_item_id": id });
+    transaction
+        .execute(
+            "INSERT INTO events (event_type, payload_json, created_at)
+             VALUES ('work_item_deleted', ?1, ?2)",
+            params![payload.to_string(), now],
+        )
+        .map_err(sql_error)?;
+    transaction.commit().map_err(sql_error)?;
+    Ok(item)
+}
+
 /// Links a just-inserted run to its item. Call inside the transaction that inserts the run.
 pub(crate) fn begin_run(connection: &Connection, id: u64, run_id: u64, now: i64) -> io::Result<()> {
     let item = get(connection, id)?;
@@ -402,6 +429,34 @@ mod tests {
         assert_eq!(kind(run(&mut db, item.id)), ErrorKind::AlreadyExists);
         assert_eq!(kind(run(&mut db, 99)), ErrorKind::NotFound);
         assert_eq!(runs::list(&db, 50).unwrap().len(), before);
+    }
+
+    #[test]
+    fn deleting_a_task_keeps_its_runs_and_frees_the_employee() {
+        let mut db = database();
+        let item = create(&mut db, 1, "t", "d").unwrap();
+        let started = run(&mut db, item.id).unwrap();
+        assert_eq!(kind(delete(&mut db, item.id)), ErrorKind::AlreadyExists);
+        end(&mut db, started.id, RunState::Failed);
+        assert_eq!(delete(&mut db, item.id).unwrap().id, item.id);
+        assert_eq!(kind(get(&db, item.id)), ErrorKind::NotFound);
+        assert_eq!(kind(delete(&mut db, item.id)), ErrorKind::NotFound);
+        let kept = runs::get(&db, started.id).unwrap().unwrap();
+        assert_eq!(kept.work_item_id, Some(item.id));
+        let journaled: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE event_type LIKE 'work_item%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // open, running, review, deleted.
+        assert_eq!(journaled, 4);
+        // A new item never takes the id the old runs point at.
+        let next = create(&mut db, 1, "u", "").unwrap();
+        assert!(next.id > item.id);
+        delete(&mut db, next.id).unwrap();
+        employees::remove(&mut db, 1).unwrap();
     }
 
     #[test]

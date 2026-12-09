@@ -1,4 +1,4 @@
-// Types and thin invoke wrappers for employee memory notes (FOR-38). No UI yet: FOR-39.
+// Types and thin invoke wrappers for employee memory notes (FOR-38).
 import { invoke } from "@tauri-apps/api/core";
 
 /**

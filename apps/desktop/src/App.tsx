@@ -136,7 +136,7 @@ export default function App() {
           <span className="brand-mark" aria-hidden="true">F</span>
           <span>FORJA</span>
         </a>
-        <div className="release">INTELLIGENCE <span>/</span> v{snapshot?.version ?? "0.0.4"}</div>
+        <div className="release">FIRST EMPLOYEE <span>/</span> v{snapshot?.version ?? "0.0.5"}</div>
       </header>
 
       <section className="hero" id="overview" aria-labelledby="page-title">
@@ -144,7 +144,7 @@ export default function App() {
           <p className="eyebrow">Local execution · Windows</p>
           <h1 id="page-title">Core under control.</h1>
           <p className="intro">
-            Start the test agent, follow its output and cancel at any time. No cloud.
+            Hire an employee, give it a task, and review what it did. No cloud.
           </p>
         </div>
         <div className={`connection connection--${connection}`} role="status" aria-live="polite">

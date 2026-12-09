@@ -1,4 +1,4 @@
-// Types and thin invoke wrappers for work items (FOR-37). No UI yet: FOR-39 builds it.
+// Types and thin invoke wrappers for work items (FOR-37).
 import { invoke } from "@tauri-apps/api/core";
 
 /** `review` means a run ended (however it ended). Only the human accepts or rejects. */
@@ -35,3 +35,6 @@ export const startWorkItem = (id: number, permissionMode: "supervised" | "auto_e
 export const acceptWorkItem = (id: number) => invoke<WorkItem>("accept_work_item", { id });
 
 export const rejectWorkItem = (id: number) => invoke<WorkItem>("reject_work_item", { id });
+
+/** Deletes only the task record; runs and result branches stay. Refused while it runs. */
+export const deleteWorkItem = (id: number) => invoke<WorkItem>("delete_work_item", { id });
