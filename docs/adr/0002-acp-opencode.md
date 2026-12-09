@@ -98,7 +98,7 @@ Read via `gh api` from `pingdotgg/t3code`: `packages/effect-acp` (`protocol.ts`,
 - A termination error is delivered to all pending requests when the process ends.
 - Version differences are absorbed in a compat layer instead of the core types.
 
-T3 Code licence was not checked; nothing was copied. Check before borrowing any more than ideas (docs/SECURITY.md).
+T3 Code is MIT (GitHub licence API); nothing was copied. Check again before borrowing more than ideas (docs/SECURITY.md).
 
 ## Decisions
 
