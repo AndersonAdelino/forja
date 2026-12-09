@@ -1,0 +1,82 @@
+# Windows CI: the same deterministic gates run locally before a release (README, scripts/).
+name: CI
+
+on:
+  push:
+    branches: [main, "foundation/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # gitleaks scans every commit, so it needs the full history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # rustup reads rust-toolchain.toml (channel and components).
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          # Version comes from "packageManager" in this file.
+          package_json_file: apps/desktop/package.json
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deny@0.22.2
+
+      - name: Install gitleaks 8.30.1
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "gitleaks.zip"
+          Invoke-WebRequest -Uri "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e") { throw "gitleaks checksum mismatch: $hash" }
+          $dir = Join-Path $env:RUNNER_TEMP "gitleaks"
+          Expand-Archive -Path $zip -DestinationPath $dir
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      # forja-desktop bundles the real daemon and fake-agent as Tauri sidecars.
+      - name: Build sidecars
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-sidecar.ps1
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+      - name: pnpm install
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      # build = tsc --noEmit (typecheck) + vite build.
+      - name: pnpm build
+        run: pnpm --dir apps/desktop build
+
+      - name: Security checks
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-security.ps1
