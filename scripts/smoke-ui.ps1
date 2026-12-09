@@ -31,7 +31,7 @@ function Wait-DaemonStartup {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while ($true) {
         if (Test-Path $LogPath) {
-            $matches = [regex]::Matches((Get-Content $LogPath -Raw), "daemon started; version=0\.0\.1; pid=(\d+)")
+            $matches = [regex]::Matches((Get-Content $LogPath -Raw), "daemon started; version=[\d.]+; pid=(\d+)")
             if ($matches.Count -ge $ExpectedCount) {
                 return $matches[$ExpectedCount - 1]
             }

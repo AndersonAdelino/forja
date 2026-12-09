@@ -25,7 +25,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
-# Test-only stand-in for an agent. Not bundled by the installer.
+# Deterministic stand-in for an agent. Bundled so the Heartbeat run screen works when installed.
 [[bin]]
 name = "fake-agent"
 path = "src/bin/fake_agent.rs"

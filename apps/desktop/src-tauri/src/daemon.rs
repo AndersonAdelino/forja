@@ -246,7 +246,7 @@ mod tests {
                 .respond(&Response::success(
                     ping.request_id,
                     ResponseBody::Pong {
-                        daemon_version: "0.0.1".to_owned(),
+                        daemon_version: "0.0.2".to_owned(),
                     },
                 ))
                 .await
@@ -257,7 +257,7 @@ mod tests {
                 .respond(&Response::success(
                     diagnostics.request_id,
                     ResponseBody::Diagnostics(DaemonMetrics {
-                        daemon_version: "0.0.1".to_owned(),
+                        daemon_version: "0.0.2".to_owned(),
                         process_id: 42,
                         uptime_seconds: 3,
                         private_bytes: 1024,
@@ -288,7 +288,7 @@ mod tests {
 
         let mut manager = DaemonManager::new();
         let snapshot = manager.snapshot(&paths).await.unwrap();
-        assert_eq!(snapshot.version, "0.0.1");
+        assert_eq!(snapshot.version, "0.0.2");
         assert_eq!(snapshot.daemon.private_bytes, 1024);
         assert_eq!(snapshot.events.len(), 1);
         task.await.unwrap();
