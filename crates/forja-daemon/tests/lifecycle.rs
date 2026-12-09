@@ -806,7 +806,12 @@ async fn wait_for_state(client: &mut IpcClient, id: u64, expected: RunState) -> 
         match client.call(IpcCommand::GetRun { id }).await.unwrap() {
             ResponseBody::Run(run) if run.state == expected => return run,
             ResponseBody::Run(run) => {
-                assert!(Instant::now() < deadline, "run stuck in {:?}", run.state);
+                assert!(
+                    Instant::now() < deadline,
+                    "run stuck in {:?}: {:?}",
+                    run.state,
+                    run.reason
+                );
             }
             other => panic!("unexpected get response: {other:?}"),
         }
