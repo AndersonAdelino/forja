@@ -1,75 +1,85 @@
 # Forja
 
-**The Autonomous Software Factory. Built to build.**
+**The autonomous software factory. Built to build.**
 
-Forja is a local-first desktop software factory, dedicated exclusively to software engineering. Its first customer is Forja itself.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/AndersonAdelino/forja?include_prereleases)](https://github.com/AndersonAdelino/forja/releases)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4)
 
-Free and open source under the [Apache License 2.0](LICENSE). Early development: not ready for real work.
+Forja is a local-first desktop app for software engineering. A small background daemon supervises agents on your machine, keeps their output and history, and stops them cleanly when asked. Its first customer is Forja itself.
 
-## Status
+> **Early development.** No real AI agent runs yet. Today it supervises a deterministic test agent so the foundation can be proven before anything real depends on it.
 
-- **Genesis (v0.0.1):** Windows foundation. Rust, independent daemon, Tauri 2, React/TypeScript, authenticated local IPC, SQLite and diagnostics.
-- **Heartbeat (v0.0.2, in progress):** supervised test agent, process-tree containment, bounded output streaming, cancel and crash recovery.
+![Run screen](docs/assets/run-screen.png)
 
-No real AI agent runs yet.
+## What works today (v0.0.2 Heartbeat)
 
-## Development
+| Capability | Detail |
+|---|---|
+| Supervised runs | One active run at a time; a second start is refused |
+| Live output | Streamed to the UI, bounded, ordered, stored in SQLite |
+| Hard cancel | Ends the whole process tree through a Windows Job Object |
+| Crash recovery | A killed daemon leaves no stray agent; the orphan run is closed, never relaunched |
+| Local and private | Authenticated named-pipe IPC with a per-user ACL; no network port |
 
-Windows prerequisites: Rust MSVC (toolchain pinned in `rust-toolchain.toml`), Node.js and pnpm.
+Measured on a release build (see [validation](docs/HEARTBEAT_VALIDATION.md)): first event p95 136 ms, cancel p95 12 ms, zero duplicate jobs, daemon under 3 MB with a run active.
+
+## Install
+
+Download `Forja_<version>_x64-setup.exe` from [Releases](https://github.com/AndersonAdelino/forja/releases). Windows 10/11, per-user install, no admin rights. The installer is **not code-signed yet**, so Windows SmartScreen may warn.
+
+Uninstalling keeps your data in `%LOCALAPPDATA%\com.zenithon.forja`.
+
+## Build from source
+
+Prerequisites: Rust (MSVC, pinned in `rust-toolchain.toml`), Node.js and pnpm.
+
+```powershell
+pnpm --dir apps/desktop build:sidecar     # once on a fresh clone
+pnpm --dir apps/desktop install --frozen-lockfile
+pnpm --dir apps/desktop tauri build       # installer in target/release/bundle/nsis
+```
+
+Run the daemon on its own:
+
+```powershell
+cargo run -p forja-daemon -- run          # also: status, diagnostics, stop
+```
+
+## Test
 
 ```powershell
 cargo fmt --all --check
-cargo check --workspace --all-targets
-cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-security.ps1   # cargo-deny, pnpm audit, gitleaks
 ```
 
-The desktop crate expects the sidecar binaries; build them first on a fresh clone:
+After a release build, `node scripts/smoke-runs.mjs` drives the real window once.
 
-```powershell
-pnpm --dir apps/desktop build:sidecar
-```
+## Roadmap
 
-Security (dependencies, licenses and secrets; needs `cargo-deny`, `pnpm` and `gitleaks`):
+| Version | Goal |
+|---|---|
+| v0.0.1 Genesis | Daemon, IPC, SQLite, desktop shell, installer (done) |
+| v0.0.2 Heartbeat | Supervised runs, cancel, recovery, run screen (done) |
+| v0.0.3 Workshop | Projects, Git, one isolated worktree per run |
+| v0.0.4 Intelligence | First real agent runtime |
+| v0.0.5 First Employee | First role with permissions and basic memory |
+| v0.1.0 Self-Build | Forja completes a real task on itself, with human approval |
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-security.ps1
-```
-
-Daemon in the foreground, controlled from another terminal:
-
-```powershell
-cargo run -p forja-daemon -- run
-cargo run -p forja-daemon -- status
-cargo run -p forja-daemon -- diagnostics
-cargo run -p forja-daemon -- stop
-```
-
-Data lives in `%LOCALAPPDATA%\com.zenithon.forja`. `FORJA_DATA_DIR` selects an isolated directory for tests. IPC uses a named pipe with a per-user ACL and a random token in `ipc-token`; no TCP port is opened. The protocol is versioned and caps each frame at 64 KiB.
-
-Desktop:
-
-```powershell
-pnpm --dir apps/desktop install --frozen-lockfile
-pnpm --dir apps/desktop build
-pnpm --dir apps/desktop tauri build --no-bundle
-```
-
-After a release build, `node scripts/smoke-runs.mjs` drives the real window (it opens and closes once).
+Details in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Documentation
 
-- [Vision](docs/VISION.md)
-- [Principles](docs/PRINCIPLES.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Operating model](docs/OPERATING_MODEL.md)
-- [Performance](docs/PERFORMANCE.md)
-- [Security](docs/SECURITY.md)
-- [Roadmap](docs/ROADMAP.md)
-- [Initial technical decision](docs/adr/0001-technical-foundation.md)
+[Vision](docs/VISION.md) · [Principles](docs/PRINCIPLES.md) · [Architecture](docs/ARCHITECTURE.md) · [Operating model](docs/OPERATING_MODEL.md) · [Performance](docs/PERFORMANCE.md) · [Security](docs/SECURITY.md) · [Technical decision](docs/adr/0001-technical-foundation.md)
 
-Historical records, in Portuguese: [Genesis benchmark](docs/GENESIS_BENCHMARK.md), [installer](docs/GENESIS_INSTALLER.md), [validation](docs/GENESIS_VALIDATION.md) and the research notes in `docs/research/`.
+Historical records are in Portuguese: Genesis [benchmark](docs/GENESIS_BENCHMARK.md), [installer](docs/GENESIS_INSTALLER.md), [validation](docs/GENESIS_VALIDATION.md) and `docs/research/`.
+
+## Contributing
+
+Issues and discussion are welcome. Agents and humans follow [AGENTS.md](AGENTS.md): small commits, tests with evidence, and no merge or release without human approval.
 
 ## License
 
-Copyright 2026 Zenithon LTDA. Licensed under the [Apache License 2.0](LICENSE).
+Copyright 2026 Zenithon LTDA. Licensed under the [Apache License 2.0](LICENSE). Third-party notices: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
