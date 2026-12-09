@@ -805,9 +805,11 @@ fn note(id: &str, ask: &Ask, decision: &'static str, source: &str) -> Permission
     }
 }
 
+/// The agent's error text ends up in the run's reason, which is stored and shown unmasked.
 fn failure(method: &str, error: &Value) -> String {
     let message = error["message"].as_str().unwrap_or("unknown error");
-    format!("{method} failed: {}", cap(message, MAX_TOOL_BYTES))
+    let message = crate::output::redact(&cap(message, MAX_TOOL_BYTES));
+    format!("{method} failed: {message}")
 }
 
 fn cap(text: &str, max: usize) -> String {
@@ -1185,6 +1187,10 @@ mod tests {
                 .any(|e| matches!(e, Event::Error(m) if m.contains("boom")))
         );
         assert_eq!(end(&seen).reason, EndReason::Failed);
+        // The agent's error text becomes the run's reason, which is shown and stored as is.
+        let detail = end(&seen).detail.clone().unwrap_or_default();
+        assert!(detail.contains("boom"), "{detail}");
+        assert!(!detail.contains("promptfailsecret"), "{detail}");
     }
 
     #[test]

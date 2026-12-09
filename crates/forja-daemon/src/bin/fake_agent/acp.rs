@@ -134,7 +134,7 @@ pub fn run(mode: &str) -> ExitCode {
                 }
                 if mode == "promptfail" || mode == "toolsfail" {
                     send(
-                        &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"boom"}}),
+                        &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"boom: rejected api_key=sk-promptfailsecret1234567890"}}),
                     );
                     continue;
                 }
