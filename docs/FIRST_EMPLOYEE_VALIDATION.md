@@ -91,6 +91,6 @@ Reproduced on the base commit `70186c1` (branch `employee/v0.0.5`, without FOR-3
 
 Found after the checks above. Two causes: `TerminateJobObject` is asynchronous, so a run could be recorded as finished while processes of its tree were still alive (product bug, fixed, with a regression test); and git-heavy requests crossed fixed 5 s and 10 s deadlines on slow windows (client timeouts and test waits raised to 30 s). The lifecycle suite then passed 20 of 20 consecutive runs on the fix branch, and `cargo test --workspace --exclude forja-desktop` passed on the merged branch.
 
-The installer listed above was rebuilt after this fix. The installer, upgrade, rollback, UI smoke, real-agent and benchmark checks in this document were run on the build before it and were not repeated.
+The installer listed above was rebuilt after this fix. The installer smoke (`scripts/smoke-installer.ps1`) was repeated on the rebuilt installer and passed. The upgrade, rollback, UI smoke, real-agent and benchmark checks in this document were run on the build before it and were not repeated.
 
 Not reproduced: an agent surviving a hard daemon kill. The cause of the slow windows on the test machine is unknown.
