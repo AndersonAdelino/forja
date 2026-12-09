@@ -1,4 +1,4 @@
-// Types and thin invoke wrappers for employees (FOR-36). No UI yet: FOR-39 builds it.
+// Types and thin invoke wrappers for employees (FOR-36).
 import { invoke } from "@tauri-apps/api/core";
 
 /** A persistent identity of one project. Not a process, session or model. */

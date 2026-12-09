@@ -2,32 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { DaemonEvent } from "./App";
 import Projects, { readable, type Project } from "./Projects";
+import RunResult, { STATES, type Run } from "./RunResult";
+import Team from "./Team";
 import {
   PERMISSION_EVENT, answerPermission, listPendingPermissions,
   type PendingPermission, type PermissionEventPayload, type PermissionMode,
 } from "./permissions";
-
-type RunState = "starting" | "running" | "succeeded" | "failed" | "cancelled";
-
-type Run = {
-  id: number;
-  state: RunState;
-  scenario: { name: string };
-  exit_code: number | null;
-  reason: string | null;
-  created_at: number;
-  updated_at: number;
-  project_id: number | null;
-  branch: string | null;
-  worktree_path: string | null;
-  result:
-    | { status: "kept"; files: string[]; total_files: number }
-    | { status: "no_changes" }
-    | { status: "preserved"; error: string }
-    | { status: "discarded" }
-    | null;
-  work_item_id: number | null;
-};
 
 type Chunk = { seq: number; kind: "stdout" | "stderr" | "note" | "tool" | "error" | "perm"; text: string };
 
@@ -57,9 +37,12 @@ const NAMES: Record<string, string> = {
   stream: "Lines", hang: "Long running", tree: "Process tree", crash: "Crash", flood: "Large output", silent: "Silent", touch: "Write a file",
 };
 
-const STATES: Record<RunState, string> = {
-  starting: "Starting", running: "Running", succeeded: "Succeeded", failed: "Failed", cancelled: "Cancelled",
-};
+// The run record has no runtime field. Task runs carry a work item; this window's opencode form
+// is the only thing that records the zero-length silent scenario.
+const runName = (run: Run) =>
+  run.work_item_id !== null || (run.scenario.name === "silent" && run.scenario.ms === 0)
+    ? "OpenCode"
+    : (NAMES[run.scenario.name] ?? run.scenario.name);
 
 const active = (run: Run) => run.state === "starting" || run.state === "running";
 
@@ -108,7 +91,7 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   const [now, setNow] = useState(() => Date.now());
   const [answering, setAnswering] = useState(false);
   const [permError, setPermError] = useState("");
-  const agentRuns = useRef(new Set<number>());
+  const section = useRef<HTMLElement>(null);
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(false);
   const [error, setError] = useState("");
@@ -121,6 +104,11 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   const poll = useCallback(async () => {
     // The state is read before the output: a finished run has all of its output journaled.
     const next = await invoke<Run[]>("list_runs");
+    // A task's run can be older than the newest ones the list carries.
+    if (selected !== null && !next.some((run) => run.id === selected)) {
+      const older = await invoke<Run>("get_run", { id: selected }).catch(() => null);
+      if (older) next.push(older);
+    }
     setRuns(next);
     setProjects(await invoke<Project[]>("list_projects"));
     const id = selected ?? next[0]?.id ?? null;
@@ -221,14 +209,26 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
     setAnswering(false);
   };
 
+  const adopt = (run: Run) => {
+    setRuns((current) => [run, ...current.filter((other) => other.id !== run.id)].sort((a, b) => b.id - a.id));
+    setSelected(run.id);
+  };
+
+  // From a task: show that run (live output, permission panel) and bring it into view.
+  const openRun = (id: number) => {
+    invoke<Run>("get_run", { id })
+      .then((run) => {
+        adopt(run);
+        section.current?.scrollIntoView();
+      })
+      .catch((failure) => setError(readable(failure)));
+  };
+
   const act = async (work: () => Promise<Run>) => {
     setBusy(true);
     setError("");
     try {
-      const run = await work();
-      if (runtime === "opencode") agentRuns.current.add(run.id);
-      setRuns((current) => [run, ...current.filter((other) => other.id !== run.id)].sort((a, b) => b.id - a.id));
-      setSelected(run.id);
+      adopt(await work());
     } catch (failure) {
       const text = String(failure);
       setError(text.startsWith("Conflict") ? "A run is already active. Cancel it or wait for it to finish." : readable(text));
@@ -237,30 +237,6 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   };
 
   const current = runs.find((run) => run.id === (selected ?? runs[0]?.id));
-  // The list omits file names; they are fetched for the run on screen only.
-  const [changed, setChanged] = useState<{ id: number; files: string[] }>({ id: 0, files: [] });
-  const [discarding, setDiscarding] = useState<number | null>(null);
-  const keptId = current?.result?.status === "kept" ? current.id : null;
-  useEffect(() => {
-    setDiscarding(null);
-    if (keptId === null) return;
-    invoke<Run>("get_run", { id: keptId })
-      .then((run) => setChanged({ id: keptId, files: run.result?.status === "kept" ? run.result.files : [] }))
-      .catch(() => setChanged({ id: 0, files: [] }));
-  }, [keptId]);
-  const files = current && changed.id === current.id ? changed.files : [];
-  const discard = async (id: number) => {
-    setBusy(true);
-    setError("");
-    try {
-      const run = await invoke<Run>("discard_result", { id });
-      setRuns((all) => all.map((other) => (other.id === run.id ? run : other)));
-    } catch (failure) {
-      setError(readable(String(failure)));
-    }
-    setDiscarding(null);
-    setBusy(false);
-  };
   const hasActive = runs.some(active);
   const refreshProjects = async () => setProjects(await invoke<Project[]>("list_projects"));
   // A removed project falls back to "No project".
@@ -278,10 +254,17 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   return (
     <>
     <Projects projects={projects} online={online} onChange={refreshProjects} />
-    <section className="runs" aria-labelledby="runs-title">
+    <Team
+      projects={projects}
+      online={online}
+      runsKey={runs.map((run) => `${run.id}:${run.state}:${run.result?.status}`).join()}
+      runActive={hasActive}
+      onOpenRun={openRun}
+    />
+    <section className="runs" aria-labelledby="runs-title" ref={section}>
       <div className="section-heading">
         <div>
-          <p className="eyebrow">Test agent</p>
+          <p className="eyebrow">Agent runs</p>
           <h2 id="runs-title">Runs</h2>
         </div>
         <div className="run-controls">
@@ -373,7 +356,7 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
                   onClick={() => setSelected(run.id)}
                 >
                   <span>#{run.id}</span>
-                  <span className="run-name">{agentRuns.current.has(run.id) ? "OpenCode" : (NAMES[run.scenario.name] ?? run.scenario.name)}</span>
+                  <span className="run-name">{runName(run)}</span>
                   <span className={`badge badge--${run.state}`}>{STATES[run.state]}</span>
                 </button>
               </li>
@@ -408,39 +391,11 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
                 {current.worktree_path && (active(current) || current.result?.status === "preserved") && (<><dt>Worktree</dt><dd>{current.worktree_path}</dd></>)}
               </dl>
             )}
-            {current.result?.status === "no_changes" && <p className="run-meta">No changes: the worktree and branch were removed.</p>}
-            {current.result?.status === "discarded" && <p className="run-meta">Result discarded: the branch was deleted.</p>}
-            {current.result?.status === "preserved" && (
-              <p className="run-warning" role="note">
-                The changes could not be committed, so nothing was deleted: the worktree and branch are still there. {current.result.error}
-              </p>
-            )}
-            {current.result?.status === "kept" && (
-              <section className="run-result" aria-label="Kept result">
-                <p>Changes kept on branch {current.branch}. Changed files: {current.result.total_files}.</p>
-                {files.length > 0 && (
-                  <ul tabIndex={0} aria-label="Changed files">
-                    {files.map((file) => <li key={file}>{file}</li>)}
-                    {current.result.total_files > files.length && <li>and {current.result.total_files - files.length} more</li>}
-                  </ul>
-                )}
-                {discarding === current.id ? (
-                  <div className="permission-actions" role="group" aria-label="Confirm discard">
-                    <span role="alert">Delete {current.branch} and its changes? Forja cannot undo this.</span>
-                    <button type="button" className="refresh-button danger-button" disabled={busy || !online} onClick={() => void discard(current.id)}>
-                      Delete branch
-                    </button>
-                    <button type="button" className="refresh-button" disabled={busy} onClick={() => setDiscarding(null)} autoFocus>
-                      Keep
-                    </button>
-                  </div>
-                ) : (
-                  <button type="button" className="refresh-button danger-button" disabled={busy || !online} onClick={() => setDiscarding(current.id)}>
-                    Discard
-                  </button>
-                )}
-              </section>
-            )}
+            <RunResult
+              run={current}
+              online={online}
+              onDiscarded={(run) => setRuns((all) => all.map((other) => (other.id === run.id ? run : other)))}
+            />
             {pending.runId === current.id && pending.items.length > 0 && (
               <section className="permissions" aria-labelledby="perm-title">
                 <h3 id="perm-title">
