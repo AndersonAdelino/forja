@@ -28,7 +28,7 @@ function Get-DaemonPid {
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     while ($true) {
         if (Test-Path $logPath) {
-            $match = [regex]::Match((Get-Content $logPath -Raw), "daemon started; version=0\.0\.1; pid=(\d+)")
+            $match = [regex]::Match((Get-Content $logPath -Raw), "daemon started; version=[\d.]+; pid=(\d+)")
             if ($match.Success) {
                 return [int]$match.Groups[1].Value
             }

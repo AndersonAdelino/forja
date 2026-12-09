@@ -1,5 +1,5 @@
 param(
-    [string]$InstallerPath = (Join-Path $PSScriptRoot "..\target\release\bundle\nsis\Forja_0.0.1_x64-setup.exe")
+    [string]$InstallerPath = (Join-Path $PSScriptRoot "..\target\release\bundle\nsis\Forja_0.0.2_x64-setup.exe")
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,7 +50,7 @@ function Get-DaemonPid {
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     while ($true) {
         if (Test-Path $logPath) {
-            $match = [regex]::Match((Get-Content $logPath -Raw), "daemon started; version=0\.0\.1; pid=(\d+)")
+            $match = [regex]::Match((Get-Content $logPath -Raw), "daemon started; version=[\d.]+; pid=(\d+)")
             if ($match.Success) {
                 return [int]$match.Groups[1].Value
             }
@@ -87,7 +87,8 @@ try {
     $installedForja = Join-Path $installDirectory "forja.exe"
     $installedForjad = Join-Path $installDirectory "forjad.exe"
     $uninstaller = Join-Path $installDirectory "uninstall.exe"
-    foreach ($requiredFile in @($installedForja, $installedForjad, $uninstaller)) {
+    $installedAgent = Join-Path $installDirectory "fake-agent.exe"
+    foreach ($requiredFile in @($installedForja, $installedForjad, $installedAgent, $uninstaller)) {
         if (-not (Test-Path $requiredFile)) {
             throw "Required installed file is missing: $requiredFile"
         }
@@ -124,7 +125,7 @@ try {
     while ((Test-Path $installedForjad) -and [DateTime]::UtcNow -lt $uninstallDeadline) {
         Start-Sleep -Milliseconds 100
     }
-    if ((Test-Path $installedForja) -or (Test-Path $installedForjad)) {
+    if ((Test-Path $installedForja) -or (Test-Path $installedForjad) -or (Test-Path $installedAgent)) {
         throw "Installed binaries remained after uninstall"
     }
 

@@ -1,7 +1,12 @@
 //! Shared foundation for the Genesis daemon and desktop application.
 
+mod runs;
 mod storage;
 
+pub use runs::{
+    MAX_LIST_RUNS, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run, RunState,
+    RunUpdate, Scenario,
+};
 pub use storage::{DaemonStatus, Event, StatusRecord, Store, StoreHandle};
 
 use std::path::{Path, PathBuf};
@@ -30,7 +35,7 @@ impl AppPaths {
             )
         })?;
         Ok(Self::at(
-            PathBuf::from(local_app_data).join("com.groupia.forja"),
+            PathBuf::from(local_app_data).join("com.zenithon.forja"),
         ))
     }
 
@@ -97,7 +102,7 @@ mod tests {
 
     #[test]
     fn version_tracks_the_workspace_package() {
-        assert_eq!(VERSION, "0.0.1");
+        assert_eq!(VERSION, "0.0.2");
     }
 
     #[test]

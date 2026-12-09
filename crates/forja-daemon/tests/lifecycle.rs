@@ -6,7 +6,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use forja_core::{AppPaths, DaemonStatus, Store};
+use forja_core::{
+    AppPaths, DaemonStatus, Event, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run,
+    RunState, Scenario, Store,
+};
 use forja_protocol::{
     Command as IpcCommand, ErrorCode, IpcClient, Request, ResponseBody, ResponsePayload,
 };
@@ -39,7 +42,7 @@ fn daemon_enforces_single_instance_and_stops_cleanly() {
     runtime.block_on(async {
         let paths = AppPaths::at(directory.path());
         for attempt in 0..2 {
-            let mut client = IpcClient::connect(&paths).await.unwrap();
+            let mut client = connect_when_ready(&paths).await;
             if attempt == 0 {
                 let response = client
                     .request(Request {
@@ -105,6 +108,581 @@ fn daemon_enforces_single_instance_and_stops_cleanly() {
     assert_eq!(log.matches("daemon started").count(), 1, "{log}");
     assert_eq!(log.matches("daemon stopped cleanly").count(), 1, "{log}");
     wait_for_status(directory.path(), "stopped", Duration::from_secs(2));
+}
+
+#[test]
+fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
+    let directory = TestDirectory::new("runs");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+
+        let first = start(&mut client, Scenario::Silent { ms: 1500 }).await;
+        assert_eq!(first.state, RunState::Running);
+        assert!(first.pid.is_some());
+
+        let refused = error_code(
+            &mut client,
+            IpcCommand::StartRun {
+                scenario: Scenario::Stream { lines: 1 },
+            },
+        )
+        .await;
+        assert_eq!(refused, ErrorCode::Conflict);
+
+        let done = wait_for_state(&mut client, first.id, RunState::Succeeded).await;
+        assert_eq!(done.exit_code, Some(0));
+        // Neither agent has children: its console host must not be reported as one.
+        assert_eq!(done.reason, None);
+
+        let crashed = start(&mut client, Scenario::Crash { code: 7 }).await;
+        let crashed = wait_for_state(&mut client, crashed.id, RunState::Failed).await;
+        assert_eq!(crashed.exit_code, Some(7));
+        let reason = crashed.reason.as_deref().unwrap();
+        assert!(!reason.contains("descendant"), "{reason}");
+
+        assert_eq!(
+            error_code(&mut client, IpcCommand::GetRun { id: 999 }).await,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            error_code(
+                &mut client,
+                IpcCommand::StartRun {
+                    scenario: Scenario::Flood { bytes: u64::MAX },
+                }
+            )
+            .await,
+            ErrorCode::InvalidRequest
+        );
+        match client
+            .call(IpcCommand::ListRuns { limit: 10 })
+            .await
+            .unwrap()
+        {
+            ResponseBody::Runs { runs } => {
+                assert_eq!(
+                    runs.iter().map(|run| run.id).collect::<Vec<_>>(),
+                    [crashed.id, first.id]
+                );
+            }
+            other => panic!("unexpected list response: {other:?}"),
+        }
+    });
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn output_is_journaled_in_order_and_stays_bounded() {
+    const FLOOD: u64 = 8 * 1024 * 1024;
+    let directory = TestDirectory::new("output");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+
+        let run = start(&mut client, Scenario::Stream { lines: 3 }).await;
+        wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+        let events = journal(&mut client).await;
+        assert_eq!(
+            text_of(&events, run.id, "stdout"),
+            "line 1\nline 2\nline 3\n"
+        );
+        let finished = state_seq(&events, run.id, "succeeded");
+        assert!(
+            output(&events, run.id).all(|event| event.seq < finished),
+            "output must be journaled before the run is declared finished"
+        );
+
+        let run = start(&mut client, Scenario::Crash { code: 7 }).await;
+        wait_for_state(&mut client, run.id, RunState::Failed).await;
+        let events = journal(&mut client).await;
+        assert_eq!(text_of(&events, run.id, "stdout"), "crashing\n");
+        assert_eq!(text_of(&events, run.id, "stderr"), "crash code 7\n");
+
+        let run = start(&mut client, Scenario::Flood { bytes: FLOOD }).await;
+        wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+        // Paging through the whole journal also proves every reply fit in one IPC frame.
+        let events = journal(&mut client).await;
+        let stored = text_of(&events, run.id, "stdout").len() as u64;
+        let dropped: u64 = events
+            .iter()
+            .filter(|event| event.event_type == OUTPUT_TRUNCATED_EVENT)
+            .map(|event| payload(event)["dropped_bytes"].as_u64().unwrap())
+            .sum();
+        assert!(stored <= 1024 * 1024, "stored {stored} bytes");
+        assert!(dropped > 0);
+        assert_eq!(
+            stored + dropped,
+            FLOOD + 1,
+            "every byte is stored or counted"
+        );
+        assert!(output(&events, run.id).count() <= 2000);
+
+        match client.call(IpcCommand::GetDiagnostics).await.unwrap() {
+            ResponseBody::Diagnostics(metrics) => {
+                assert!(
+                    metrics.private_bytes < 30 * 1024 * 1024,
+                    "daemon holds {} bytes",
+                    metrics.private_bytes
+                );
+            }
+            other => panic!("unexpected diagnostics response: {other:?}"),
+        }
+    });
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Debug-build smoke number (includes agent process start-up). The real release measurement
+/// belongs to the Heartbeat benchmark.
+#[test]
+fn first_output_event_arrives_quickly() {
+    let directory = TestDirectory::new("latency");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut samples = Vec::new();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let mut last_seq = 0;
+        for _ in 0..20 {
+            let started = Instant::now();
+            let run = start(&mut client, Scenario::Stream { lines: 1 }).await;
+            let first = loop {
+                let page = replay_after(&mut client, last_seq).await;
+                if let Some(event) = output(&page, run.id).next() {
+                    break event.seq;
+                }
+                if started.elapsed() > Duration::from_secs(20) {
+                    let state = client.call(IpcCommand::GetRun { id: run.id }).await;
+                    panic!("no output event; run {state:?}; journal after {last_seq}: {page:?}");
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            samples.push(started.elapsed());
+            wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+            last_seq = first;
+        }
+    });
+    samples.sort();
+    let (p50, p95) = (samples[9], samples[18]);
+    eprintln!("first output event, debug build, 20 runs: p50 {p50:?}, p95 {p95:?}");
+    // Only a liveness bound: a tight timing assertion is flaky on a loaded machine.
+    assert!(p95 < Duration::from_secs(5), "p95 {p95:?}");
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn stopping_the_daemon_ends_an_active_run() {
+    let directory = TestDirectory::new("stop-active");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        start(&mut client, Scenario::Hang).await
+    });
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+
+    runtime.block_on(async {
+        let store = Store::open(&AppPaths::at(directory.path())).unwrap();
+        let ended = store.handle().get_run(run.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, RunState::Cancelled);
+        assert_eq!(ended.reason.as_deref(), Some("daemon stopped"));
+        store.shutdown().await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn cancel_ends_the_whole_tree_and_is_idempotent() {
+    let directory = TestDirectory::new("cancel");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+
+    let (run, pids) = start_tree(&mut client).await;
+
+    let started = Instant::now();
+    let cancelled = cancel(&mut client, run.id).await;
+    let elapsed = started.elapsed();
+    assert!(elapsed <= Duration::from_secs(2), "cancel took {elapsed:?}");
+    eprintln!("cancel of a 4-process tree took {elapsed:?}");
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.reason.as_deref(), Some("cancelled by user"));
+    assert!(!pids.iter().any(|pid| is_alive(*pid)), "{pids:?}");
+
+    assert_eq!(cancel(&mut client, run.id).await, cancelled);
+    assert_eq!(
+        error_code(&mut client, IpcCommand::CancelRun { id: run.id + 99 }).await,
+        ErrorCode::NotFound
+    );
+
+    // Output is served per run: only this run's chunks, resumable by sequence number.
+    let ResponseBody::Replay { events } = client
+        .call(IpcCommand::RunOutput {
+            id: run.id,
+            after: 0,
+            limit: 100,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected output response");
+    };
+    assert_eq!(
+        events,
+        output(&journal(&mut client).await, run.id)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    let after = events.last().unwrap().seq;
+    assert_eq!(
+        client
+            .call(IpcCommand::RunOutput {
+                id: run.id,
+                after,
+                limit: 100
+            })
+            .await
+            .unwrap(),
+        ResponseBody::Replay { events: Vec::new() }
+    );
+
+    // The slot is free again, and cancelling an old run leaves the new one alone.
+    let next = start(&mut client, Scenario::Hang).await;
+    assert_eq!(cancel(&mut client, run.id).await, cancelled);
+    assert_eq!(
+        cancel(&mut client, next.id).await.state,
+        RunState::Cancelled
+    );
+
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[tokio::test]
+async fn a_killed_daemon_leaves_no_agent_and_recovers_without_relaunching() {
+    let directory = TestDirectory::new("recovery");
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let (run, pids) = start_tree(&mut client).await;
+
+    drop((client, daemon)); // hard kill, no shutdown path runs
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pids.iter().any(|pid| is_alive(*pid)) {
+        assert!(Instant::now() < deadline, "agents survived: {pids:?}");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let ResponseBody::Runs { runs } = client
+        .call(IpcCommand::ListRuns { limit: 10 })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected list response");
+    };
+    assert_eq!(runs.len(), 1, "recovery must not create a run: {runs:?}");
+    assert_eq!((runs[0].id, runs[0].state), (run.id, RunState::Failed));
+    assert_eq!(runs[0].reason.as_deref(), Some(RECOVERED_REASON));
+
+    let next = start(&mut client, Scenario::Silent { ms: 1 }).await;
+    wait_for_state(&mut client, next.id, RunState::Succeeded).await;
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Heartbeat release measurements (FOR-18). Run on an idle machine:
+/// `cargo test --release -p forja-daemon --test lifecycle heartbeat_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn heartbeat_benchmark() {
+    let directory = TestDirectory::new("bench");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let paths = AppPaths::at(directory.path());
+    let mut client = connect_when_ready(&paths).await;
+
+    // First event: StartRun sent until the first output chunk is readable (1 ms polling).
+    let mut first_event = Vec::new();
+    for _ in 0..50 {
+        let started = Instant::now();
+        let run = start(&mut client, Scenario::Stream { lines: 1 }).await;
+        loop {
+            let ResponseBody::Replay { events } = client
+                .call(IpcCommand::RunOutput {
+                    id: run.id,
+                    after: 0,
+                    limit: 1,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected output response");
+            };
+            if !events.is_empty() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "no output");
+            thread::sleep(Duration::from_millis(1));
+        }
+        first_event.push(started.elapsed());
+        wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+    }
+    report("first output event", first_event);
+
+    // Hard cancel: CancelRun round trip, then every process of the tree must be gone.
+    let mut cancels = Vec::new();
+    let mut with_run = 0;
+    for _ in 0..20 {
+        let (run, pids) = start_tree(&mut client).await;
+        let ResponseBody::Diagnostics(metrics) =
+            client.call(IpcCommand::GetDiagnostics).await.unwrap()
+        else {
+            panic!("unexpected diagnostics response");
+        };
+        with_run = with_run.max(metrics.private_bytes);
+        let started = Instant::now();
+        assert_eq!(cancel(&mut client, run.id).await.state, RunState::Cancelled);
+        cancels.push(started.elapsed());
+        assert!(!pids.iter().any(|pid| is_alive(*pid)), "{pids:?}");
+    }
+    report("hard cancel of a 4-process tree", cancels);
+    eprintln!("daemon private bytes with an active run, max of 20: {with_run}");
+
+    // Duplicate jobs: concurrent starts from separate connections, exactly one wins.
+    for _ in 0..20 {
+        let mut attempts = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let mut other = connect_when_ready(&paths).await;
+            attempts.spawn(async move {
+                other
+                    .request(Request::new(
+                        "race",
+                        IpcCommand::StartRun {
+                            scenario: Scenario::Hang,
+                        },
+                    ))
+                    .await
+                    .unwrap()
+                    .payload
+            });
+        }
+        let mut winners = Vec::new();
+        while let Some(payload) = attempts.join_next().await {
+            match payload.unwrap() {
+                ResponsePayload::Ok {
+                    body: ResponseBody::Run(run),
+                } => winners.push(run.id),
+                ResponsePayload::Err { error } => assert_eq!(error.code, ErrorCode::Conflict),
+                other => panic!("unexpected start response: {other:?}"),
+            }
+        }
+        assert_eq!(winners.len(), 1, "duplicate jobs: {winners:?}");
+        cancel(&mut client, winners[0]).await;
+    }
+    eprintln!("duplicate jobs: 0 in 20 rounds of 4 concurrent starts");
+
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Nearest-rank percentiles.
+fn report(label: &str, mut samples: Vec<Duration>) {
+    samples.sort();
+    let rank = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
+    eprintln!(
+        "{label}, {} samples: p50 {:?}, p95 {:?}, max {:?}",
+        samples.len(),
+        rank(50),
+        rank(95),
+        rank(100)
+    );
+}
+
+/// Starts a four-process tree and returns once every process has reported its pid.
+async fn start_tree(client: &mut IpcClient) -> (Run, Vec<u32>) {
+    let run = start(client, Scenario::Tree { depth: 3 }).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = text_of(&journal(client).await, run.id, "stdout");
+        let pids: Vec<u32> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("pid ")?.parse().ok())
+            .collect();
+        if pids.len() == 4 {
+            assert!(pids.iter().all(|pid| is_alive(*pid)), "{pids:?}");
+            return (run, pids);
+        }
+        assert!(Instant::now() < deadline, "tree never started: {text}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+async fn cancel(client: &mut IpcClient, id: u64) -> Run {
+    match client.call(IpcCommand::CancelRun { id }).await.unwrap() {
+        ResponseBody::Run(run) => run,
+        other => panic!("unexpected cancel response: {other:?}"),
+    }
+}
+
+fn is_alive(pid: u32) -> bool {
+    let list = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    stdout(&list).contains(&format!("\"{pid}\""))
+}
+
+async fn connect_when_ready(paths: &AppPaths) -> IpcClient {
+    // The single-instance mutex is taken before the pipe is bound, so wait for the pipe.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match IpcClient::connect(paths).await {
+            Ok(client) => return client,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "daemon never became ready: {error}"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+async fn replay_after(client: &mut IpcClient, after: u64) -> Vec<Event> {
+    match client
+        .call(IpcCommand::Replay { after, limit: 100 })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Replay { events } => events,
+        other => panic!("unexpected replay response: {other:?}"),
+    }
+}
+
+/// The whole journal, paged by sequence number (a page may be shorter than the limit).
+async fn journal(client: &mut IpcClient) -> Vec<Event> {
+    let mut all = Vec::new();
+    loop {
+        let page = replay_after(client, all.last().map_or(0, |event: &Event| event.seq)).await;
+        if page.is_empty() {
+            return all;
+        }
+        all.extend(page);
+    }
+}
+
+fn payload(event: &Event) -> serde_json::Value {
+    serde_json::from_str(&event.payload_json).unwrap()
+}
+
+fn output(events: &[Event], run_id: u64) -> impl Iterator<Item = &Event> {
+    events
+        .iter()
+        .filter(move |event| event.event_type == OUTPUT_EVENT && payload(event)["run_id"] == run_id)
+}
+
+fn text_of(events: &[Event], run_id: u64, stream: &str) -> String {
+    output(events, run_id)
+        .map(payload)
+        .filter(|payload| payload["stream"] == stream)
+        .map(|payload| payload["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn state_seq(events: &[Event], run_id: u64, state: &str) -> u64 {
+    events
+        .iter()
+        .find(|event| {
+            event.event_type == "run_state"
+                && payload(event)["run_id"] == run_id
+                && payload(event)["state"] == state
+        })
+        .unwrap_or_else(|| panic!("no {state} event for run {run_id}"))
+        .seq
+}
+
+async fn start(client: &mut IpcClient, scenario: Scenario) -> Run {
+    match client
+        .call(IpcCommand::StartRun { scenario })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Run(run) => run,
+        other => panic!("unexpected start response: {other:?}"),
+    }
+}
+
+async fn error_code(client: &mut IpcClient, command: IpcCommand) -> ErrorCode {
+    let response = client
+        .request(Request::new("expect-error", command))
+        .await
+        .unwrap();
+    match response.payload {
+        ResponsePayload::Err { error } => error.code,
+        ResponsePayload::Ok { body } => panic!("expected an error, got {body:?}"),
+    }
+}
+
+async fn wait_for_state(client: &mut IpcClient, id: u64, expected: RunState) -> Run {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match client.call(IpcCommand::GetRun { id }).await.unwrap() {
+            ResponseBody::Run(run) if run.state == expected => return run,
+            ResponseBody::Run(run) => {
+                assert!(Instant::now() < deadline, "run stuck in {:?}", run.state);
+            }
+            other => panic!("unexpected get response: {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn command(directory: &Path, argument: &str) -> Command {

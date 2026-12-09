@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import Runs from "./Runs";
 
-type DaemonEvent = {
+export type DaemonEvent = {
   seq: number;
   event_type: string;
   payload_json: string;
@@ -30,8 +31,8 @@ type ConnectionState = "connecting" | "online" | "offline";
 function eventSummary(event: DaemonEvent): string {
   try {
     const payload = JSON.parse(event.payload_json) as { status?: unknown };
-    if (payload.status === "running") return "Daemon iniciado";
-    if (payload.status === "stopped") return "Daemon parado";
+    if (payload.status === "running") return "Daemon started";
+    if (payload.status === "stopped") return "Daemon stopped";
   } catch {
     // The event type below remains useful if a future payload is not JSON.
   }
@@ -39,7 +40,7 @@ function eventSummary(event: DaemonEvent): string {
 }
 
 function eventTime(timestamp: number): string {
-  return new Date(timestamp * 1000).toLocaleString("pt-BR", {
+  return new Date(timestamp * 1000).toLocaleString("en-US", {
     day: "2-digit",
     month: "2-digit",
     hour: "2-digit",
@@ -63,26 +64,26 @@ function uptime(seconds: number): string {
 export default function App() {
   const [snapshot, setSnapshot] = useState<DiagnosticsSnapshot | null>(null);
   const [connection, setConnection] = useState<ConnectionState>("connecting");
-  const [message, setMessage] = useState("Inicializando o núcleo local…");
+  const [message, setMessage] = useState("Starting the local core…");
 
   const refresh = useCallback(async () => {
     setConnection("connecting");
-    setMessage("Consultando o daemon por IPC autenticado…");
+    setMessage("Querying the daemon over authenticated IPC…");
     try {
       const next = await invoke<DiagnosticsSnapshot>("get_diagnostics");
       setSnapshot(next);
       setConnection("online");
-      setMessage(`IPC autenticado · ${next.ipcLatencyMs} ms`);
+      setMessage(`Authenticated IPC · ${next.ipcLatencyMs} ms`);
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          void getCurrentWindow().setTitle("Forja — Genesis · Online");
+          void getCurrentWindow().setTitle("Forja · Online");
         });
       });
     } catch (error) {
       setSnapshot(null);
       setConnection("offline");
       setMessage(String(error));
-      void getCurrentWindow().setTitle("Forja — Genesis · Offline");
+      void getCurrentWindow().setTitle("Forja · Offline");
     }
   }, []);
 
@@ -90,26 +91,40 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
+  // Reported by the run poller. It only connects, so a stopped daemon stays stopped.
+  const reachable = useCallback(
+    (alive: boolean) => {
+      if (alive && connection === "offline") void refresh();
+      if (!alive && connection === "online") {
+        setSnapshot(null);
+        setConnection("offline");
+        setMessage("The daemon is not responding.");
+        void getCurrentWindow().setTitle("Forja · Offline");
+      }
+    },
+    [connection, refresh],
+  );
+
   const metrics = [
     {
-      label: "Memória do daemon",
+      label: "Daemon memory",
       value: snapshot ? `${megabytes(snapshot.daemon.privateBytes)} MB` : "—",
-      note: snapshot ? `commit privado · WS ${megabytes(snapshot.daemon.workingSetBytes)} MB` : "aguardando conexão",
+      note: snapshot ? `private commit · WS ${megabytes(snapshot.daemon.workingSetBytes)} MB` : "waiting for connection",
     },
     {
-      label: "CPU do daemon",
+      label: "Daemon CPU",
       value: snapshot ? `${snapshot.daemon.cpuPercentSinceStart.toFixed(2)}%` : "—",
-      note: "média desde o início",
+      note: "average since start",
     },
     {
-      label: "Tempo ativo",
+      label: "Uptime",
       value: snapshot ? uptime(snapshot.daemon.uptimeSeconds) : "—",
-      note: snapshot ? `PID ${snapshot.daemon.processId}` : "aguardando conexão",
+      note: snapshot ? `PID ${snapshot.daemon.processId}` : "waiting for connection",
     },
     {
-      label: "Latência IPC",
+      label: "IPC latency",
       value: snapshot ? `${snapshot.ipcLatencyMs} ms` : "—",
-      note: "conexão + ping + métricas + replay",
+      note: "connect + ping + metrics + replay",
     },
   ];
   const latestSequence = snapshot?.events.at(-1)?.seq;
@@ -117,34 +132,35 @@ export default function App() {
   return (
     <main className="shell">
       <header className="topbar">
-        <a className="wordmark" href="#overview" aria-label="Forja Genesis, início">
+        <a className="wordmark" href="#overview" aria-label="Forja, home">
           <span className="brand-mark" aria-hidden="true">F</span>
           <span>FORJA</span>
         </a>
-        <div className="release">GENESIS <span>/</span> v{snapshot?.version ?? "0.0.1"}</div>
+        <div className="release">HEARTBEAT <span>/</span> v{snapshot?.version ?? "0.0.2"}</div>
       </header>
 
       <section className="hero" id="overview" aria-labelledby="page-title">
         <div>
-          <p className="eyebrow">Fundação local · Windows</p>
-          <h1 id="page-title">Núcleo sob controle.</h1>
+          <p className="eyebrow">Local execution · Windows</p>
+          <h1 id="page-title">Core under control.</h1>
           <p className="intro">
-            Diagnóstico direto do daemon. Sem nuvem, sem agentes em segundo plano,
-            sem adivinhação.
+            Start the test agent, follow its output and cancel at any time. No cloud.
           </p>
         </div>
         <div className={`connection connection--${connection}`} role="status" aria-live="polite">
           <span className="connection-dot" aria-hidden="true" />
           <div>
             <span className="connection-label">
-              {connection === "connecting" ? "Conectando" : connection === "online" ? "Online" : "Offline"}
+              {connection === "connecting" ? "Connecting" : connection === "online" ? "Online" : "Offline"}
             </span>
             <span className="connection-message">{message}</span>
           </div>
         </div>
       </section>
 
-      <section className="metrics" aria-label="Métricas do daemon">
+      <Runs onReachable={reachable} />
+
+      <section className="metrics" aria-label="Daemon metrics">
         {metrics.map((metric, index) => (
           <article className="metric" key={metric.label}>
             <span className="metric-index" aria-hidden="true">0{index + 1}</span>
@@ -158,8 +174,8 @@ export default function App() {
       <section className="journal" aria-labelledby="journal-title">
         <div className="section-heading">
           <div>
-            <p className="eyebrow">Persistência SQLite</p>
-            <h2 id="journal-title">Journal de eventos</h2>
+            <p className="eyebrow">SQLite persistence</p>
+            <h2 id="journal-title">Event journal</h2>
           </div>
           <div className="journal-actions">
             <span className="sequence">SEQ {latestSequence ?? "—"}</span>
@@ -169,12 +185,12 @@ export default function App() {
               onClick={() => void refresh()}
               disabled={connection === "connecting"}
             >
-              {connection === "connecting" ? "Sincronizando" : "Atualizar"}
+              {connection === "connecting" ? "Syncing" : connection === "offline" ? "Reconnect" : "Refresh"}
             </button>
           </div>
         </div>
         {snapshot && snapshot.events.length > 0 ? (
-          <ol className="event-list" aria-label="Eventos mais recentes">
+          <ol className="event-list" aria-label="Latest events">
             {snapshot.events.slice().reverse().map((event) => (
               <li className="event-row" key={event.seq}>
                 <span className="event-seq">#{event.seq.toString().padStart(4, "0")}</span>
@@ -190,15 +206,15 @@ export default function App() {
             <span className="empty-line" aria-hidden="true" />
             <p>
               {connection === "offline"
-                ? "Conecte ao daemon para recuperar o journal persistido."
-                : "Nenhum evento persistido até o momento."}
+                ? "Connect to the daemon to read the stored journal."
+                : "No events stored yet."}
             </p>
           </div>
         )}
       </section>
 
       <footer className="footer">
-        <span>{snapshot ? `PID ${snapshot.daemon.processId} · ` : ""}IPC LOCAL · ACL DO USUÁRIO · SEM PORTA TCP</span>
+        <span>{snapshot ? `PID ${snapshot.daemon.processId} · ` : ""}LOCAL IPC · USER ACL · NO TCP PORT</span>
         <span className="footer-mark" aria-hidden="true">●</span>
       </footer>
     </main>

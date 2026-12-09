@@ -1,4 +1,4 @@
-use forja_core::Event;
+use forja_core::{Event, Run, Scenario};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -10,6 +10,11 @@ pub enum Command {
     GetDiagnostics,
     Replay { after: u64, limit: u32 },
     Recent { limit: u32 },
+    StartRun { scenario: Scenario },
+    GetRun { id: u64 },
+    ListRuns { limit: u32 },
+    CancelRun { id: u64 },
+    RunOutput { id: u64, after: u64, limit: u32 },
     Shutdown,
 }
 
@@ -92,6 +97,8 @@ pub enum ResponseBody {
     Pong { daemon_version: String },
     Diagnostics(DaemonMetrics),
     Replay { events: Vec<Event> },
+    Run(Run),
+    Runs { runs: Vec<Run> },
     ShutdownAccepted,
 }
 
@@ -112,6 +119,8 @@ pub enum ErrorCode {
     AuthenticationFailed,
     VersionMismatch,
     InvalidRequest,
+    Conflict,
+    NotFound,
     Internal,
 }
 
