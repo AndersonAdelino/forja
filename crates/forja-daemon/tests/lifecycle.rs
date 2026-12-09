@@ -15,6 +15,10 @@ use forja_protocol::{
     ResponsePayload,
 };
 
+/// Bound for "this eventually happens" (a hang), not a performance claim: runs and startup
+/// recovery include several git processes (FOR-40).
+const READY_WAIT: Duration = Duration::from_secs(30);
+
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_forjad")
 }
@@ -859,8 +863,9 @@ fn is_alive(pid: u32) -> bool {
 }
 
 async fn connect_when_ready(paths: &AppPaths) -> IpcClient {
-    // The single-instance mutex is taken before the pipe is bound, so wait for the pipe.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The single-instance mutex is taken before the pipe is bound, so wait for the pipe, which
+    // is only served after startup recovery (git; seen at 12 s on an oversubscribed machine).
+    let deadline = Instant::now() + READY_WAIT;
     loop {
         match IpcClient::connect(paths).await {
             Ok(client) => return client,
@@ -958,7 +963,7 @@ async fn error_code(client: &mut IpcClient, command: IpcCommand) -> ErrorCode {
 }
 
 async fn wait_for_state(client: &mut IpcClient, id: u64, expected: RunState) -> Run {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + READY_WAIT;
     loop {
         match client.call(IpcCommand::GetRun { id }).await.unwrap() {
             ResponseBody::Run(run) if run.state == expected => return run,

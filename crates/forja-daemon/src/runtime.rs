@@ -168,6 +168,8 @@ impl Runtime for FakeAgentRuntime {
                     for reader in readers {
                         let _ = reader.join();
                     }
+                    // The run must not read as finished while any of its tree still lives.
+                    job.wait_gone();
                     // A consumer that went away no longer needs the end.
                     let _ = sender.send(Event::End(end_of(status, leftover, stopped)));
                 })?
@@ -489,5 +491,49 @@ mod tests {
             }
         }
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn nothing_of_the_tree_is_alive_once_the_end_is_reported() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+        let mut survivors = Vec::new();
+        for round in 0..20 {
+            let (session, events) = FakeAgentRuntime.start(spec(&["tree", "3"])).unwrap();
+            let mut pids: Vec<u32> = Vec::new();
+            while pids.len() < 4 {
+                if let Ok(Event::Message { text, .. }) =
+                    events.recv_timeout(Duration::from_secs(20))
+                {
+                    pids.extend(
+                        text.lines()
+                            .filter_map(|l| l.strip_prefix("pid ")?.parse::<u32>().ok()),
+                    );
+                }
+            }
+            // SAFETY: SYNCHRONIZE only; closed below. Opened while alive: no pid reuse.
+            let handles: Vec<_> = pids
+                .iter()
+                .map(|&pid| unsafe { OpenProcess(0x0010_0000, 0, pid) })
+                .collect();
+            session.cancel();
+            while !matches!(
+                events.recv_timeout(Duration::from_secs(20)),
+                Ok(Event::End(_))
+            ) {}
+            for (i, handle) in handles.into_iter().enumerate() {
+                // SAFETY: valid handle, closed once.
+                unsafe {
+                    if WaitForSingleObject(handle, 0) == WAIT_TIMEOUT {
+                        survivors.push((round, i));
+                    }
+                    CloseHandle(handle);
+                }
+            }
+        }
+        assert!(
+            survivors.is_empty(),
+            "(round, depth) alive at End: {survivors:?}"
+        );
     }
 }

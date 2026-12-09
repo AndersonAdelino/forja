@@ -218,6 +218,8 @@ impl Runtime for AcpRuntime {
                     job.terminate();
                     let _ = reader.join();
                     let _ = drain.join();
+                    // The run must not read as finished while any of its tree still lives.
+                    job.wait_gone();
                     let outcome = driver
                         .join()
                         .unwrap_or_else(|_| Outcome::Failed("the ACP driver panicked".to_owned()));
