@@ -93,7 +93,7 @@ try {
 
   await start("Fail on purpose");
   await shows(".run-summary", "Failed");
-  await shows(".log", "crash code 1");
+  await shows(".log", "crashing"); // stderr arrives in chunks interleaved with stdout
   assert(await text(".log-stderr"));
   passed("failure shows stderr");
 

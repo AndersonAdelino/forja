@@ -431,6 +431,119 @@ async fn a_killed_daemon_leaves_no_agent_and_recovers_without_relaunching() {
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }
 
+/// Heartbeat release measurements (FOR-18). Run on an idle machine:
+/// `cargo test --release -p forja-daemon --test lifecycle heartbeat_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn heartbeat_benchmark() {
+    let directory = TestDirectory::new("bench");
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let paths = AppPaths::at(directory.path());
+    let mut client = connect_when_ready(&paths).await;
+
+    // First event: StartRun sent until the first output chunk is readable (1 ms polling).
+    let mut first_event = Vec::new();
+    for _ in 0..50 {
+        let started = Instant::now();
+        let run = start(&mut client, Scenario::Stream { lines: 1 }).await;
+        loop {
+            let ResponseBody::Replay { events } = client
+                .call(IpcCommand::RunOutput {
+                    id: run.id,
+                    after: 0,
+                    limit: 1,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected output response");
+            };
+            if !events.is_empty() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "no output");
+            thread::sleep(Duration::from_millis(1));
+        }
+        first_event.push(started.elapsed());
+        wait_for_state(&mut client, run.id, RunState::Succeeded).await;
+    }
+    report("first output event", first_event);
+
+    // Hard cancel: CancelRun round trip, then every process of the tree must be gone.
+    let mut cancels = Vec::new();
+    let mut with_run = 0;
+    for _ in 0..20 {
+        let (run, pids) = start_tree(&mut client).await;
+        let ResponseBody::Diagnostics(metrics) =
+            client.call(IpcCommand::GetDiagnostics).await.unwrap()
+        else {
+            panic!("unexpected diagnostics response");
+        };
+        with_run = with_run.max(metrics.private_bytes);
+        let started = Instant::now();
+        assert_eq!(cancel(&mut client, run.id).await.state, RunState::Cancelled);
+        cancels.push(started.elapsed());
+        assert!(!pids.iter().any(|pid| is_alive(*pid)), "{pids:?}");
+    }
+    report("hard cancel of a 4-process tree", cancels);
+    eprintln!("daemon private bytes with an active run, max of 20: {with_run}");
+
+    // Duplicate jobs: concurrent starts from separate connections, exactly one wins.
+    for _ in 0..20 {
+        let mut attempts = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let mut other = connect_when_ready(&paths).await;
+            attempts.spawn(async move {
+                other
+                    .request(Request::new(
+                        "race",
+                        IpcCommand::StartRun {
+                            scenario: Scenario::Hang,
+                        },
+                    ))
+                    .await
+                    .unwrap()
+                    .payload
+            });
+        }
+        let mut winners = Vec::new();
+        while let Some(payload) = attempts.join_next().await {
+            match payload.unwrap() {
+                ResponsePayload::Ok {
+                    body: ResponseBody::Run(run),
+                } => winners.push(run.id),
+                ResponsePayload::Err { error } => assert_eq!(error.code, ErrorCode::Conflict),
+                other => panic!("unexpected start response: {other:?}"),
+            }
+        }
+        assert_eq!(winners.len(), 1, "duplicate jobs: {winners:?}");
+        cancel(&mut client, winners[0]).await;
+    }
+    eprintln!("duplicate jobs: 0 in 20 rounds of 4 concurrent starts");
+
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+/// Nearest-rank percentiles.
+fn report(label: &str, mut samples: Vec<Duration>) {
+    samples.sort();
+    let rank = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
+    eprintln!(
+        "{label}, {} samples: p50 {:?}, p95 {:?}, max {:?}",
+        samples.len(),
+        rank(50),
+        rank(95),
+        rank(100)
+    );
+}
+
 /// Starts a four-process tree and returns once every process has reported its pid.
 async fn start_tree(client: &mut IpcClient) -> (Run, Vec<u32>) {
     let run = start(client, Scenario::Tree { depth: 3 }).await;
