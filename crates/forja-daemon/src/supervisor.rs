@@ -4,6 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use forja_core::{Run, RunState, RunUpdate, Scenario, StoreHandle};
 use tokio::sync::Mutex;
@@ -169,6 +170,19 @@ impl Active {
     }
 }
 
+/// Processes still in the job shortly after the agent exited. The wait matters: the agent's
+/// console host is a job member that exits a moment later and is not a leftover.
+fn count_leftover(job: &Job) -> usize {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let count = job.process_ids().map_or(0, |ids| ids.len());
+        if count == 0 || Instant::now() >= deadline {
+            return count;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 async fn monitor(
     store: StoreHandle,
     id: u64,
@@ -181,7 +195,7 @@ async fn monitor(
         let status = child.wait();
         // Read now: a stop requested after the agent exited on its own did not cause the exit.
         let stopped = stop_reason.get().copied();
-        let leftover = job.process_ids().map_or(0, |ids| ids.len());
+        let leftover = count_leftover(&job);
         // Kills descendants that outlived the agent, which also closes the pipes they
         // inherited, so the readers always reach end of stream.
         job.terminate();
