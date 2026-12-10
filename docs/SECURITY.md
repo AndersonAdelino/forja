@@ -43,4 +43,21 @@ A work item reaches `review` when its run ends, however it ends; only the comman
 
 Memory notes are written only through the note commands, never from agent output, and are sent to the model verbatim. A note the journal redaction would mask is refused; that check is pattern based and does not prove a note holds no secret.
 
-Limits: these commands are protected by the IPC token only. An agent runs as the same user and, if allowed to execute commands, could read that token and call them, including accepting its own work item.
+Limits: these commands are protected by the IPC token, plus the agent check below. An agent runs as the same user and can read that token.
+
+## Agents cannot use the IPC (v0.0.6, FOR-42, ADR 0003 option c)
+
+Before the handshake the daemon asks the kernel which process opened the pipe (`GetNamedPipeClientProcessId`, not chosen by the client) and checks it with `IsProcessInJob` against every Job Object it currently holds for a run. A client inside one of them, which is the agent and every descendant (`spawn_in_job` assigns the agent before it runs a single instruction, with no breakaway), is disconnected without a reply, whatever token it sends, and the journal gets an `ipc_refused` event with the pid and a reason, never the token. Only jobs created by the daemon count: a client inside another job (a terminal, an IDE, a CI runner) is served normally.
+
+It fails closed: when the client's pid cannot be read, or its process cannot be opened or checked, the connection is refused as well. The whole connection is refused rather than a list of human-only commands, because agents have no legitimate IPC use and a list would need upkeep.
+
+What it stops: an agent, or any program it starts, that reads `ipc-token` and calls `AcceptWorkItem`, `RejectWorkItem`, `AnswerPermission`, `DiscardResult`, `StartWorkItem`, `Shutdown` or any other command, for example with a script or Forja's own client. This is the path that needs no Windows knowledge.
+
+What it does not stop (ADR 0003 measured or reasoned these; an agent at the user's Medium integrity can still do them):
+
+- Leaving the job through WMI (`Win32_Process.Create`) or Task Scheduler: the new process is in no Forja job and passes the check. It also survives the run.
+- Injecting code into, or reading the memory of, any other process of the user (the UI included), or driving the UI with synthetic input.
+- Editing the SQLite database or any file in the data dir directly, or killing the daemon.
+- The check runs once per connection; a pid reused after its process exited is not tracked.
+
+So "agents cannot approve their own work" holds against a naive agent, not a deliberate one. Running agents at Low integrity (ADR 0003 option a1, FOR-51) is the planned boundary for the rest; until it ships, do not give agents untrusted prompts or repositories.

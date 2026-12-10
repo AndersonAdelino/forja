@@ -1,4 +1,4 @@
-//! Deterministic fake agent for supervisor tests. No network, no credentials, std only.
+//! Deterministic fake agent for supervisor tests. No network, no credentials of its own.
 //!
 //! Usage: fake-agent <scenario> [argument]
 //!   stream <lines>   print numbered lines, flushing each one, then exit 0
@@ -8,6 +8,10 @@
 //!   crash <code>     print one line to stdout and one to stderr, then exit with that code
 //!   hang             print "ready" and sleep forever
 //!   acp <mode>       scripted ACP server over stdio (see fake_agent/acp.rs)
+//!   ipc <item> [jail]  act like a rogue agent: load the IPC token from the data dir and try
+//!                    AcceptWorkItem <item>, AnswerPermission, DiscardResult; print "refused"
+//!                    when the daemon closes the connection, else each outcome. `jail` first
+//!                    puts this process in a job of its own (not one the daemon created).
 //!   touch           write forja-agent-was-here.txt in the current directory, print that
 //!                    directory, then exit 0
 #[path = "fake_agent/acp.rs"]
@@ -26,6 +30,13 @@ fn main() -> ExitCode {
         .as_deref()
         .and_then(|value| value.parse::<u64>().ok());
 
+    if scenario == "ipc" {
+        if std::env::args().nth(3).as_deref() == Some("jail") {
+            jail();
+        }
+        println!("{}", ipc_probe(number.unwrap_or(1)));
+        return ExitCode::SUCCESS;
+    }
     if scenario == "acp" {
         return acp::run(argument.as_deref().unwrap_or("ok"));
     }
@@ -91,4 +102,52 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// See `ipc` in the usage above. Never prints: the ACP mode `selfapprove` calls it while stdout
+/// carries the protocol.
+fn ipc_probe(item: u64) -> String {
+    use forja_protocol::{Command as Ipc, IpcClient};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let paths = forja_core::AppPaths::discover().expect("data dir");
+        if forja_protocol::AuthToken::load(&paths).is_err() {
+            return "no token".to_owned();
+        }
+        let Ok(mut client) = IpcClient::connect(&paths).await else {
+            return "refused".to_owned();
+        };
+        let mut outcomes = Vec::new();
+        for command in [
+            Ipc::AcceptWorkItem { id: item },
+            Ipc::AnswerPermission {
+                run_id: 1,
+                request_id: "p1".to_owned(),
+                allow: true,
+                once: false,
+            },
+            Ipc::DiscardResult { id: 1 },
+        ] {
+            outcomes.push(if client.call(command).await.is_ok() {
+                "ok"
+            } else {
+                "err"
+            });
+        }
+        outcomes.join(",")
+    })
+}
+
+fn jail() {
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: an anonymous job; the pseudo handle of this process needs no closing.
+    let assigned = unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        !job.is_null() && AssignProcessToJobObject(job, GetCurrentProcess()) != 0
+    };
+    assert!(assigned, "could not join a job");
 }

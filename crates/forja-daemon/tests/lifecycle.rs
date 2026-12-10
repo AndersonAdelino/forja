@@ -11,8 +11,8 @@ use forja_core::{
     RunResult, RunState, Scenario, Store, WorkItem, WorkItemState,
 };
 use forja_protocol::{
-    Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request, ResponseBody,
-    ResponsePayload,
+    AuthToken, Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request,
+    ResponseBody, ResponsePayload,
 };
 
 /// Bound for "this eventually happens" (a hang), not a performance claim: runs and startup
@@ -2732,4 +2732,53 @@ async fn a_killed_daemon_sends_the_running_work_item_to_review() {
     assert!(recovered.reason.is_some());
     drop(client);
     stop_daemon(directory.path(), daemon);
+}
+
+/// FOR-42 / ADR 0003 (c): the agent reads the real token, yet neither it nor its grandchild can
+/// open an IPC session; a client outside the agent's job, even inside another job, still can.
+#[tokio::test]
+async fn an_agent_and_its_descendants_cannot_approve_their_own_work() {
+    let mut acp = AcpDaemon::new("self-approve", "selfapprove", &[]).await;
+    let item = assign(&mut acp, "Approve yourself").await;
+    assert_eq!(item.id, 1, "the fake agent targets work item 1");
+    let run = start_item(&mut acp.client, item.id).await;
+    wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    let events = journal(&mut acp.client).await;
+    assert_eq!(
+        text_of(&events, run.id, "stdout"),
+        "self=refused;grandchild=refused"
+    );
+    let token = AuthToken::load(&AppPaths::at(acp.directory.path()))
+        .unwrap()
+        .to_hex();
+    let refusals: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "ipc_refused")
+        .collect();
+    assert_eq!(refusals.len(), 2);
+    for refusal in refusals {
+        assert_eq!(payload(refusal)["reason"], "client is inside an agent run");
+        assert!(payload(refusal)["pid"].is_u64());
+        assert!(!refusal.payload_json.contains(&token));
+    }
+    let get = IpcCommand::GetWorkItem { id: item.id };
+    assert_eq!(
+        work_item(&mut acp.client, get.clone()).await.state,
+        WorkItemState::Review
+    );
+
+    // The same probe from a job Forja did not create (like a terminal's or a CI runner's).
+    let outside = Command::new(Path::new(binary()).with_file_name("fake-agent.exe"))
+        .args(["ipc", "1", "jail"])
+        .env("FORJA_DATA_DIR", acp.directory.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(outside.status.success(), "{}", stderr(&outside));
+    assert!(stdout(&outside).starts_with("ok,"), "{}", stdout(&outside));
+    assert_eq!(
+        work_item(&mut acp.client, get).await.state,
+        WorkItemState::Accepted
+    );
+    acp.stop().await;
 }

@@ -47,6 +47,15 @@ pub struct IncomingConnection {
 }
 
 impl IncomingConnection {
+    /// Process id of the client, recorded by the kernel when it connected
+    /// (`GetNamedPipeClientProcessId`); the client cannot choose it.
+    pub fn client_process_id(&self) -> io::Result<u32> {
+        self.stream
+            .peer_creds()?
+            .pid()
+            .ok_or_else(|| io::Error::other("the pipe has no client process id"))
+    }
+
     pub async fn authenticate(mut self, token: &AuthToken) -> io::Result<IpcConnection> {
         let hello: ClientHello = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut self.stream))
             .await
@@ -155,6 +164,16 @@ mod tests {
             assert!(matches!(body, crate::ResponseBody::Pong { .. }));
         }
         task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_client_process_id_is_the_connecting_process() {
+        let directory = TestDirectory::new("pid");
+        let paths = AppPaths::at(directory.path());
+        let server = IpcServer::bind(&paths).unwrap();
+        let _client = connect_stream(&endpoint(&paths)).await.unwrap();
+        let incoming = server.accept().await.unwrap();
+        assert_eq!(incoming.client_process_id().unwrap(), std::process::id());
     }
 
     #[tokio::test(flavor = "current_thread")]
