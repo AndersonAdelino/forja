@@ -23,9 +23,11 @@ function toRows(events: DaemonEvent[], t: Catalogue): Row[] {
     } else if (event.event_type === "run_tool_call") {
       const status = t.activity.status[payload.status as keyof Catalogue["activity"]["status"]];
       const tone = payload.status === "completed" ? "ok" : payload.status === "failed" ? "bad" : "plain";
-      // An update repeats the call; it only changes how it went.
-      const open = [...rows].reverse().find((row) => row.label === t.activity.action && row.note !== t.activity.status.completed);
-      if (open && (!payload.title || payload.title === open.text || payload.title === "tool")) Object.assign(open, { tone, note: status });
+      // An update only changes how a call went, and often carries its id instead of its title.
+      // ponytail: without a call id in the journal, an untitled update goes to the oldest open call.
+      const unfinished = rows.filter((row) => row.label === t.activity.action && row.tone === "plain");
+      const open = unfinished.find((row) => row.text === payload.title) ?? (payload.status === "pending" ? undefined : unfinished[0]);
+      if (open) Object.assign(open, { tone, note: status });
       else rows.push({ key, tone, label: t.activity.action, text: payload.title ?? "", note: status });
     } else if (event.event_type === "run_permission") {
       const note = JSON.parse(event.payload_json) as PermissionEventPayload;

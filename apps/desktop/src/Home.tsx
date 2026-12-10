@@ -19,6 +19,8 @@ export default function Home({ forja, go }: { forja: ForjaApi; go: Go }) {
   const running = by("running")[0];
   const testing = by("testing")[0];
   const name = (task: WorkItem) => employees.find((item) => item.id === task.employee_id)?.name ?? "";
+  // Nothing is claimed before the daemon answered.
+  if (forja.online === null) return <div className="page"><p className="muted">{t.common.loading}</p></div>;
   const headline = waiting ? t.home.permission
     : review.length > 0 ? t.home.review(review.length)
       : running ? t.home.working : testing ? t.home.testing : t.home.calm;

@@ -154,7 +154,7 @@ function Dozing({ look }: { look: Look }) {
 const POSES = { working: Working, testing: Testing, waiting: Showing, idle: Dozing };
 // Small sizes are cropped to the figure so it stays readable.
 const CROPS: Record<SmithState, string> = {
-  working: "40 36 152 126", testing: "42 36 146 126", waiting: "28 40 152 122", idle: "50 22 120 140",
+  working: "40 36 152 126", testing: "42 36 146 126", waiting: "28 40 152 122", idle: "46 8 128 154",
 };
 
 type Props = {

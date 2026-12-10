@@ -249,6 +249,7 @@ try {
   await shows('[data-testid="files"]', "arquivo novo");
   await shows('[data-testid="activity"]', "Negado");
   await shows('[data-testid="activity"]', "starting work");
+  assert.match(await text('[data-testid="activity"]'), /Write hello\.txtfeito/, "a tool update closes its call");
   await click("diff");
   await shows(".diff", "+<h1>Hi</h1>");
   await axe("review");

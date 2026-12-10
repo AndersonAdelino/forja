@@ -37,6 +37,8 @@ export default function App() {
   const [view, setView] = useState<View>({ name: "home" });
   const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
   const main = useRef<HTMLElement>(null);
+  // Until the launch attempt ends, a failed poll only means the daemon is still starting.
+  const [booted, setBooted] = useState(false);
   const moved = useRef(false);
 
   const go = useCallback<Go>((next) => {
@@ -53,6 +55,7 @@ export default function App() {
       setDiagnostics(null);
       void getCurrentWindow().setTitle(t.windowOffline);
     }
+    setBooted(true);
   }, [forja.reload, t]);
 
   useEffect(() => {
@@ -61,11 +64,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (forja.online === null) return;
+    if (forja.online === null || (!forja.online && !booted)) return;
     // Set after the screen painted: the benchmark scripts wait for this title.
     requestAnimationFrame(() => requestAnimationFrame(() =>
       void getCurrentWindow().setTitle(forja.online ? t.windowOnline : t.windowOffline)));
-  }, [forja.online, t]);
+  }, [forja.online, booted, t]);
 
   // First run: the checklist until the computer is ready and there is a project.
   const decided = useRef(false);
@@ -124,7 +127,7 @@ export default function App() {
           {item("settings")}
         </nav>
         <main ref={main} tabIndex={-1} data-screen={view.name}>
-          {forja.online === false && (
+          {booted && forja.online === false && (
             <p className="offline" role="alert">
               {t.common.offline}{" "}
               <button type="button" className="button" data-do="reconnect" onClick={() => void refresh()}>{t.common.reconnect}</button>

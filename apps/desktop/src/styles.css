@@ -211,6 +211,7 @@ button.row:hover { background: #1f1b19; }
 .step .actions, .step .add-project { margin-top: 10px; }
 .step .actions:empty { display: none; }
 .step .actions .add-project { margin-top: 0; flex: 1; }
+.step .add-project .actions { margin-top: 0; }
 .step-mark { flex: 0 0 28px; height: 28px; border-radius: 14px; display: flex; align-items: center; justify-content: center; font-weight: 700; background: var(--raised); color: var(--seal); }
 .step[data-done="true"] .step-mark { background: var(--ok); color: var(--bg); }
 section > select { min-width: 220px; }
