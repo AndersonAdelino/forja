@@ -62,6 +62,14 @@ What it does not stop (ADR 0003 measured or reasoned these; an agent at the user
 
 So "agents cannot approve their own work" holds against a naive agent, not a deliberate one. Running agents at Low integrity (ADR 0003 option a1, FOR-51) is the planned boundary for the rest; until it ships, do not give agents untrusted prompts or repositories.
 
+## First-run setup (v0.0.6, FOR-47)
+
+- **Status checks** (`GetSetupStatus`) run `git --version`, `opencode --version` and `opencode auth list` without a shell, with no stdin, `NO_COLOR=1`, 64 KiB of output and 20 s each (OpenCode's two side by side), and cache the result for 15 s. The login answer comes only from the totals `auth list` prints ("N credentials", "N environment variables"): Forja never opens OpenCode's credential store and makes no model call. The output is not logged or kept. A format it does not recognize gives `unknown`, never "logged in".
+- **Login** (`open_opencode_login`, desktop only) starts the `opencode.exe` the daemon resolved (absolute, named `opencode.exe`) with the fixed arguments `auth login` in a new console window. The user types credentials into OpenCode, not into Forja.
+- **Download pages** (`open_download_page`) open only two fixed addresses (git-scm.com, opencode.ai) through `explorer.exe`.
+- **Folder picker**: the official dialog plugin (`tauri-plugin-dialog`, pinned) is called from Rust only (`pick_project_folder`). The webview gets no dialog permission; the capability file is unchanged.
+- **`InitRepository`** is never automatic. It refuses drive roots, the user profile and its parents, Windows, Program Files and ProgramData (and anything inside them), folders already in a repository or inside one, and anything `validate_project_path` refuses (junctions, devices, `..`, network paths). It runs `git init --template=` (no hooks copied) and one commit of the folder's files (`.gitignore` respected) as `Forja <forja@localhost>`, with hooks, fsmonitor and signing off. If a step fails, the `.git` it created is removed. Limits: the user's other git configuration (for example `core.autocrlf`, clean filters) still applies; a nested repository is recorded as a pointer only; a big folder can exceed the 120 s bound per step; while it runs, the desktop's other daemon requests wait.
+
 ## Data safety and retention (v0.0.6, FOR-44)
 
 - **Backup before migrations.** When the daemon opens a database with an older schema, it first copies it with SQLite's online backup API to `<data dir>/backups/forja-v<from>-<unix ms>.db` (written under a temporary name, then renamed) and keeps the newest 5 such copies. If the copy fails, nothing is migrated and the daemon does not start; the reason goes to `forjad.log`. A new or current database takes no copy.
