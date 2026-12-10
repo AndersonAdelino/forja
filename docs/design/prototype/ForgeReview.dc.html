@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Forja: revisar tarefa</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@800&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#121110}
+a{color:#ffa869}a:hover{color:#ffc79e}
+.b1{background:#ff8a3d;color:#1b0d03;border:1px solid #ff8a3d}.b1:hover{background:#ffa062;color:#1b0d03}
+.b2{background:transparent;color:#ede9e6;border:1px solid #453d39}.b2:hover{background:#221e1c;color:#ede9e6}
+.nv{color:#a79e99}.nv:hover{background:#1f1b19;color:#ede9e6}
+a:focus-visible,button:focus-visible{outline:2px solid #ffd08a;outline-offset:2px}
+@media (prefers-reduced-motion: no-preference){@keyframes slam{from{transform:rotate(-7deg) scale(1.9);opacity:0}to{transform:rotate(-7deg) scale(1);opacity:1}}@keyframes spark{from{transform:translate(0,0);opacity:1}to{transform:translate(var(--x),var(--y));opacity:0}}.slam{animation:slam .32s cubic-bezier(.16,1,.3,1) both}.sp{animation:spark .6s .26s cubic-bezier(.16,1,.3,1) both}}
+.sp{opacity:0;position:absolute;width:5px;height:5px;border-radius:3px;background:#ffb057}
+</style>
+</helmet>
+<div style="min-height: 860px; display: flex; font-family: Geist, 'Segoe UI', system-ui, sans-serif; color: #ede9e6; background: #121110">
+  <nav aria-label="Menu principal" style="flex: 0 0 88px; box-sizing: border-box; padding: 20px 10px; background: #171514; border-right: 1px solid #292421; display: flex; flex-direction: column; align-items: center; gap: 4px">
+    <svg role="img" aria-label="Forja" width="34" height="34" viewBox="0 0 40 40" style="margin-bottom: 18px"><path d="M4 12h23c0 5 4 8 9 8v3H27c-3 0-5 2-5 5h4l3 6H9l3-6h4c0-3-2-5-5-6-4-1-7-4-7-10z" fill="#ff8a3d"/></svg>
+    <a href="#" aria-current="page" style="width: 68px; padding: 9px 0; border-radius: 8px; text-decoration: none; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px; background: #26211e; color: #ede9e6"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/></svg>Início</a>
+    <a href="#" class="nv" style="width: 68px; padding: 9px 0; border-radius: 8px; text-decoration: none; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11M9 12h11M9 18h11M4 6h1M4 12h1M4 18h1"/></svg>Tarefas</a>
+    <a href="#" class="nv" style="width: 68px; padding: 9px 0; border-radius: 8px; text-decoration: none; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c.7-3.5 3-5.5 6-5.5s5.3 2 6 5.5"/><path d="M16 5a3.5 3.5 0 010 6.5M18 15c1.8.8 2.8 2.5 3 5"/></svg>Equipe</a>
+    <a href="#" class="nv" style="width: 68px; padding: 9px 0; border-radius: 8px; text-decoration: none; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>Projetos</a>
+  </nav>
+  <main style="flex: 1 1 auto; min-width: 0; box-sizing: border-box; padding: 36px 48px">
+    <div style="max-width: 720px; display: flex; flex-direction: column">
+      <a href="ForgeHome.dc.html" style="font-size: 13px; align-self: flex-start">Voltar ao início</a>
+      <header style="position: relative; margin-top: 18px">
+        <h1 style="margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -0.02em">Adicionar página de contato</h1>
+        <p style="margin: 8px 0 0; font-size: 14px; color: #a79e99">Feita por Ada em 4 minutos</p>
+        <sc-if value="{{ stamped }}" hint-placeholder-val="{{ false }}">
+          <div class="slam" role="status" style="position: absolute; right: 0; top: -14px; transform: rotate(-7deg); border: 3px double #ffd08a; border-radius: 6px; padding: 8px 20px 6px; text-align: center; background: #121110; color: #ffd08a">
+            <div style="font-family: 'Big Shoulders Display', 'Arial Narrow', sans-serif; font-weight: 800; font-size: 36px; letter-spacing: .04em; line-height: 1">APROVADO</div>
+            <div style="font-size: 12px">por você, 10/12 às 14:32</div>
+            <span class="sp" aria-hidden="true" style="--x: -48px; --y: -24px; left: 0; top: 0"></span>
+            <span class="sp" aria-hidden="true" style="--x: 40px; --y: -30px; right: 0; top: 0"></span>
+            <span class="sp" aria-hidden="true" style="--x: -36px; --y: 30px; left: 0; bottom: 0"></span>
+            <span class="sp" aria-hidden="true" style="--x: 46px; --y: 24px; right: 0; bottom: 0"></span>
+          </div>
+        </sc-if>
+      </header>
+
+      <section aria-labelledby="tst" style="margin-top: 36px">
+        <h2 id="tst" style="margin: 0 0 12px; font-size: 15px; font-weight: 600">A Forja conferiu sozinha</h2>
+        <ul style="margin: 0; padding: 14px 18px; list-style: none; border-radius: 10px; background: #172019; font-size: 14px; display: flex; flex-direction: column; gap: 10px">
+          <li><span aria-hidden="true" style="color: #9fd49f">✓</span> 12 de 12 testes do projeto passaram</li>
+          <li><span aria-hidden="true" style="color: #9fd49f">✓</span> Nenhuma senha ou chave nas mudanças</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="chg" style="margin-top: 32px">
+        <h2 id="chg" style="margin: 0 0 4px; font-size: 15px; font-weight: 600">O que mudou</h2>
+        <ul style="margin: 0; padding: 0; list-style: none; font-size: 14px">
+<li style="display: flex; justify-content: space-between; gap: 16px; padding: 11px 0; border-bottom: 1px solid #292421"><code style="font-family: 'Geist Mono', Consolas, monospace; font-size: 13px">contato.html</code><span style="color: #9fd49f">arquivo novo</span></li>
+<li style="display: flex; justify-content: space-between; gap: 16px; padding: 11px 0; border-bottom: 1px solid #292421"><code style="font-family: 'Geist Mono', Consolas, monospace; font-size: 13px">menu.html</code><span style="color: #a79e99">2 linhas a mais</span></li>
+<li style="display: flex; justify-content: space-between; gap: 16px; padding: 11px 0"><code style="font-family: 'Geist Mono', Consolas, monospace; font-size: 13px">estilo.css</code><span style="color: #a79e99">14 a mais, 1 a menos</span></li>
+        </ul>
+        <a href="#" style="display: inline-block; margin-top: 8px; font-size: 14px">Ver linha por linha</a>
+      </section>
+
+      <div style="margin-top: 40px; padding-top: 24px; border-top: 1px solid #292421">
+        <sc-if value="{{ pending }}" hint-placeholder-val="{{ true }}">
+          <div style="display: flex; flex-wrap: wrap; gap: 10px">
+            <button type="button" class="b1" onClick="{{ stamp }}" style="height: 48px; padding: 0 28px; border-radius: 8px; font-family: inherit; font-weight: 600; font-size: 15px; cursor: pointer">Aprovar com meu selo</button>
+            <button type="button" class="b2" style="height: 48px; padding: 0 20px; border-radius: 8px; font-family: inherit; font-size: 14px; cursor: pointer">Pedir outra versão</button>
+          </div>
+          <p style="margin: 14px 0 0; font-size: 13px; color: #a79e99">O trabalho fica numa cópia separada. Seu projeto não muda sozinho.</p>
+        </sc-if>
+        <sc-if value="{{ stamped }}" hint-placeholder-val="{{ false }}">
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 16px; font-size: 14px">
+            <span>Tarefa entregue.</span>
+            <a href="ForgeHome.dc.html" class="b1" style="height: 40px; padding: 0 18px; border-radius: 8px; font-weight: 600; text-decoration: none; display: flex; align-items: center">Voltar ao início</a>
+            <button type="button" class="b2" onClick="{{ undo }}" style="height: 40px; padding: 0 16px; border-radius: 8px; font-family: inherit; font-size: 14px; cursor: pointer">Rever o carimbo</button>
+          </div>
+        </sc-if>
+      </div>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":860}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { done: false }; }
+  renderVals() {
+    return { stamped: this.state.done, pending: !this.state.done, stamp: () => this.setState({ done: true }), undo: () => this.setState({ done: false }) };
+  }
+}
+</script>
+</body>
+</html>

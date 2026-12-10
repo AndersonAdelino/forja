@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Forja: início</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@800&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#121110}
+a{color:#ffa869}a:hover{color:#ffc79e}
+.b1{background:#ff8a3d;color:#1b0d03;border:1px solid #ff8a3d}.b1:hover{background:#ffa062;color:#1b0d03}
+.b2{background:transparent;color:#ede9e6;border:1px solid #453d39}.b2:hover{background:#221e1c;color:#ede9e6}
+.nv{color:#a79e99}.nv:hover{background:#1f1b19;color:#ede9e6}
+a:focus-visible,button:focus-visible{outline:2px solid #ffd08a;outline-offset:2px}
+@media (prefers-reduced-motion: no-preference){@keyframes heat{50%{filter:brightness(1.25)}}.hot{animation:heat 2.4s ease-in-out infinite}}
+</style>
+</helmet>
+<div style="min-height: 860px; display: flex; font-family: Geist, 'Segoe UI', system-ui, sans-serif; color: #ede9e6; background: #121110">
+  <nav aria-label="Menu principal" style="flex: 0 0 88px; box-sizing: border-box; padding: 20px 10px; background: #171514; border-right: 1px solid #292421; display: flex; flex-direction: column; align-items: center; gap: 4px">
+    <svg role="img" aria-label="Forja" width="34" height="34" viewBox="0 0 40 40" style="margin-bottom: 18px"><path d="M4 12h23c0 5 4 8 9 8v3H27c-3 0-5 2-5 5h4l3 6H9l3-6h4c0-3-2-5-5-6-4-1-7-4-7-10z" fill="#ff8a3d"/></svg>
+    <a href="#" aria-current="page" style="width: 68px; padding: 9px 0; border-radius: 8px; text-decoration: none; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px; background: #26211e; color: #ede9e6"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/></svg>Início</a>
+    <a href="#" class="nv" style="width: 68px; padding: 9px 0; border-radius: 8px; text-decoration: none; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11M9 12h11M9 18h11M4 6h1M4 12h1M4 18h1"/></svg>Tarefas</a>
+    <a href="#" class="nv" style="width: 68px; padding: 9px 0; border-radius: 8px; text-decoration: none; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c.7-3.5 3-5.5 6-5.5s5.3 2 6 5.5"/><path d="M16 5a3.5 3.5 0 010 6.5M18 15c1.8.8 2.8 2.5 3 5"/></svg>Equipe</a>
+    <a href="#" class="nv" style="width: 68px; padding: 9px 0; border-radius: 8px; text-decoration: none; font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 5px"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>Projetos</a>
+  </nav>
+  <main style="flex: 1 1 auto; min-width: 0; box-sizing: border-box; padding: 36px 48px">
+    <div style="max-width: 1040px; display: flex; flex-direction: column">
+      <header style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap">
+        <div>
+          <p style="margin: 0 0 6px; font-size: 13px; color: #a79e99">Loja da Maria</p>
+          <h1 style="margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -0.02em">Uma tarefa espera por você</h1>
+        </div>
+        <a href="#" class="b2" style="height: 40px; padding: 0 16px; border-radius: 8px; text-decoration: none; font-weight: 500; font-size: 14px; display: flex; align-items: center">Nova tarefa</a>
+      </header>
+
+      <section aria-labelledby="ap" style="margin-top: 28px; background: #1c1917; border: 1px solid #332c28; border-radius: 12px; padding: 28px 32px; display: flex; flex-wrap: wrap; align-items: center; gap: 24px">
+        <div style="flex: 1 1 420px; min-width: 0">
+          <h2 id="ap" style="margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.01em">Adicionar página de contato</h2>
+          <p style="margin: 8px 0 0; font-size: 14px; color: #a79e99">Ada terminou há 2 minutos</p>
+          <ul style="margin: 18px 0 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 14px">
+            <li><span aria-hidden="true" style="color: #9fd49f">✓</span> 12 de 12 testes passaram</li>
+            <li><span aria-hidden="true" style="color: #9fd49f">✓</span> Nenhuma senha encontrada</li>
+            <li style="color: #a79e99">3 arquivos mudaram</li>
+          </ul>
+        </div>
+        <a href="ForgeReview.dc.html" class="b1" style="height: 48px; padding: 0 28px; border-radius: 8px; font-weight: 600; font-size: 15px; text-decoration: none; display: flex; align-items: center">Revisar e decidir</a>
+      </section>
+
+      <section aria-labelledby="ln" style="margin-top: 56px">
+        <h2 id="ln" style="margin: 0 0 20px; font-size: 15px; font-weight: 600">Linha de produção</h2>
+        <ol style="position: relative; margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr))">
+          <li aria-hidden="true" style="position: absolute; left: 0; right: 0; top: 10px; height: 2px; background: #332c28"></li>
+        <li style="position: relative; display: flex; flex-direction: column; gap: 12px; padding-right: 16px">
+          <div style="height: 22px; display: flex; align-items: center"><span aria-hidden="true" style="width: 12px; height: 12px; box-sizing: border-box; border-radius: 6px; border: 2px solid #6d635e; background: #121110"></span></div>
+          <strong style="font-size: 13px; font-weight: 600; color: #a79e99">Na fila</strong>
+          <div style="display: flex; flex-direction: column; gap: 3px; font-size: 13px; line-height: 1.4"><span>Textos do rodapé</span><span style="color: #a79e99">Bruno, depois da atual</span></div>
+        </li>
+        <li style="position: relative; display: flex; flex-direction: column; gap: 12px; padding-right: 16px">
+          <div style="height: 22px; display: flex; align-items: center"><span aria-hidden="true" class="hot" style="width: 44px; height: 18px; clip-path: polygon(12% 0,88% 0,100% 100%,0 100%); background: linear-gradient(#ffd08a,#ff7a2f 55%,#c64a10)"></span></div>
+          <strong style="font-size: 13px; font-weight: 600; color: #ffa869">Trabalhando</strong>
+          <div style="display: flex; flex-direction: column; gap: 3px; font-size: 13px; line-height: 1.4"><span>Traduzir a página inicial</span><span style="color: #a79e99">Bruno, há 4 minutos</span></div>
+        </li>
+        <li style="position: relative; display: flex; flex-direction: column; gap: 12px; padding-right: 16px">
+          <div style="height: 22px; display: flex; align-items: center"><span aria-hidden="true" style="width: 12px; height: 12px; box-sizing: border-box; border-radius: 6px; border: 2px solid #7fb4d6; background: #121110"></span></div>
+          <strong style="font-size: 13px; font-weight: 600; color: #9cc9e6">Testando</strong>
+          <div style="display: flex; flex-direction: column; gap: 3px; font-size: 13px; line-height: 1.4"><span>Nada aqui agora</span><span style="color: #a79e99"></span></div>
+        </li>
+        <li style="position: relative; display: flex; flex-direction: column; gap: 12px; padding-right: 16px">
+          <div style="height: 22px; display: flex; align-items: center"><span aria-hidden="true" style="width: 12px; height: 12px; box-sizing: border-box; border-radius: 6px; border: 2px solid #ffd08a; background: #ffd08a"></span></div>
+          <strong style="font-size: 13px; font-weight: 600; color: #ffd08a">Seu selo</strong>
+          <div style="display: flex; flex-direction: column; gap: 3px; font-size: 13px; line-height: 1.4"><span>Página de contato</span><span style="color: #a79e99">Ada, esperando você</span></div>
+        </li>
+        <li style="position: relative; display: flex; flex-direction: column; gap: 12px; padding-right: 16px">
+          <div style="height: 22px; display: flex; align-items: center"><span aria-hidden="true" style="width: 12px; height: 12px; box-sizing: border-box; border-radius: 6px; border: 2px solid #9fd49f; background: #121110"></span></div>
+          <strong style="font-size: 13px; font-weight: 600; color: #9fd49f">Entregue</strong>
+          <div style="display: flex; flex-direction: column; gap: 3px; font-size: 13px; line-height: 1.4"><span>Corrigir o preço no topo</span><span style="color: #a79e99">Ada, ontem</span></div>
+        </li>
+        </ol>
+      </section>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":860}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

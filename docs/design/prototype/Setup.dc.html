@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Forja: primeiro uso</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#2f5fd0}a:hover{color:#1f449c}
+</style>
+</helmet>
+<div style="min-height: 800px; box-sizing: border-box; padding: 56px 24px; display: flex; justify-content: center; font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif; color: #1c1d21; background: #f6f6f4">
+  <main style="width: 100%; max-width: 640px; display: flex; flex-direction: column; gap: 24px">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <div style="width: 32px; height: 32px; border-radius: 8px; background: #1c1d21; color: #ffffff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px">F</div>
+      <span style="font-weight: 600; font-size: 16px">Forja</span>
+    </div>
+    <div>
+      <h1 style="margin: 0; font-size: 26px; font-weight: 600">Vamos preparar seu computador</h1>
+      <p style="margin: 8px 0 0; font-size: 15px; color: #5c5e66; line-height: 1.5">São 3 passos. A Forja confere tudo sozinha e diz o que falta. Nada sai do seu computador.</p>
+    </div>
+
+    <ol style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 12px">
+      <li style="background: #ffffff; border: 1px solid #e4e4e0; border-radius: 12px; padding: 18px 20px; display: flex; gap: 14px; align-items: flex-start">
+        <span aria-hidden="true" style="flex: 0 0 28px; height: 28px; border-radius: 14px; background: #2e8b57; color: #ffffff; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700">✓</span>
+        <div style="display: flex; flex-direction: column; gap: 4px">
+          <strong style="font-size: 15px">Controle de versões (Git) instalado</strong>
+          <span style="font-size: 13px; color: #5c5e66">É o que guarda cada mudança, para você poder voltar atrás.</span>
+        </div>
+      </li>
+
+      <li style="background: #ffffff; border: 2px solid #2f5fd0; border-radius: 12px; padding: 18px 20px; display: flex; gap: 14px; align-items: flex-start">
+        <span aria-hidden="true" style="flex: 0 0 28px; height: 28px; border-radius: 14px; background: #eef1fb; color: #2f5fd0; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700">2</span>
+        <div style="display: flex; flex-direction: column; gap: 10px; min-width: 0">
+          <strong style="font-size: 15px">Conectar o assistente de IA (OpenCode)</strong>
+          <span style="font-size: 13px; color: #5c5e66; line-height: 1.5">O OpenCode já está instalado, mas ainda não tem uma conta conectada. Clique abaixo: abre uma janela para você entrar. A Forja nunca vê sua senha.</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap">
+            <button style="height: 44px; padding: 0 18px; border-radius: 8px; border: 0; background: #2f5fd0; color: #ffffff; font-size: 14px; font-weight: 600; font-family: inherit">Conectar conta</button>
+            <button style="height: 44px; padding: 0 18px; border-radius: 8px; border: 1px solid #d6d6d1; background: #ffffff; color: #1c1d21; font-size: 14px; font-family: inherit">Já conectei, conferir de novo</button>
+          </div>
+        </div>
+      </li>
+
+      <li style="background: #ffffff; border: 1px solid #e4e4e0; border-radius: 12px; padding: 18px 20px; display: flex; gap: 14px; align-items: flex-start; opacity: .7">
+        <span aria-hidden="true" style="flex: 0 0 28px; height: 28px; border-radius: 14px; background: #f1f1ee; color: #5c5e66; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700">3</span>
+        <div style="display: flex; flex-direction: column; gap: 4px">
+          <strong style="font-size: 15px">Escolher a pasta do seu projeto</strong>
+          <span style="font-size: 13px; color: #5c5e66">Se a pasta ainda não usa Git, a Forja explica e prepara para você.</span>
+        </div>
+      </li>
+    </ol>
+
+    <p style="margin: 0; font-size: 13px; color: #5c5e66">Precisa de ajuda? <a href="#">Veja o passo a passo com imagens</a>.</p>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
