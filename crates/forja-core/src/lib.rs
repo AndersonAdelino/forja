@@ -1,5 +1,6 @@
 //! Shared foundation for the Genesis daemon and desktop application.
 
+mod checks;
 mod employees;
 mod memory;
 pub mod paths;
@@ -9,6 +10,12 @@ mod runs;
 mod storage;
 mod work_items;
 
+pub use checks::{
+    CheckResult, CheckSpec, CheckStatus, DiffFile, DiffStatus, EVIDENCE_EVENT, Evidence,
+    EvidenceState, INTERRUPTED_REASON, MAX_CHECK_ARGS, MAX_CHECK_ARGS_BYTES, MAX_CHECK_NAME_CHARS,
+    MAX_CHECK_OUTPUT_BYTES, MAX_CHECK_PROGRAM_BYTES, MAX_CHECKS, ResultDiff, secret_scan_spec,
+    validate_checks,
+};
 pub use employees::{Employee, MAX_LIST_EMPLOYEES};
 pub use memory::{MAX_NOTE_BYTES, MAX_NOTES, MAX_NOTES_TOTAL_BYTES, MemoryNote};
 pub use projects::{MAX_LIST_PROJECTS, MAX_PROJECT_NAME_CHARS, Project};
