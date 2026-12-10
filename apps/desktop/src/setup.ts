@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 
 /**
  * - `ready`: found and working, or logged in.
- * - `not_installed`: not installed, or not on PATH (OpenCode: also `FORJA_OPENCODE_PATH`).
+ * - `not_installed`: not found on PATH (OpenCode: nor in its usual install folders, nor at
+ *   `FORJA_OPENCODE_PATH`).
  * - `not_working`: installed but failed, timed out or answered something unexpected.
  * - `not_logged_in`: OpenCode works but no provider is configured.
  * - `unknown`: the login cannot be checked because OpenCode is missing or not working.
