@@ -22,7 +22,7 @@ const env = {
   FORJA_DATA_DIR: data,
   FORJA_DAEMON_PATH: join(release, "forjad.exe"),
   FORJA_OPENCODE_PATH: join(release, "fake-agent.exe"),
-  FORJA_FAKE_ACP_MODE: "demo",
+  FAKE_ACP_MODE: "demo",
   FORJA_PERMISSION_TIMEOUT_SECS: "90",
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
   WEBVIEW2_USER_DATA_FOLDER: join(data, "webview"),
