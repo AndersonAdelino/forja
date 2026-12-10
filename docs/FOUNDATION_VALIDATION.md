@@ -18,6 +18,7 @@ Agents are refused on the IPC, so a naive agent cannot approve its own work (FOR
 | `node scripts/smoke-runs.mjs --axe <axe-core 4.10.3> --screenshot-dir <dir>` (release, fake ACP server) | 12 steps passed, 0 axe violations, no console errors. Screenshots were looked at (taken on the build before the daemon fix below, which does not touch the UI; the smoke itself was repeated on the final build) |
 | `scripts/check-security.ps1` | cargo-deny: advisories, bans, licenses, sources ok (warnings: duplicate crates; `serde` 1.0.229, `serde_core` and `serde_derive` are yanked). `pnpm audit`: no known vulnerabilities. gitleaks: 139 commits and the working tree, no leaks |
 | `scripts/smoke-installer.ps1` on the final installer | 3 of 3 passed |
+| GitHub Actions CI (Windows) on `c997b1f` | success (run 48492485429) |
 
 Installer: `C:\forja-artifacts\Forja_0.0.6_x64-setup.exe`, 3,888,789 bytes, SHA-256 `7659a49185a08d5f4e1580b32827e51252c392e38034fbbbdad4ed7b8ddc37f7`, unsigned. Built with `pnpm --dir apps/desktop tauri build` from `cc80542`. Not reproducible bit for bit: the hash identifies that file only.
 
@@ -25,6 +26,7 @@ Installer: `C:\forja-artifacts\Forja_0.0.6_x64-setup.exe`, 3,888,789 bytes, SHA-
 
 - **Uninstall left `forjad.exe` behind** (installer smoke failed 4 of 5 times). `forjad stop` returned after 0.14 s while the process lived 7.9 s more, waiting for the first-run OpenCode probes. The daemon now exits without waiting for blocking work, except a repository being created. Regression test `a_slow_setup_check_does_not_keep_a_stopped_daemon_alive` fails without the fix. One other smoke attempt timed out waiting for the window title `Online`; it did not repeat and its cause is unknown.
 - **gitleaks failed** on two made-up keys that the fake ACP server prints to test redaction. `.gitleaks.toml` now allows exactly those two values in exactly that file. This changes the scanning policy: **the owner should confirm it**.
+- **CI was red on `foundation/v0.0.6`**: `the_environment_is_cleaned` read only the last 3 KiB of `set`, and the long PATH of the runner pushed the checked variables out. Test setup fixed, assertions unchanged; the product binaries are not affected.
 
 ## Real end-to-end (real opencode, through the UI of the installed 0.0.6)
 
