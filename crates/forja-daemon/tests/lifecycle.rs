@@ -1333,6 +1333,79 @@ fn setup_status_and_repository_creation_over_ipc() {
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }
 
+#[test]
+fn other_connections_are_answered_while_a_repository_is_created() {
+    let directory = TestDirectory::new("init-busy");
+    let folders = TestDirectory::new("init-busy-folders");
+    let big = folders.path().join("big");
+    // Enough files that `git add` takes far longer than a ping.
+    for dir in 0..20 {
+        let dir = big.join(format!("d{dir}"));
+        fs::create_dir_all(&dir).unwrap();
+        for file in 0..60 {
+            fs::write(
+                dir.join(format!("f{file}.txt")),
+                format!("{file}\n").repeat(50),
+            )
+            .unwrap();
+        }
+    }
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let paths = AppPaths::at(directory.path());
+        let mut busy = connect_when_ready(&paths).await;
+        let mut other = connect_when_ready(&paths).await;
+        let started = Instant::now();
+        let path = big.to_string_lossy().into_owned();
+        let init = tokio::spawn(async move {
+            let response = busy.call(IpcCommand::InitRepository { path }).await;
+            (response, started.elapsed())
+        });
+        // Let the request reach the daemon, then use the other connection.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut answered = Vec::new();
+        for _ in 0..3 {
+            let asked = Instant::now();
+            match other
+                .call(IpcCommand::ListProjects { limit: 10 })
+                .await
+                .unwrap()
+            {
+                ResponseBody::Projects { .. } => answered.push(started.elapsed()),
+                body => panic!("unexpected {body:?}"),
+            }
+            assert!(
+                asked.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                asked.elapsed()
+            );
+        }
+        let (response, took) = init.await.unwrap();
+        if response.is_err() {
+            let log = fs::read_to_string(directory.path().join("forjad.log")).unwrap_or_default();
+            eprintln!("forjad.log:\n{log}");
+        }
+        assert!(
+            matches!(response, Ok(ResponseBody::RepositoryInitialized { .. })),
+            "{response:?}"
+        );
+        // Proof that they overlapped: every answer came before the init finished.
+        let last = *answered.last().unwrap();
+        assert!(last < took, "init took {took:?}, last answer at {last:?}");
+        eprintln!("init took {took:?}; other answers at {answered:?}");
+    });
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
 /// A repository with one commit; returns its HEAD.
 #[test]
 fn employees_survive_a_restart_and_block_project_removal_until_removed() {

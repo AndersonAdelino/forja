@@ -211,6 +211,21 @@ impl DaemonManager {
     }
 }
 
+/// One command on a fresh connection, closed afterwards. Like [`DaemonManager::request`], it
+/// never starts a daemon.
+pub(crate) async fn request_once(
+    paths: &AppPaths,
+    command: IpcCommand,
+) -> Result<ResponseBody, String> {
+    let mut client = IpcClient::connect(paths)
+        .await
+        .map_err(|error| public_error("daemon is not reachable", &error))?;
+    client
+        .call(command)
+        .await
+        .map_err(|error| sanitize_log_message(&error.to_string()))
+}
+
 fn elapsed_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -390,6 +405,74 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, "NotFound: project not found");
         task.await.unwrap();
+    }
+
+    /// What `init_repository` relies on: while a slow command waits on its own connection, the
+    /// shared connection (every other command, the UI's polling) still gets answers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_command_on_its_own_connection_does_not_block_the_shared_one() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let directory = TestDirectory::new();
+        let paths = AppPaths::at(directory.path());
+        let token = AuthToken::load_or_create(&paths).unwrap();
+        let server = IpcServer::bind(&paths).unwrap();
+        let (received, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (on_receive, on_release) = (received.clone(), release.clone());
+        tokio::spawn(async move {
+            loop {
+                let incoming = server.accept().await.unwrap();
+                let (token, received, release) =
+                    (token.clone(), on_receive.clone(), on_release.clone());
+                tokio::spawn(async move {
+                    let mut connection = incoming.authenticate(&token).await.unwrap();
+                    while let Ok(request) = connection.receive().await {
+                        let body = match request.command {
+                            Command::InitRepository { path } => {
+                                received.notify_one();
+                                release.notified().await;
+                                ResponseBody::RepositoryInitialized { path }
+                            }
+                            Command::Ping => ResponseBody::Pong {
+                                daemon_version: "0.0.6".to_owned(),
+                            },
+                            other => panic!("unexpected {other:?}"),
+                        };
+                        let response = Response::success(request.request_id, body);
+                        connection.respond(&response).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let init_paths = paths.clone();
+        let init = tokio::spawn(async move {
+            let command = Command::InitRepository {
+                path: "C:\\site".to_owned(),
+            };
+            super::request_once(&init_paths, command).await
+        });
+        received.notified().await;
+        let mut manager = DaemonManager::new();
+        for _ in 0..3 {
+            let pong = tokio::time::timeout(
+                Duration::from_secs(2),
+                manager.request(&paths, Command::Ping),
+            )
+            .await
+            .expect("the shared connection waited for the slow command");
+            assert!(matches!(pong, Ok(ResponseBody::Pong { .. })), "{pong:?}");
+        }
+        assert!(!init.is_finished());
+        release.notify_one();
+        assert_eq!(
+            init.await.unwrap(),
+            Ok(ResponseBody::RepositoryInitialized {
+                path: "C:\\site".to_owned()
+            })
+        );
     }
 
     struct TestDirectory(PathBuf);

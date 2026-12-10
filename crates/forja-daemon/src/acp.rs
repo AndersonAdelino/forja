@@ -924,16 +924,42 @@ impl Drop for AcpSession {
     }
 }
 
-/// The real `opencode.exe`: `FORJA_OPENCODE_PATH`, else the binary next to the npm shim
-/// (`opencode.cmd`) found on PATH. Never goes through a shell.
+/// The real `opencode.exe`: `FORJA_OPENCODE_PATH`, else the first folder of PATH, then of the
+/// usual install folders (see [`install_dirs`]), that holds `opencode.exe` or a `.cmd` shim
+/// pointing at one. A shim is only read to find the program; nothing runs through a shell.
 pub(crate) fn resolve_opencode() -> io::Result<PathBuf> {
-    resolve_in(
-        std::env::var_os("FORJA_OPENCODE_PATH"),
-        std::env::var_os("PATH"),
-    )
+    let mut dirs: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    dirs.extend(install_dirs(|name| std::env::var_os(name)));
+    resolve_in(std::env::var_os("FORJA_OPENCODE_PATH"), &dirs)
 }
 
-fn resolve_in(override_path: Option<OsString>, path: Option<OsString>) -> io::Result<PathBuf> {
+/// Where OpenCode's installers put it on Windows, for when that folder is not on the daemon's
+/// PATH (the official install script only edits bash's PATH, and an installer's PATH change
+/// reaches only processes started after it).
+fn install_dirs(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let under = |name: &str, rest: &str| var(name).map(|base| PathBuf::from(base).join(rest));
+    [
+        // https://opencode.ai/install and /v2/install: $HOME/.opencode/bin.
+        under("USERPROFILE", r".opencode\bin"),
+        // npm (opencode-ai, @opencode/cli), pnpm, bun global bins.
+        under("APPDATA", "npm"),
+        var("PNPM_HOME").map(PathBuf::from),
+        under("LOCALAPPDATA", "pnpm"),
+        under("USERPROFILE", r".bun\bin"),
+        // Package manager shims (not supported by OpenCode, but people use them).
+        var("SCOOP").map(|scoop| PathBuf::from(scoop).join("shims")),
+        under("USERPROFILE", r"scoop\shims"),
+        under("LOCALAPPDATA", r"Microsoft\WinGet\Links"),
+        var("ChocolateyInstall").map(|choco| PathBuf::from(choco).join("bin")),
+        under("ProgramData", r"chocolatey\bin"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn resolve_in(override_path: Option<OsString>, dirs: &[PathBuf]) -> io::Result<PathBuf> {
     if let Some(explicit) = override_path.filter(|value| !value.is_empty()) {
         let explicit = PathBuf::from(explicit);
         return if explicit.is_file() {
@@ -945,10 +971,11 @@ fn resolve_in(override_path: Option<OsString>, path: Option<OsString>) -> io::Re
             ))
         };
     }
-    let shim_exe = |dir: &Path| dir.join(r"node_modules\opencode-ai\bin\opencode.exe");
-    for dir in std::env::split_paths(&path.unwrap_or_default()) {
-        if dir.join("opencode.cmd").is_file() && shim_exe(&dir).is_file() {
-            return Ok(shim_exe(&dir));
+    for dir in dirs.iter().filter(|dir| dir.is_absolute()) {
+        // A `.cmd` shim first: in npm's folder `opencode.exe` is not there, and elsewhere the
+        // shim's target is the real program rather than a launcher.
+        if let Some(exe) = shim_target(dir) {
+            return Ok(exe);
         }
         if dir.join("opencode.exe").is_file() {
             return Ok(dir.join("opencode.exe"));
@@ -958,6 +985,49 @@ fn resolve_in(override_path: Option<OsString>, path: Option<OsString>) -> io::Re
         io::ErrorKind::NotFound,
         "opencode was not found (install it or set FORJA_OPENCODE_PATH)",
     ))
+}
+
+/// The `opencode.exe` an `opencode.cmd` shim in `dir` starts, read from the shim's text (npm:
+/// `"%dp0%\node_modules\opencode-ai\bin\opencode.exe" %*`; the install script's
+/// `"%~dp0opencode.exe" %*`), else npm's known package folders. Never executes the shim.
+fn shim_target(dir: &Path) -> Option<PathBuf> {
+    const MAX_SHIM_BYTES: u64 = 64 * 1024;
+    let shim = dir.join("opencode.cmd");
+    let meta = std::fs::metadata(&shim).ok()?;
+    let is_exe = |path: &Path| {
+        path.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("opencode.exe"))
+            && path.is_file()
+    };
+    let text = (meta.len() <= MAX_SHIM_BYTES)
+        .then(|| std::fs::read_to_string(&shim).ok())
+        .flatten()
+        .unwrap_or_default();
+    let from_text = text.split('"').find_map(|quoted| {
+        if !quoted.to_ascii_lowercase().ends_with("opencode.exe") {
+            return None;
+        }
+        let lower = quoted.to_ascii_lowercase();
+        let relative = ["%dp0%", "%~dp0"]
+            .iter()
+            .find_map(|prefix| lower.starts_with(prefix).then(|| &quoted[prefix.len()..]));
+        let candidate = match relative {
+            Some(rest) => dir.join(rest.trim_start_matches('\\')),
+            None if Path::new(quoted).is_absolute() => PathBuf::from(quoted),
+            None => return None,
+        };
+        // Other variables are not expanded; `..` (pnpm) is resolved by the file system.
+        (!candidate.to_string_lossy().contains('%') && is_exe(&candidate)).then_some(candidate)
+    });
+    from_text.or_else(|| {
+        [
+            r"node_modules\opencode-ai\bin\opencode.exe",
+            r"node_modules\@opencode\cli\bin\opencode.exe",
+        ]
+        .iter()
+        .map(|rest| dir.join(rest))
+        .find(|candidate| is_exe(candidate))
+    })
 }
 
 /// The model for a run: `FORJA_OPENCODE_MODEL` or the default.
@@ -1464,23 +1534,123 @@ mod tests {
         }
     }
 
+    /// A scratch folder for fake install layouts, removed on drop.
+    struct Layout(PathBuf);
+
+    impl Layout {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("forja-acp-resolve-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        fn file(&self, rel: &str, text: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Layout {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const NPM_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe\"   %*\r\n";
+
     #[test]
-    fn opencode_is_resolved_from_the_shim_directory_or_the_override() {
-        let root = std::env::temp_dir().join(format!("forja-acp-resolve-{}", std::process::id()));
-        let bin = root.join(r"node_modules\opencode-ai\bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(root.join("opencode.cmd"), "").unwrap();
-        std::fs::write(bin.join("opencode.exe"), "").unwrap();
-        let path = std::env::join_paths([&root]).unwrap();
-        assert_eq!(
-            resolve_in(None, Some(path.clone())).unwrap(),
-            bin.join("opencode.exe")
+    fn opencode_is_resolved_from_npm_shims_or_the_override() {
+        let l = Layout::new("npm");
+        let npm = l.0.join("npm");
+        l.file(r"npm\opencode.cmd", NPM_SHIM);
+        let v1 = l.file(r"npm\node_modules\opencode-ai\bin\opencode.exe", "");
+        assert_eq!(resolve_in(None, std::slice::from_ref(&npm)).unwrap(), v1);
+
+        // OpenCode 2 on npm (@opencode/cli), with a shim whose text is not recognized.
+        let l2 = Layout::new("npm2");
+        let npm2 = l2.0.join("npm");
+        l2.file(r"npm\opencode.cmd", "@echo off\r\nnode something %*\r\n");
+        let v2 = l2.file(r"npm\node_modules\@opencode\cli\bin\opencode.exe", "");
+        assert_eq!(resolve_in(None, &[npm2]).unwrap(), v2);
+
+        assert!(resolve_in(Some(v1.clone().into_os_string()), &[]).is_ok());
+        assert!(resolve_in(Some("nope.exe".into()), &[npm]).is_err());
+        assert!(resolve_in(None, &[]).is_err());
+    }
+
+    #[test]
+    fn opencode_is_found_in_the_official_install_folder_and_package_manager_shims() {
+        let l = Layout::new("official");
+        let home = l.0.join("home");
+        let script = l.file(r"home\.opencode\bin\opencode.exe", "");
+        // The v2 install script also writes `opencode2.cmd`; `opencode.exe` is the program.
+        l.file(
+            r"home\.opencode\bin\opencode2.cmd",
+            "@echo off\r\n\"%~dp0opencode.exe\" %*\r\n",
         );
-        let explicit = bin.join("opencode.exe").into_os_string();
-        assert!(resolve_in(Some(explicit), None).is_ok());
-        assert!(resolve_in(Some("nope.exe".into()), Some(path)).is_err());
-        assert!(resolve_in(None, None).is_err());
-        let _ = std::fs::remove_dir_all(&root);
+        let winget = l.file(r"local\Microsoft\WinGet\Links\opencode.exe", "");
+        let choco = l.file(r"choco\bin\opencode.exe", "");
+        let var = |home: Option<&Path>| {
+            let local = l.0.join("local");
+            let choco = l.0.join("choco");
+            let home = home.map(Path::to_path_buf);
+            move |name: &str| match name {
+                "USERPROFILE" => home.clone().map(PathBuf::into_os_string),
+                "LOCALAPPDATA" => Some(local.clone().into_os_string()),
+                "ChocolateyInstall" => Some(choco.clone().into_os_string()),
+                _ => None,
+            }
+        };
+        let empty_path = l.0.join("empty");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let mut dirs = vec![empty_path.clone()];
+        dirs.extend(install_dirs(var(Some(&home))));
+        assert_eq!(resolve_in(None, &dirs).unwrap(), script);
+
+        // Without the install script's folder, the package manager shims are next.
+        let mut dirs = vec![empty_path];
+        dirs.extend(install_dirs(var(None)));
+        assert_eq!(resolve_in(None, &dirs).unwrap(), winget);
+        std::fs::remove_file(&winget).unwrap();
+        assert_eq!(resolve_in(None, &dirs).unwrap(), choco);
+    }
+
+    #[test]
+    fn shims_are_read_not_trusted() {
+        let l = Layout::new("shims");
+        let dir = l.0.join("bin");
+        // A shim pointing at the install script's layout, relative with `%~dp0`.
+        let exe = l.file(r"bin\real\opencode.exe", "");
+        l.file(
+            r"bin\opencode.cmd",
+            "@echo off\r\n\"%~dp0real\\opencode.exe\" %*\r\n",
+        );
+        assert_eq!(shim_target(&dir), Some(exe));
+
+        for text in [
+            // Another program, a missing target, an unexpanded variable, a relative path.
+            "\"%~dp0calc.exe\" %*",
+            "\"%~dp0missing\\opencode.exe\" %*",
+            "\"%OTHER%\\opencode.exe\" %*",
+            "\"real\\opencode.exe\" %*",
+        ] {
+            l.file(r"bin\opencode.cmd", text);
+            assert_eq!(shim_target(&dir), None, "{text}");
+        }
+        // A relative PATH entry is ignored.
+        assert!(resolve_in(None, &[PathBuf::from("bin")]).is_err());
+    }
+
+    #[test]
+    fn this_machine_resolves_to_a_real_opencode_exe() {
+        match resolve_opencode() {
+            Ok(exe) => assert!(exe.ends_with("opencode.exe"), "{}", exe.display()),
+            Err(_) => eprintln!("SKIPPED: opencode is not installed here"),
+        }
     }
 
     /// Real opencode, real (tiny, paid) LLM call. Run explicitly:
