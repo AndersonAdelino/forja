@@ -130,7 +130,9 @@ fn read_capped(mut pipe: impl Read + Send + 'static, cap: usize) -> JoinHandle<(
     })
 }
 
-fn exec(
+/// Runs `program` without a shell, with no stdin, `GIT_*` variables removed, captured output
+/// capped at `cap` and a hard timeout. Also used for the read-only OpenCode setup checks.
+pub(crate) fn exec(
     program: &OsStr,
     dir: Option<&Path>,
     args: &[&OsStr],
@@ -335,6 +337,69 @@ pub(crate) fn branch_delete(repo: &Path, branch: &str) -> Result<(), GitError> {
     let mut args = QUIET.to_vec();
     args.extend(["branch", "-D", "--", branch]);
     run(repo, &args).map(drop)
+}
+
+/// `git init` plus one commit of every file in `dir` (`.gitignore` respected, empty folders
+/// get an empty commit), authored by Forja, with no template, hooks, fsmonitor or signing.
+/// The caller checks the folder first (`forja_core::paths::init_target`). When a step after
+/// When a step fails, the `.git` folder it created is removed so the folder is as it was.
+pub(crate) fn init_repository(dir: &Path) -> Result<(), GitError> {
+    // Adding a big folder can take a while; it is still bounded.
+    // With `init` that is 270 s at most, under the client's 300 s for `InitRepository`.
+    const ADD_TIMEOUT: Duration = Duration::from_secs(120);
+    validate_path(dir)?;
+    if dir.join(".git").exists() {
+        return Err(GitError::Refused("the folder is already a Git repository"));
+    }
+    let envs: Vec<(&str, &OsStr)> = IDENTITY
+        .iter()
+        .map(|(key, value)| (*key, OsStr::new(value)))
+        .collect();
+    let call = |args: &[&str], timeout: Duration| {
+        let all: Vec<&OsStr> = QUIET.iter().chain(args).map(OsStr::new).collect();
+        exec(
+            OsStr::new("git"),
+            Some(dir),
+            &all,
+            timeout,
+            MAX_OUTPUT_BYTES,
+            &envs,
+        )
+    };
+    // An empty `--template` copies no sample or user-configured hooks into `.git`.
+    let result = call(&["init", "--quiet", "--template="], DEFAULT_TIMEOUT)
+        .and_then(|_| call(&["add", "--all"], ADD_TIMEOUT))
+        .and_then(|_| {
+            let message = "Initial commit (Forja)";
+            call(
+                &["commit", "--quiet", "--allow-empty", "-m", message],
+                ADD_TIMEOUT,
+            )
+        });
+    if let Err(error) = result {
+        remove_tree(&dir.join(".git"));
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Best-effort removal of a folder git just created (its object files are read-only).
+fn remove_tree(path: &Path) {
+    fn writable(path: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+            if meta.is_dir() {
+                for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                    writable(&entry.path());
+                }
+            }
+        }
+    }
+    writable(path);
+    let _ = fs::remove_dir_all(path);
 }
 
 /// The only branch Forja ever creates, keeps or discards for run `id`.
@@ -776,6 +841,58 @@ mod tests {
         ));
         assert_eq!(rev(&repo, "forja/run-1"), base);
         assert!(wt.join("sub").join("f.txt").is_file());
+    }
+
+    #[test]
+    fn init_repository_commits_existing_files_as_forja_without_hooks() {
+        let dir = temp_dir("init");
+        fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
+        fs::write(dir.join("debug.log"), "ignored").unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs").join("a.md"), "a").unwrap();
+
+        init_repository(&dir).unwrap();
+        assert!(is_repository(&dir).unwrap());
+        assert!(!dir.join(".git").join("hooks").exists(), "template copied");
+        let format = "--format=%an <%ae>|%cn <%ce>|%s";
+        assert_eq!(
+            run(&dir, &["log", "-1", format]).unwrap().trim(),
+            "Forja <forja@localhost>|Forja <forja@localhost>|Initial commit (Forja)"
+        );
+        let files = run(&dir, &["ls-files"]).unwrap();
+        assert_eq!(
+            files.lines().collect::<Vec<_>>(),
+            [".gitignore", "docs/a.md", "index.html"]
+        );
+        // Nothing in the folder was touched besides the new `.git`.
+        assert_eq!(
+            fs::read_to_string(dir.join("debug.log")).unwrap(),
+            "ignored"
+        );
+        // A second call is refused, not repeated.
+        assert!(matches!(init_repository(&dir), Err(GitError::Refused(_))));
+    }
+
+    #[test]
+    fn init_repository_of_an_empty_folder_has_a_head() {
+        let dir = temp_dir("init-empty");
+        init_repository(&dir).unwrap();
+        assert_eq!(head_commit(&dir).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn failed_init_leaves_the_folder_as_it_was() {
+        let dir = temp_dir("init-fail");
+        fs::write(dir.join("keep.txt"), "k").unwrap();
+        // A nested repository without a commit makes `git add` fail.
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        run(&dir.join("sub"), &["init", "-q"]).unwrap();
+        fs::write(dir.join("sub").join("f.txt"), "x").unwrap();
+        assert!(init_repository(&dir).is_err());
+        assert!(!dir.join(".git").exists(), "the half-made .git stayed");
+        assert_eq!(fs::read_to_string(dir.join("keep.txt")).unwrap(), "k");
+        assert!(dir.join("sub").join(".git").is_dir());
     }
 
     #[test]

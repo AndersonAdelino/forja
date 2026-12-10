@@ -12,7 +12,8 @@ pub use client::IpcClient;
 pub use server::{IncomingConnection, IpcConnection, IpcServer};
 pub use types::{
     Command, DaemonMetrics, ErrorCode, ErrorInfo, PROTOCOL_VERSION, PendingPermission,
-    PermissionOption, Request, Response, ResponseBody, ResponsePayload,
+    PermissionOption, Request, Response, ResponseBody, ResponsePayload, SetupReason, SetupStatus,
+    ToolCheck,
 };
 
 /// Maximum serialized frame size, including handshake and error payloads.

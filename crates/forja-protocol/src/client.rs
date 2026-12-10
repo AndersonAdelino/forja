@@ -19,10 +19,15 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// the process tree's exit). On a loaded machine they exceed `IO_TIMEOUT`, and the caller saw a
 /// failure for something that then happened anyway.
 const SLOW_TIMEOUT: Duration = Duration::from_secs(30);
+/// `InitRepository` adds and commits a whole folder; the daemon bounds it at 270 s.
+const INIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn response_timeout(command: &Command) -> Duration {
     match command {
-        Command::StartRun { .. }
+        Command::InitRepository { .. } => INIT_TIMEOUT,
+        // Two OpenCode probes of up to 20 s each, run side by side.
+        Command::GetSetupStatus { .. }
+        | Command::StartRun { .. }
         | Command::StartWorkItem { .. }
         | Command::CancelRun { .. }
         | Command::DiscardResult { .. }
@@ -126,9 +131,14 @@ mod tests {
             Command::CancelRun { id: 1 },
             Command::DiscardResult { id: 1 },
             Command::CleanResults { ids: vec![1] },
+            Command::GetSetupStatus { refresh: true },
         ] {
             assert_eq!(response_timeout(&command), SLOW_TIMEOUT, "{command:?}");
         }
         assert_eq!(response_timeout(&Command::Ping), IO_TIMEOUT);
+        let init = Command::InitRepository {
+            path: "C:\\x".to_owned(),
+        };
+        assert_eq!(response_timeout(&init), INIT_TIMEOUT);
     }
 }

@@ -151,7 +151,56 @@ pub enum Command {
         allow: bool,
         once: bool,
     },
+    /// What the first run needs: Git, OpenCode and an OpenCode login. Cached by the daemon for
+    /// a few seconds; `refresh` checks again now (after the user installed or logged in).
+    GetSetupStatus {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Turns a plain folder into a Git repository with one commit of its files, authored by
+    /// Forja, without hooks. Only on an explicit human action. Refused for drive roots, the user
+    /// profile and its parents, system folders, and folders already in a repository: the error
+    /// message starts with a stable code (see docs/SECURITY.md). Answers with
+    /// `RepositoryInitialized`; registering the project is a separate `AddProject`.
+    InitRepository {
+        path: String,
+    },
     Shutdown,
+}
+
+/// Plain-language state of one setup item; the UI translates it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupReason {
+    /// Found and working, or logged in.
+    Ready,
+    /// Not installed, or not where Forja looks (PATH, `FORJA_OPENCODE_PATH`).
+    NotInstalled,
+    /// Installed, but it failed, timed out or answered something unexpected.
+    NotWorking,
+    /// OpenCode works but no provider is configured: run `opencode auth login`.
+    NotLoggedIn,
+    /// The login cannot be checked because OpenCode is missing or not working.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCheck {
+    pub reason: SetupReason,
+    /// The program Forja would run, when found.
+    pub path: Option<String>,
+    /// For example "2.54.0.windows.1" or "1.19.6", when it answered.
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SetupStatus {
+    pub git: ToolCheck,
+    pub opencode: ToolCheck,
+    /// `Ready`, `NotLoggedIn` or `Unknown`; never read from the credential store.
+    pub opencode_login: SetupReason,
 }
 
 /// One tool call that waits for the human. Strings are capped and redacted by the daemon.
@@ -286,6 +335,11 @@ pub enum ResponseBody {
         permissions: Vec<PendingPermission>,
     },
     PermissionAnswered,
+    SetupStatus(SetupStatus),
+    RepositoryInitialized {
+        /// Canonical path of the new repository.
+        path: String,
+    },
     ShutdownAccepted,
 }
 
@@ -358,7 +412,9 @@ pub(crate) enum HandshakeResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientHello, Command, ErrorCode, Request, ResponseBody};
+    use super::{
+        ClientHello, Command, ErrorCode, Request, ResponseBody, SetupReason, SetupStatus, ToolCheck,
+    };
     use forja_core::Employee;
 
     #[test]
@@ -456,6 +512,40 @@ mod tests {
         let note = r#"{"add_memory_note":{"employee_id":1,"content":"x"}}"#;
         let command = serde_json::from_str::<Command>(note).unwrap();
         assert_eq!(serde_json::to_string(&command).unwrap(), note);
+    }
+
+    #[test]
+    fn setup_messages_are_additive_to_protocol_v1() {
+        let status = r#"{"get_setup_status":{}}"#;
+        assert_eq!(
+            serde_json::from_str::<Command>(status).unwrap(),
+            Command::GetSetupStatus { refresh: false }
+        );
+        let init = r#"{"init_repository":{"path":"C:\\work\\site"}}"#;
+        let command = serde_json::from_str::<Command>(init).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), init);
+        // No implicit target: the path is required, and unknown fields are refused.
+        assert!(serde_json::from_str::<Command>(r#"{"init_repository":{}}"#).is_err());
+        let extra = r#"{"init_repository":{"path":"C:\\x","force":true}}"#;
+        assert!(serde_json::from_str::<Command>(extra).is_err());
+
+        let body = ResponseBody::SetupStatus(SetupStatus {
+            git: ToolCheck {
+                reason: SetupReason::Ready,
+                path: Some("C:\\git.exe".to_owned()),
+                version: Some("2.54.0".to_owned()),
+            },
+            opencode: ToolCheck {
+                reason: SetupReason::NotInstalled,
+                path: None,
+                version: None,
+            },
+            opencode_login: SetupReason::Unknown,
+        });
+        let json = serde_json::to_string(&body).unwrap();
+        assert!(json.contains(r#""reason":"not_installed""#), "{json}");
+        assert!(json.contains(r#""opencode_login":"unknown""#), "{json}");
+        assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use crate::output::redact;
 use crate::permissions::Answer;
 use crate::supervisor::Supervisor;
-use crate::{instance, job, metrics};
+use crate::{instance, job, metrics, setup};
 
 const MAX_CLIENTS: usize = 8;
 
@@ -369,6 +369,34 @@ pub(crate) async fn serve(
                     | Command::DeleteMemoryNote { .. }
                     | Command::ListMemoryNotes { .. }) => {
                         let result = work_item_command(&store, &supervisor, command).await;
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::GetSetupStatus { refresh } => {
+                        let result = tokio::task::spawn_blocking(move || setup::status(refresh))
+                            .await
+                            .map(ResponseBody::SetupStatus)
+                            .map_err(io::Error::other);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::InitRepository { path } => {
+                        let result =
+                            tokio::task::spawn_blocking(move || setup::init_repository(&path))
+                                .await
+                                .map_err(io::Error::other)
+                                .and_then(|result| result)
+                                .map(|path| ResponseBody::RepositoryInitialized { path });
                         if connection
                             .respond(&run_response(request_id, result))
                             .await

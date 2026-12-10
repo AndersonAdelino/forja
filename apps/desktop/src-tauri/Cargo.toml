@@ -23,6 +23,9 @@ forja-core.workspace = true
 forja-protocol.workspace = true
 serde.workspace = true
 tauri = { version = "2.13.0", default-features = false, features = ["wry"] }
+# Native folder picker, used only from Rust (`pick_project_folder`); the webview gets no
+# dialog permission.
+tauri-plugin-dialog = "=2.9.0"
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
