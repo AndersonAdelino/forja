@@ -22,9 +22,6 @@ const SCENARIOS: { label: string; scenario: { name: string; [key: string]: unkno
 
 // Mirrors the daemon's limit (supervisor.rs MAX_PROMPT_BYTES); the daemon enforces it anyway.
 const MAX_PROMPT_BYTES = 64 * 1024;
-// Only recorded by the daemon for the opencode runtime; it has no effect on what runs.
-const AGENT_SCENARIO = { name: "silent", ms: 0 };
-
 const MODES: { value: PermissionMode; label: string; help: string }[] = [
   { value: "supervised", label: "Supervised (ask for every request)", help: "Every permission request waits for you." },
   { value: "auto_edits", label: "Auto edits (allow edits inside the worktree)", help: "Edits the agent says are inside the worktree are allowed; everything else asks." },
@@ -37,10 +34,8 @@ const NAMES: Record<string, string> = {
   stream: "Lines", hang: "Long running", tree: "Process tree", crash: "Crash", flood: "Large output", silent: "Silent", touch: "Write a file",
 };
 
-// The run record has no runtime field. Task runs carry a work item; this window's opencode form
-// is the only thing that records the zero-length silent scenario.
 const runName = (run: Run) =>
-  run.work_item_id !== null || (run.scenario.name === "silent" && run.scenario.ms === 0)
+  run.runtime === "opencode" || run.scenario === null
     ? "OpenCode"
     : (NAMES[run.scenario.name] ?? run.scenario.name);
 
@@ -250,7 +245,7 @@ export default function Runs({ onReachable }: { onReachable: (alive: boolean) =>
   const bytes = promptBytes(prompt);
   const promptProblem = !agent ? "" : prompt.trim() === "" ? "Write a prompt for the agent." : bytes > MAX_PROMPT_BYTES ? `The prompt is ${bytes} bytes; the limit is ${MAX_PROMPT_BYTES} bytes (64 KiB).` : "";
   const startRun = () => invoke<Run>("start_run", agent
-    ? { scenario: AGENT_SCENARIO, projectId, prompt, runtime: "opencode", permissionMode: mode }
+    ? { projectId, prompt, runtime: "opencode", permissionMode: mode }
     : { scenario: SCENARIOS[choice].scenario, projectId });
   const seconds = (item: PendingPermission) => Math.max(0, Math.ceil((item.expires_in_ms - Math.max(0, now - pending.at)) / 1000));
   const runProject = current?.project_id == null ? undefined : projects.find((project) => project.id === current.project_id);

@@ -17,7 +17,7 @@ use crate::{
 };
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 10;
+const SCHEMA_VERSION: u32 = 11;
 /// Pre-migration copies kept in `AppPaths::backups_dir()`; older ones are deleted.
 const MIGRATION_BACKUPS_KEPT: usize = 5;
 pub const MAX_REPLAY_EVENTS: usize = 100;
@@ -227,16 +227,17 @@ impl StoreHandle {
         .await
     }
 
-    /// Records a new `starting` run; fails with `AlreadyExists` while another run is active.
-    pub async fn start_run(&self, scenario: Scenario) -> io::Result<Run> {
-        self.with(move |connection| runs::start(connection, &scenario, None))
+    /// Records a new `starting` run: a fake run with its `scenario`, or an agent run (runtime
+    /// "opencode") with `None`. Fails with `AlreadyExists` while another run is active.
+    pub async fn start_run(&self, scenario: Option<Scenario>) -> io::Result<Run> {
+        self.with(move |connection| runs::start(connection, scenario.as_ref(), None))
             .await
     }
 
-    /// Like [`Self::start_run`] for a work item, which moves to `running` with it.
+    /// Starts an agent run for a work item, which moves to `running` with it.
     /// `AlreadyExists` when the item cannot start.
-    pub async fn start_work_item_run(&self, scenario: Scenario, item: u64) -> io::Result<Run> {
-        self.with(move |connection| runs::start(connection, &scenario, Some(item)))
+    pub async fn start_work_item_run(&self, item: u64) -> io::Result<Run> {
+        self.with(move |connection| runs::start(connection, None, Some(item)))
             .await
     }
 
@@ -639,6 +640,11 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
             .execute_batch(checks::SCHEMA)
             .map_err(sql_error)?;
     }
+    if current < 11 {
+        transaction
+            .execute_batch(runs::SCHEMA_V11)
+            .map_err(sql_error)?;
+    }
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(sql_error)?;
@@ -968,7 +974,8 @@ mod tests {
             .unwrap();
         assert_eq!(version, super::SCHEMA_VERSION);
         let kept = crate::runs::get(&connection, run_id).unwrap().unwrap();
-        assert_eq!(kept.scenario, crate::Scenario::Hang);
+        assert_eq!(kept.scenario, Some(crate::Scenario::Hang));
+        assert_eq!(kept.runtime, crate::Runtime::Fake);
         assert_eq!(kept.state, crate::RunState::Starting);
         assert_eq!(
             (kept.project_id, kept.branch, kept.worktree_path),
@@ -1217,7 +1224,8 @@ mod tests {
         connection
             .execute_batch(
                 "DROP INDEX events_by_run; DROP TABLE run_evidence;
-                 ALTER TABLE projects DROP COLUMN checks_json; PRAGMA user_version = 8;",
+                 ALTER TABLE projects DROP COLUMN checks_json; ALTER TABLE runs DROP COLUMN runtime;
+                 PRAGMA user_version = 8;",
             )
             .unwrap();
         apply_status(&mut connection, DaemonStatus::Running).unwrap();
@@ -1284,6 +1292,80 @@ mod tests {
                 .is_none()
         );
         assert!(!fresh_paths.backups_dir().exists());
+    }
+
+    /// A v10 data directory as v0.0.5 left it: a fake run, an opencode run from the run form
+    /// (placeholder `silent 0`) and a work item run (placeholder `hang`).
+    #[test]
+    fn a_v10_database_with_runs_is_backed_up_and_records_each_runtime() {
+        let directory = TestDirectory::new();
+        let paths = AppPaths::at(directory.path());
+        paths.ensure_root().unwrap();
+        let mut connection = Connection::open(paths.database_path()).unwrap();
+        configure(&connection).unwrap();
+        migrate(&mut connection).unwrap();
+        connection
+            .execute_batch(
+                r#"ALTER TABLE runs DROP COLUMN runtime; PRAGMA user_version = 10;
+                 INSERT INTO projects (name, path, created_at) VALUES ('p', 'C:\p', 1);
+                 INSERT INTO employees (project_id, name, role_id, role_version, created_at)
+                     VALUES (1, 'Ada', 'full-stack', 1, 1);
+                 INSERT INTO work_items (employee_id, title, description, state, created_at,
+                         updated_at)
+                     VALUES (1, 'task', '', 'review', 1, 1);
+                 INSERT INTO runs (state, scenario_json, created_at, updated_at, work_item_id)
+                     VALUES ('succeeded', '{"name":"stream","lines":3}', 1, 1, NULL),
+                            ('succeeded', '{"name":"silent","ms":0}', 2, 2, NULL),
+                            ('succeeded', '{"name":"hang"}', 3, 3, 1),
+                            ('failed', '{"name":"silent","ms":5}', 4, 4, NULL);"#,
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = Store::open(&paths).unwrap();
+        let copy = store.migration_backup().unwrap().to_path_buf();
+        drop(store);
+
+        assert!(
+            copy.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("forja-v10-")
+        );
+        assert_eq!(version_of(&copy), 10);
+        let backup_runs: i64 = Connection::open(&copy)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(backup_runs, 4);
+
+        let connection = Connection::open(paths.database_path()).unwrap();
+        assert_eq!(version_of(&paths.database_path()), super::SCHEMA_VERSION);
+        let mut runs = crate::runs::list(&connection, 10).unwrap();
+        runs.reverse();
+        let seen: Vec<_> = runs.iter().map(|run| (run.runtime, run.scenario)).collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    crate::Runtime::Fake,
+                    Some(crate::Scenario::Stream { lines: 3 })
+                ),
+                (crate::Runtime::OpenCode, None),
+                (crate::Runtime::OpenCode, None),
+                (
+                    crate::Runtime::Fake,
+                    Some(crate::Scenario::Silent { ms: 5 })
+                ),
+            ]
+        );
+        assert_eq!(runs[2].work_item_id, Some(1));
+        // SQLite itself refuses a runtime the core does not know.
+        assert!(
+            connection
+                .execute("UPDATE runs SET runtime = 'codex' WHERE id = 1", [])
+                .is_err()
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use forja_core::{
     AppPaths, CheckSpec, CheckStatus, DaemonStatus, DiffStatus, Event, Evidence, EvidenceState,
     INTERRUPTED_REASON, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run, RunResult,
-    RunState, Scenario, Store, WorkItem, WorkItemState,
+    RunState, Runtime, Scenario, Store, WorkItem, WorkItemState,
 };
 use forja_protocol::{
     AuthToken, Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request,
@@ -136,7 +136,7 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
         let refused = error_code(
             &mut client,
             IpcCommand::StartRun {
-                scenario: Scenario::Stream { lines: 1 },
+                scenario: Some(Scenario::Stream { lines: 1 }),
                 project_id: None,
                 prompt: None,
                 runtime: None,
@@ -145,6 +145,17 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
         )
         .await;
         assert_eq!(refused, ErrorCode::Conflict);
+        let no_scenario = IpcCommand::StartRun {
+            scenario: None,
+            project_id: None,
+            prompt: None,
+            runtime: None,
+            permission_mode: None,
+        };
+        assert_eq!(
+            error_code(&mut client, no_scenario).await,
+            ErrorCode::InvalidRequest
+        );
 
         let done = wait_for_state(&mut client, first.id, RunState::Succeeded).await;
         assert_eq!(done.exit_code, Some(0));
@@ -165,7 +176,7 @@ fn supervisor_runs_one_agent_at_a_time_and_records_the_outcome() {
             error_code(
                 &mut client,
                 IpcCommand::StartRun {
-                    scenario: Scenario::Flood { bytes: u64::MAX },
+                    scenario: Some(Scenario::Flood { bytes: u64::MAX }),
                     project_id: None,
                     prompt: None,
                     runtime: None,
@@ -245,7 +256,7 @@ fn a_run_with_a_project_works_in_an_isolated_worktree() {
 
         // An unknown project is refused before any run exists.
         let unknown = IpcCommand::StartRun {
-            scenario: Scenario::Touch,
+            scenario: Some(Scenario::Touch),
             project_id: Some(project.id + 99),
             prompt: None,
             runtime: None,
@@ -306,7 +317,7 @@ fn a_run_with_a_project_works_in_an_isolated_worktree() {
             head
         );
         let refused = IpcCommand::StartRun {
-            scenario: Scenario::Touch,
+            scenario: Some(Scenario::Touch),
             project_id: Some(project.id),
             prompt: None,
             runtime: None,
@@ -653,7 +664,7 @@ async fn heartbeat_benchmark() {
                     .request(Request::new(
                         "race",
                         IpcCommand::StartRun {
-                            scenario: Scenario::Hang,
+                            scenario: Some(Scenario::Hang),
                             project_id: None,
                             prompt: None,
                             runtime: None,
@@ -766,7 +777,7 @@ async fn workshop_benchmark() {
         let started = Instant::now();
         let ResponseBody::Run(run) = client
             .call(IpcCommand::StartRun {
-                scenario: Scenario::Hang,
+                scenario: Some(Scenario::Hang),
                 project_id: Some(project.id),
                 prompt: None,
                 runtime: None,
@@ -1026,7 +1037,7 @@ async fn start(client: &mut IpcClient, scenario: Scenario) -> Run {
 
 async fn start_in(client: &mut IpcClient, scenario: Scenario, project_id: Option<u64>) -> Run {
     let command = IpcCommand::StartRun {
-        scenario,
+        scenario: Some(scenario),
         project_id,
         prompt: None,
         runtime: None,
@@ -1508,7 +1519,7 @@ fn the_opencode_runtime_runs_a_prompt_in_the_worktree_with_a_scripted_server() {
         let project_id = add_project(&mut client, repository.path()).await;
         let opencode =
             |project_id: Option<u64>, prompt: Option<&str>, runtime: &str| IpcCommand::StartRun {
-                scenario: Scenario::Hang,
+                scenario: None,
                 project_id,
                 prompt: prompt.map(str::to_owned),
                 runtime: Some(runtime.to_owned()),
@@ -1637,7 +1648,7 @@ fn messages_tool_calls_and_errors_are_journaled_in_order_without_secrets() {
 async fn start_in_opencode(client: &mut IpcClient, project_id: u64) -> Run {
     let started = client
         .call(IpcCommand::StartRun {
-            scenario: Scenario::Hang,
+            scenario: Some(Scenario::Hang), // what v0.0.5 clients sent
             project_id: Some(project_id),
             prompt: Some("go".to_owned()),
             runtime: Some("opencode".to_owned()),
@@ -1648,6 +1659,8 @@ async fn start_in_opencode(client: &mut IpcClient, project_id: u64) -> Run {
     let ResponseBody::Run(run) = started else {
         panic!("unexpected start response: {started:?}")
     };
+    // The placeholder is not recorded: the run says what it is.
+    assert_eq!((run.runtime, run.scenario), (Runtime::OpenCode, None));
     run
 }
 
@@ -2044,7 +2057,7 @@ impl AcpDaemon {
         let started = self
             .client
             .call(IpcCommand::StartRun {
-                scenario: Scenario::Hang,
+                scenario: None,
                 project_id: Some(self.project),
                 prompt: Some("do it".to_owned()),
                 runtime: Some("opencode".to_owned()),
@@ -2187,7 +2200,7 @@ impl AcpDaemon {
         let started = self
             .client
             .call(IpcCommand::StartRun {
-                scenario: Scenario::Hang,
+                scenario: None,
                 project_id: Some(self.project),
                 prompt: Some("do it".to_owned()),
                 runtime: Some("opencode".to_owned()),
@@ -2500,7 +2513,7 @@ async fn full_access_allows_everything_and_says_so_in_the_journal() {
 async fn bad_permission_modes_are_refused_before_any_run_exists() {
     let mut acp = AcpDaemon::new("perm-invalid", "permout", &[]).await;
     let start = |runtime: &str, project_id: Option<u64>, mode: &str| IpcCommand::StartRun {
-        scenario: Scenario::Hang,
+        scenario: (runtime == "fake").then_some(Scenario::Hang),
         project_id,
         prompt: (runtime == "opencode").then(|| "go".to_owned()),
         runtime: Some(runtime.to_owned()),
@@ -2574,7 +2587,7 @@ async fn intelligence_benchmark() {
     for _ in 0..20 {
         // Same project and worktree for both runtimes, so only the runtime differs.
         let command = IpcCommand::StartRun {
-            scenario: Scenario::Stream { lines: 1 },
+            scenario: Some(Scenario::Stream { lines: 1 }),
             project_id: Some(project),
             prompt: None,
             runtime: None,
@@ -2584,7 +2597,7 @@ async fn intelligence_benchmark() {
         fake.push(took);
         wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
         let command = IpcCommand::StartRun {
-            scenario: Scenario::Hang,
+            scenario: None,
             project_id: Some(project),
             prompt: Some("do it".to_owned()),
             runtime: Some("opencode".to_owned()),
@@ -2646,7 +2659,7 @@ async fn employee_benchmark() {
         let mut settle = Vec::new();
         for _ in 0..20 {
             let command = IpcCommand::StartRun {
-                scenario,
+                scenario: Some(scenario),
                 project_id: Some(project),
                 prompt: None,
                 runtime: None,
@@ -2701,7 +2714,10 @@ async fn start_item(client: &mut IpcClient, id: u64) -> Run {
         permission_mode: None,
     };
     match client.call(command).await.unwrap() {
-        ResponseBody::Run(run) => run,
+        ResponseBody::Run(run) => {
+            assert_eq!((run.runtime, run.scenario), (Runtime::OpenCode, None));
+            run
+        }
         other => panic!("unexpected start response: {other:?}"),
     }
 }

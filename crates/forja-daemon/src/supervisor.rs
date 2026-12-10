@@ -28,7 +28,7 @@ const MAX_PROMPT_BYTES: usize = 64 * 1024;
 
 /// What a run drives, validated before anything is created.
 enum Agent {
-    Fake,
+    Fake(Scenario),
     OpenCode {
         exe: PathBuf,
         prompt: String,
@@ -84,17 +84,17 @@ impl Supervisor {
 
     /// With a `project_id` the agent runs in a fresh git worktree of that project (branch
     /// `forja/run-<id>`), never in the user's working tree. Runtime "opencode" needs a project
-    /// and a prompt; "fake" (the default) takes no prompt. `permission_mode` (default
-    /// "supervised") only applies to "opencode".
+    /// and a prompt and ignores `scenario` (older clients send a placeholder); "fake" (the
+    /// default) needs a scenario and takes no prompt. `permission_mode` (default "supervised")
+    /// only applies to "opencode".
     pub(crate) async fn start(
         &self,
-        scenario: Scenario,
+        scenario: Option<Scenario>,
         project_id: Option<u64>,
         prompt: Option<String>,
         runtime: Option<String>,
         permission_mode: Option<String>,
     ) -> io::Result<Run> {
-        scenario.validate()?;
         let invalid =
             |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
         let mode = Mode::parse(permission_mode.as_deref())?;
@@ -102,7 +102,12 @@ impl Supervisor {
             ("fake", _) if permission_mode.is_some() => {
                 return Err(invalid("the fake runtime has no permissions"));
             }
-            ("fake", None) => Agent::Fake,
+            ("fake", None) => {
+                let scenario =
+                    scenario.ok_or_else(|| invalid("the fake runtime needs a scenario"))?;
+                scenario.validate()?;
+                Agent::Fake(scenario)
+            }
             ("fake", Some(_)) => return Err(invalid("the fake runtime takes no prompt")),
             ("opencode", prompt) => {
                 if project_id.is_none() {
@@ -128,7 +133,7 @@ impl Supervisor {
             Some(id) => Some(self.store.get_project(id).await?),
             None => None,
         };
-        self.begin(&mut slot, scenario, agent, project, None).await
+        self.begin(&mut slot, agent, project, None).await
     }
 
     /// Runs a work item: the prompt comes from the employee's role pack, memory notes and the
@@ -162,16 +167,13 @@ impl Supervisor {
             mode,
         };
         let project = self.store.get_project(item.project_id).await?;
-        // `scenario` is only recorded for opencode runs.
-        self.begin(&mut slot, Scenario::Hang, agent, Some(project), Some(id))
-            .await
+        self.begin(&mut slot, agent, Some(project), Some(id)).await
     }
 
     /// Records the run, creates its worktree and launches the agent.
     async fn begin(
         &self,
         slot: &mut Slot,
-        scenario: Scenario,
         agent: Agent,
         project: Option<Project>,
         work_item: Option<u64>,
@@ -179,9 +181,10 @@ impl Supervisor {
         if slot.closed {
             return Err(io::Error::other("daemon is stopping"));
         }
-        let run = match work_item {
-            Some(item) => self.store.start_work_item_run(scenario, item).await?,
-            None => self.store.start_run(scenario).await?,
+        let run = match (work_item, &agent) {
+            (Some(item), _) => self.store.start_work_item_run(item).await?,
+            (None, Agent::Fake(scenario)) => self.store.start_run(Some(*scenario)).await?,
+            (None, Agent::OpenCode { .. }) => self.store.start_run(None).await?,
         };
 
         let target = match &project {
@@ -197,10 +200,7 @@ impl Supervisor {
         };
         let cwd = target.as_ref().map(|target| target.path.clone());
 
-        match self
-            .launch(run.id, scenario, agent, cwd, target.clone())
-            .await
-        {
+        match self.launch(run.id, agent, cwd, target.clone()).await {
             Ok((running, active)) => {
                 slot.active = Some(active);
                 Ok(running)
@@ -416,13 +416,12 @@ impl Supervisor {
     async fn launch(
         &self,
         id: u64,
-        scenario: Scenario,
         agent: Agent,
         cwd: Option<PathBuf>,
         target: Option<Target>,
     ) -> io::Result<(Run, Active)> {
         let (session, events): (Arc<dyn Session>, Receiver<Event>) = match agent {
-            Agent::Fake => {
+            Agent::Fake(scenario) => {
                 let spec = StartSpec {
                     executable: self.agent.clone(),
                     args: scenario.args().into_iter().map(Into::into).collect(),

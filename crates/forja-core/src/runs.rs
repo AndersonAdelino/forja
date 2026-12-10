@@ -149,11 +149,49 @@ impl FromStr for RunState {
     }
 }
 
+/// What executed a run. Recorded with the run, never inferred from other fields.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Runtime {
+    /// The fake agent, driven by a [`Scenario`]. Default for records from before schema v11.
+    #[default]
+    Fake,
+    /// An OpenCode agent over ACP. Has no scenario.
+    #[serde(rename = "opencode")]
+    OpenCode,
+}
+
+impl Runtime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fake => "fake",
+            Self::OpenCode => "opencode",
+        }
+    }
+}
+
+impl FromStr for Runtime {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "fake" => Ok(Self::Fake),
+            "opencode" => Ok(Self::OpenCode),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown run runtime in SQLite",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
     pub id: u64,
     pub state: RunState,
-    pub scenario: Scenario,
+    /// The fake agent's scenario; `None` for agent runs (runtime "opencode").
+    #[serde(default)]
+    pub scenario: Option<Scenario>,
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
     pub reason: Option<String>,
@@ -177,6 +215,9 @@ pub struct Run {
     /// Work item this run was started for.
     #[serde(default)]
     pub work_item_id: Option<u64>,
+    /// Absent in records from before schema v11, which were all fake runs on the wire.
+    #[serde(default)]
+    pub runtime: Runtime,
 }
 
 /// Outcome of preserving a run's work.
@@ -218,20 +259,39 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE runs (
     );
     CREATE UNIQUE INDEX one_active_run ON runs((1)) WHERE state IN ('starting', 'running');";
 
-/// With a `work_item` the item moves to `running` in the same transaction.
+/// Schema v11: the runtime is recorded. Runs from before are backfilled from the only marks
+/// an agent run left: a work item, or the zero-length silent scenario the desktop sent as a
+/// placeholder. Their placeholder scenario becomes JSON `null`, as new agent runs store it.
+pub(crate) const SCHEMA_V11: &str = "ALTER TABLE runs ADD COLUMN runtime TEXT NOT NULL
+        DEFAULT 'fake' CHECK (runtime IN ('fake', 'opencode'));
+    UPDATE runs SET runtime = 'opencode', scenario_json = 'null'
+        WHERE work_item_id IS NOT NULL
+           OR (json_valid(scenario_json)
+               AND json_extract(scenario_json, '$.name') = 'silent'
+               AND json_extract(scenario_json, '$.ms') = 0);";
+
+/// A fake run has a `scenario`; `None` starts an agent run (runtime "opencode"). With a
+/// `work_item` the item moves to `running` in the same transaction.
 pub(crate) fn start(
     connection: &mut Connection,
-    scenario: &Scenario,
+    scenario: Option<&Scenario>,
     work_item: Option<u64>,
 ) -> io::Result<Run> {
-    scenario.validate()?;
+    let runtime = match scenario {
+        Some(scenario) => {
+            scenario.validate()?;
+            Runtime::Fake
+        }
+        None => Runtime::OpenCode,
+    };
     let now = to_sql(unix_timestamp())?;
-    let scenario_json = serde_json::to_string(scenario).map_err(io::Error::other)?;
+    // An agent run stores JSON `null`: the column predates agents and stays NOT NULL.
+    let scenario_json = serde_json::to_string(&scenario).map_err(io::Error::other)?;
     let transaction = connection.transaction().map_err(sql_error)?;
     match transaction.execute(
-        "INSERT INTO runs (state, scenario_json, created_at, updated_at)
-         VALUES ('starting', ?1, ?2, ?2)",
-        params![scenario_json, now],
+        "INSERT INTO runs (state, scenario_json, created_at, updated_at, runtime)
+         VALUES ('starting', ?1, ?2, ?2, ?3)",
+        params![scenario_json, now, runtime.as_str()],
     ) {
         Ok(_) => {}
         Err(rusqlite::Error::SqliteFailure(error, _))
@@ -553,7 +613,7 @@ pub(crate) fn is_cleanable(connection: &Connection, id: u64) -> io::Result<bool>
 
 const SELECT: &str = "SELECT id, state, scenario_json, pid, exit_code, reason, created_at,
     updated_at, project_id, branch, worktree_path, base_commit, result_json,
-    work_item_id FROM runs";
+    work_item_id, runtime FROM runs";
 
 fn read(connection: &Connection, id: u64) -> io::Result<Option<Run>> {
     connection
@@ -573,6 +633,7 @@ fn row_to_run(row: &Row<'_>) -> rusqlite::Result<Run> {
     let state: String = row.get(1)?;
     let scenario_json: String = row.get(2)?;
     let pid: Option<i64> = row.get(3)?;
+    let runtime: String = row.get(14)?;
     Ok(Run {
         id: sqlite_u64(row.get(0)?, 0)?,
         state: RunState::from_str(&state).map_err(|error| conversion(1, Box::new(error)))?,
@@ -602,6 +663,7 @@ fn row_to_run(row: &Row<'_>) -> rusqlite::Result<Run> {
             .get::<_, Option<i64>>(13)?
             .map(|value| sqlite_u64(value, 13))
             .transpose()?,
+        runtime: Runtime::from_str(&runtime).map_err(|error| conversion(14, Box::new(error)))?,
     })
 }
 
@@ -762,10 +824,12 @@ mod tests {
     #[test]
     fn a_second_active_run_is_refused_until_the_first_finishes() {
         let mut connection = database();
-        let first = start(&mut connection, &silent(), None).unwrap();
+        let first = start(&mut connection, Some(&silent()), None).unwrap();
         assert_eq!(first.state, RunState::Starting);
         assert_eq!(
-            start(&mut connection, &silent(), None).unwrap_err().kind(),
+            start(&mut connection, Some(&silent()), None)
+                .unwrap_err()
+                .kind(),
             ErrorKind::AlreadyExists
         );
 
@@ -776,7 +840,9 @@ mod tests {
         let running = transition(&mut connection, first.id, RunState::Running, update).unwrap();
         assert_eq!(running.pid, Some(42));
         assert_eq!(
-            start(&mut connection, &silent(), None).unwrap_err().kind(),
+            start(&mut connection, Some(&silent()), None)
+                .unwrap_err()
+                .kind(),
             ErrorKind::AlreadyExists
         );
 
@@ -787,7 +853,7 @@ mod tests {
         let done = transition(&mut connection, first.id, RunState::Succeeded, update).unwrap();
         assert_eq!((done.pid, done.exit_code), (Some(42), Some(0)));
         assert_eq!(
-            start(&mut connection, &silent(), None).unwrap().id,
+            start(&mut connection, Some(&silent()), None).unwrap().id,
             first.id + 1
         );
     }
@@ -795,7 +861,7 @@ mod tests {
     #[test]
     fn invalid_and_unknown_transitions_change_nothing() {
         let mut connection = database();
-        let run = start(&mut connection, &silent(), None).unwrap();
+        let run = start(&mut connection, Some(&silent()), None).unwrap();
         transition(
             &mut connection,
             run.id,
@@ -830,9 +896,31 @@ mod tests {
     }
 
     #[test]
+    fn each_run_records_its_runtime_and_agent_runs_have_no_scenario() {
+        let mut connection = database();
+        let fake = start(&mut connection, Some(&silent()), None).unwrap();
+        assert_eq!(
+            (fake.runtime, fake.scenario),
+            (Runtime::Fake, Some(silent()))
+        );
+        transition(
+            &mut connection,
+            fake.id,
+            RunState::Failed,
+            RunUpdate::default(),
+        )
+        .unwrap();
+        let agent = start(&mut connection, None, None).unwrap();
+        assert_eq!((agent.runtime, agent.scenario), (Runtime::OpenCode, None));
+        let json = serde_json::to_string(&agent).unwrap();
+        assert!(json.contains(r#""runtime":"opencode""#), "{json}");
+        assert_eq!(serde_json::from_str::<Run>(&json).unwrap(), agent);
+    }
+
+    #[test]
     fn every_transition_is_journaled_atomically() {
         let mut connection = database();
-        let run = start(&mut connection, &silent(), None).unwrap();
+        let run = start(&mut connection, Some(&silent()), None).unwrap();
         transition(
             &mut connection,
             run.id,
@@ -875,7 +963,7 @@ mod tests {
         let mut connection = database();
         assert!(recover(&mut connection).unwrap().is_none());
         for running in [false, true] {
-            let run = start(&mut connection, &silent(), None).unwrap();
+            let run = start(&mut connection, Some(&silent()), None).unwrap();
             if running {
                 let update = RunUpdate::default();
                 transition(&mut connection, run.id, RunState::Running, update).unwrap();
@@ -891,7 +979,7 @@ mod tests {
     fn list_is_newest_first_and_bounded() {
         let mut connection = database();
         for _ in 0..3 {
-            let run = start(&mut connection, &silent(), None).unwrap();
+            let run = start(&mut connection, Some(&silent()), None).unwrap();
             transition(
                 &mut connection,
                 run.id,

@@ -590,7 +590,7 @@ mod tests {
         let item = crate::work_items::create(&mut db, employee.id, "Task", "").unwrap();
 
         // A run without a work item, and one whose result is not kept, get no evidence.
-        let plain = runs::start(&mut db, &crate::Scenario::Hang, None).unwrap();
+        let plain = runs::start(&mut db, None, None).unwrap();
         runs::set_result(&db, plain.id, &kept()).unwrap();
         assert_eq!(begin(&mut db, plain.id).unwrap(), None);
         let end = |db: &mut Connection, id| {
@@ -598,7 +598,7 @@ mod tests {
             runs::transition(db, id, crate::RunState::Succeeded, Default::default()).unwrap();
         };
         end(&mut db, plain.id);
-        let run = runs::start(&mut db, &crate::Scenario::Hang, Some(item.id)).unwrap();
+        let run = runs::start(&mut db, None, Some(item.id)).unwrap();
         runs::set_worktree(&db, run.id, project.id, "forja/run-2", "w", "abc").unwrap();
         runs::set_result(&db, run.id, &RunResult::NoChanges).unwrap();
         assert_eq!(begin(&mut db, run.id).unwrap(), None);
@@ -622,7 +622,7 @@ mod tests {
             "checks are still running on this result"
         );
         let other = crate::work_items::create(&mut db, employee.id, "Other", "").unwrap();
-        let second = runs::start(&mut db, &crate::Scenario::Hang, Some(other.id)).unwrap();
+        let second = runs::start(&mut db, None, Some(other.id)).unwrap();
         runs::set_worktree(&db, second.id, project.id, "forja/run-3", "w", "abc").unwrap();
         runs::set_result(&db, second.id, &kept()).unwrap();
         begin(&mut db, second.id).unwrap().unwrap();

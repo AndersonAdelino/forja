@@ -9,7 +9,9 @@ export type RunState = "starting" | "running" | "succeeded" | "failed" | "cancel
 export type Run = {
   id: number;
   state: RunState;
-  scenario: { name: string; ms?: number };
+  runtime: "fake" | "opencode";
+  // Only fake runs have a scenario.
+  scenario: { name: string } | null;
   exit_code: number | null;
   reason: string | null;
   created_at: number;
