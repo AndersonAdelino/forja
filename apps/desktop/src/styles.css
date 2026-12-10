@@ -260,10 +260,7 @@ section > .actions, section > details { margin-top: 10px; }
   .smith[data-frame="1"] .smith-dip { transform: translateY(9px); }
   .smith[data-frame="0"] .smith-steam { opacity: 0.8; }
   .smith[data-frame="1"] .smith-steam { opacity: 0.4; transform: translateY(-14px); }
-
-  .smith-blink { transform-box: fill-box; transform-origin: center; }
-  .smith[data-blink="true"] .smith-blink { transform: scaleY(0.1); }
 }
 
-/* Nothing moves in a window nobody sees (set in main.tsx; the frame timer checks by itself). */
+/* Nothing moves in a window nobody sees (set in main.tsx; the frame timer reads it too). */
 :root[data-hidden="true"] * { animation-play-state: paused !important; }

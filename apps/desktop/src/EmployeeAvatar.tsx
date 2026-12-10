@@ -37,7 +37,7 @@ function Head({ x, y, look, face }: { x: number; y: number; look: Look; face: "o
       {face === "asleep" ? (
         <path d="M-12 3q4 3 8 0M2 3q4 3 8 0" stroke="#1b1512" strokeWidth="2" fill="none" strokeLinecap="round" />
       ) : (
-        <g className="smith-blink">
+        <g>
           <circle cx={eyes < 0 ? -6 : -4} cy={eyes} r="2.6" fill="#1b1512" />
           <circle cx={eyes < 0 ? 8 : 10} cy={eyes} r="2.6" fill="#1b1512" />
         </g>
@@ -158,9 +158,9 @@ const CROPS: Record<SmithState, string> = {
 };
 
 // One slow clock for every moving smith. It runs only while one is on screen.
-// Every swap repaints the window. Measured on a working Home: about 14% of one core at 280 ms,
-// 9% at 700 ms.
-const FRAME_MS = 800;
+// Every swap repaints the window, so the clock is slow: a working Home cost 13 to 15% of one
+// core at 280 ms and 10 to 11% at 800 ms.
+const FRAME_MS = 1200;
 const watchers = new Set<() => void>();
 let beat = 0;
 let timer: number | undefined;
@@ -168,7 +168,7 @@ let timer: number | undefined;
 function subscribe(watcher: () => void) {
   watchers.add(watcher);
   timer ??= window.setInterval(() => {
-    if (document.hidden) return;
+    if (document.documentElement.dataset.hidden === "true") return;
     beat += 1;
     watchers.forEach((each) => each());
   }, FRAME_MS);
@@ -203,7 +203,7 @@ export default function EmployeeAvatar({ id, name, state, size = "medium", decor
   const step = useBeat(state, size !== "small");
   const label = decorative ? { "aria-hidden": true } : { role: "img", "aria-label": t.avatar[state](name) };
   return (
-    <svg className={`smith smith--${size}`} data-state={state} data-frame={step === null ? undefined : step % 2} data-blink={step !== null && step % 10 === 9} viewBox={size === "large" ? "0 0 220 168" : CROPS[state]} focusable="false" {...label}>
+    <svg className={`smith smith--${size}`} data-state={state} data-frame={step === null ? undefined : step % 2} viewBox={size === "large" ? "0 0 220 168" : CROPS[state]} focusable="false" {...label}>
       {size === "large" && <path d="M14 158h192" stroke="#332c28" strokeWidth="2" strokeLinecap="round" />}
       <Pose look={lookOf(id)} />
     </svg>
