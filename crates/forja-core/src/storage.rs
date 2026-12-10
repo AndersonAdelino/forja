@@ -1,3 +1,4 @@
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -11,12 +12,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AppPaths, Employee, MemoryNote, Project, Run, RunResult, RunState, RunUpdate, Scenario,
-    WorkItem, employees, memory, projects, runs, work_items,
+    AppPaths, Compaction, Employee, MemoryNote, Project, Run, RunResult, RunState, RunUpdate,
+    Scenario, WorkItem, employees, memory, projects, runs, work_items,
 };
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 8;
+const SCHEMA_VERSION: u32 = 9;
+/// Pre-migration copies kept in `AppPaths::backups_dir()`; older ones are deleted.
+const MIGRATION_BACKUPS_KEPT: usize = 5;
 pub const MAX_REPLAY_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +70,7 @@ pub struct Event {
 pub struct Store {
     sender: Option<mpsc::Sender<Command>>,
     worker: Option<JoinHandle<()>>,
+    migration_backup: Option<PathBuf>,
 }
 
 impl Store {
@@ -75,6 +79,8 @@ impl Store {
         let database_path = paths.database_path();
         let mut connection = Connection::open(database_path).map_err(sql_error)?;
         configure(&connection)?;
+        // Never migrate without a copy: a failed backup leaves the database untouched.
+        let migration_backup = backup_before_migration(&connection, &paths.backups_dir())?;
         migrate(&mut connection)?;
 
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
@@ -85,7 +91,13 @@ impl Store {
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
+            migration_backup,
         })
+    }
+
+    /// The copy taken before this open migrated the schema, if it did.
+    pub fn migration_backup(&self) -> Option<&Path> {
+        self.migration_backup.as_deref()
     }
 
     pub fn handle(&self) -> StoreHandle {
@@ -405,21 +417,35 @@ impl StoreHandle {
             .await
     }
 
-    /// Returns the newest events, oldest first.
+    /// Returns the newest events, oldest first. Gaps left by compaction are fine.
     pub async fn recent(&self, limit: usize) -> io::Result<Vec<Event>> {
-        let newest = self.latest_seq().await?;
-        let span = u64::try_from(limit).unwrap_or(u64::MAX);
-        // ponytail: relies on a gapless journal; query DESC LIMIT once retention deletes rows.
-        self.replay(newest.saturating_sub(span), limit).await
+        if limit == 0 || limit > MAX_REPLAY_EVENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("replay limit must be between 1 and {MAX_REPLAY_EVENTS}"),
+            ));
+        }
+        self.with(move |connection| read_recent(connection, limit))
+            .await
     }
 
-    async fn latest_seq(&self) -> io::Result<u64> {
-        let (response, receive) = oneshot::channel();
-        self.sender
-            .send(Command::LatestSeq { response })
+    /// Journal retention, see `runs::compact`. Never touches an active run or a work item that
+    /// runs or waits for review.
+    pub async fn compact_journal(&self, cutoff: u64, max_bytes: u64) -> io::Result<Compaction> {
+        self.with(move |connection| runs::compact(connection, cutoff, max_bytes))
             .await
-            .map_err(|_| disconnected())?;
-        receive.await.map_err(|_| disconnected())?
+    }
+
+    /// Kept results of finished runs whose work item was accepted or rejected, or that had
+    /// none. Oldest first.
+    pub async fn cleanable_results(&self, limit: usize) -> io::Result<Vec<Run>> {
+        self.with(move |connection| runs::cleanable(connection, limit))
+            .await
+    }
+
+    pub async fn is_result_cleanable(&self, id: u64) -> io::Result<bool> {
+        self.with(move |connection| runs::is_cleanable(connection, id))
+            .await
     }
 
     /// Creates a consistent backup using SQLite's online backup API.
@@ -444,9 +470,6 @@ enum Command {
     },
     LatestStatus {
         response: oneshot::Sender<io::Result<Option<StatusRecord>>>,
-    },
-    LatestSeq {
-        response: oneshot::Sender<io::Result<u64>>,
     },
     Replay {
         after: u64,
@@ -475,13 +498,6 @@ fn run_worker(mut connection: Connection, mut receiver: mpsc::Receiver<Command>)
                 response,
             } => {
                 let _ = response.send(read_replay(&connection, after, limit));
-            }
-            Command::LatestSeq { response } => {
-                let latest =
-                    connection.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
-                        sqlite_u64(row.get(0)?, 0)
-                    });
-                let _ = response.send(latest.map_err(sql_error));
             }
             Command::Backup { path, response } => {
                 let _ = response.send(backup(&connection, &path));
@@ -571,6 +587,11 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
     if current < 8 {
         transaction
             .execute_batch(memory::SCHEMA)
+            .map_err(sql_error)?;
+    }
+    if current < 9 {
+        transaction
+            .execute_batch(&runs::events_index())
             .map_err(sql_error)?;
     }
     transaction
@@ -664,6 +685,21 @@ fn read_replay(connection: &Connection, after: u64, limit: usize) -> io::Result<
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
 }
 
+fn read_recent(connection: &Connection, limit: usize) -> io::Result<Vec<Event>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT seq, event_type, payload_json, created_at
+             FROM events ORDER BY seq DESC LIMIT ?1",
+        )
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map(params![limit as i64], row_to_event)
+        .map_err(sql_error)?;
+    let mut events = rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)?;
+    events.reverse();
+    Ok(events)
+}
+
 pub(crate) fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     Ok(Event {
         seq: sqlite_u64(row.get(0)?, 0)?,
@@ -684,6 +720,60 @@ fn backup(connection: &Connection, path: &Path) -> io::Result<()> {
     destination
         .pragma_update(None, "synchronous", "FULL")
         .map_err(sql_error)
+}
+
+/// Copies a database that is about to be migrated to `<dir>/forja-v<from>-<unix ms>.db` and
+/// keeps the newest [`MIGRATION_BACKUPS_KEPT`]. Nothing to do for a new or current database.
+fn backup_before_migration(connection: &Connection, dir: &Path) -> io::Result<Option<PathBuf>> {
+    let current: u32 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sql_error)?;
+    if current == 0 || current >= SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    let path = dir.join(format!("forja-v{current}-{millis}.db"));
+    // Written under another name first, so a half-written copy never counts as a backup.
+    let partial = path.with_extension("partial");
+    let copied = fs::create_dir_all(dir)
+        .and_then(|()| backup(connection, &partial))
+        .and_then(|()| fs::rename(&partial, &path));
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&partial);
+        return Err(io::Error::new(
+            error.kind(),
+            format!(
+                "could not back up the database before migrating it from schema {current}; \
+                 nothing was migrated: {error}"
+            ),
+        ));
+    }
+    prune_backups(dir, MIGRATION_BACKUPS_KEPT);
+    Ok(Some(path))
+}
+
+/// Best effort: deletes all but the newest `keep` files named like a migration backup.
+fn prune_backups(dir: &Path, keep: usize) {
+    let mut backups: Vec<(u128, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (version, millis) = name
+                .strip_prefix("forja-v")?
+                .strip_suffix(".db")?
+                .split_once('-')?;
+            version.parse::<u32>().ok()?;
+            Some((millis.parse().ok()?, entry.path()))
+        })
+        .collect();
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in backups.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 pub(crate) fn sqlite_u64(value: i64, column: usize) -> rusqlite::Result<u64> {
@@ -1042,6 +1132,7 @@ mod tests {
             );
             assert_eq!(tail[1].payload_json, r#"{"text":"b"}"#);
             assert!(handle.recent(0).await.is_err());
+            assert!(handle.recent(101).await.is_err());
             assert!(handle.replay(0, 0).await.is_err());
             assert!(handle.replay(0, 101).await.is_err());
 
@@ -1070,6 +1161,234 @@ mod tests {
             assert_eq!(reopened.handle().replay(0, 100).await.unwrap().len(), 5);
             reopened.shutdown().await.unwrap();
         });
+    }
+
+    /// A v8 data directory: today's schema without the v9 index, with one event.
+    fn make_v8(paths: &AppPaths) {
+        paths.ensure_root().unwrap();
+        let mut connection = Connection::open(paths.database_path()).unwrap();
+        configure(&connection).unwrap();
+        migrate(&mut connection).unwrap();
+        connection
+            .execute_batch("DROP INDEX events_by_run; PRAGMA user_version = 8;")
+            .unwrap();
+        apply_status(&mut connection, DaemonStatus::Running).unwrap();
+    }
+
+    fn version_of(path: &Path) -> u32 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_v8_database_is_backed_up_before_it_migrates_and_old_backups_are_pruned() {
+        let directory = TestDirectory::new();
+        let paths = AppPaths::at(directory.path());
+        make_v8(&paths);
+        let backups = paths.backups_dir();
+        fs::create_dir_all(&backups).unwrap();
+        for millis in 1..=6 {
+            fs::write(backups.join(format!("forja-v7-{millis}.db")), "old").unwrap();
+        }
+        fs::write(backups.join("notes.txt"), "not a backup").unwrap();
+
+        let store = Store::open(&paths).unwrap();
+        let copy = store.migration_backup().unwrap().to_path_buf();
+        drop(store);
+
+        assert_eq!(copy.parent(), Some(backups.as_path()));
+        let newest = copy.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(newest.starts_with("forja-v8-"), "{newest}");
+        assert_eq!(version_of(&copy), 8);
+        let backup = Connection::open(&copy).unwrap();
+        assert_eq!(
+            read_latest_status(&backup).unwrap().unwrap().status,
+            DaemonStatus::Running
+        );
+        drop(backup);
+        assert_eq!(version_of(&paths.database_path()), super::SCHEMA_VERSION);
+        let mut left: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "forja-v7-3.db",
+                "forja-v7-4.db",
+                "forja-v7-5.db",
+                "forja-v7-6.db",
+                newest.as_str(),
+                "notes.txt"
+            ]
+        );
+
+        // Current and new databases take no backup.
+        assert!(Store::open(&paths).unwrap().migration_backup().is_none());
+        let fresh_paths = AppPaths::at(directory.path().join("new"));
+        assert!(
+            Store::open(&fresh_paths)
+                .unwrap()
+                .migration_backup()
+                .is_none()
+        );
+        assert!(!fresh_paths.backups_dir().exists());
+    }
+
+    #[test]
+    fn a_failed_backup_blocks_the_migration() {
+        let directory = TestDirectory::new();
+        let paths = AppPaths::at(directory.path());
+        make_v8(&paths);
+        // A file where the backups folder should be: the copy cannot be written.
+        fs::write(paths.backups_dir(), "in the way").unwrap();
+
+        let error = Store::open(&paths).err().expect("open must fail");
+        assert!(
+            error.to_string().contains("nothing was migrated"),
+            "{error}"
+        );
+        assert_eq!(version_of(&paths.database_path()), 8);
+
+        fs::remove_file(paths.backups_dir()).unwrap();
+        assert!(Store::open(&paths).unwrap().migration_backup().is_some());
+        assert_eq!(version_of(&paths.database_path()), super::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn compaction_keeps_active_and_reviewed_runs_and_replay_stays_correct() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        configure(&connection).unwrap();
+        migrate(&mut connection).unwrap();
+        let now = super::unix_timestamp();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO projects (name, path, created_at) VALUES ('p', 'C:\\p', 1);
+                 INSERT INTO employees (project_id, name, role_id, role_version, created_at)
+                     VALUES (1, 'Ada', 'full-stack', 1, 1);
+                 INSERT INTO work_items (employee_id, title, description, state, created_at,
+                         updated_at)
+                     VALUES (1, 'in review', '', 'review', 1, 1),
+                            (1, 'accepted', '', 'accepted', 1, 1);
+                 INSERT INTO runs (state, scenario_json, created_at, updated_at, work_item_id)
+                     VALUES ('succeeded', '{{\"name\":\"hang\"}}', 1, 1, NULL),
+                            ('running', '{{\"name\":\"hang\"}}', 1, 1, NULL),
+                            ('failed', '{{\"name\":\"hang\"}}', 1, 1, 1),
+                            ('succeeded', '{{\"name\":\"hang\"}}', 1, 1, 2),
+                            ('cancelled', '{{\"name\":\"hang\"}}', 1, {now}, NULL);"
+            ))
+            .unwrap();
+        let add = |connection: &Connection, kind: &str, payload: String| {
+            connection
+                .execute(
+                    "INSERT INTO events (event_type, payload_json, created_at) VALUES (?1, ?2, 1)",
+                    rusqlite::params![kind, payload],
+                )
+                .unwrap();
+        };
+        for run in 1..=5 {
+            add(
+                &connection,
+                "run_state",
+                format!(r#"{{"run_id":{run},"state":"running"}}"#),
+            );
+            for n in 0..3 {
+                add(
+                    &connection,
+                    crate::OUTPUT_EVENT,
+                    format!(r#"{{"run_id":{run},"stream":"stdout","text":"line {n}"}}"#),
+                );
+            }
+            add(
+                &connection,
+                crate::TOOL_CALL_EVENT,
+                format!(r#"{{"run_id":{run},"title":"t","status":"completed","input":""}}"#),
+            );
+            add(
+                &connection,
+                crate::ERROR_EVENT,
+                format!(r#"{{"run_id":{run},"message":"m"}}"#),
+            );
+            add(
+                &connection,
+                "daemon_status",
+                r#"{"status":"running"}"#.to_owned(),
+            );
+        }
+        add(&connection, "odd", "not json".to_owned());
+        let kinds = |connection: &Connection, run: u64| {
+            crate::runs::output(connection, run, 0, 100)
+                .unwrap()
+                .into_iter()
+                .map(|event| event.event_type)
+                .collect::<Vec<_>>()
+        };
+        let full = kinds(&connection, 1);
+        assert_eq!(full.len(), 5);
+        let plan: String = connection
+            .query_row(
+                &format!(
+                    "EXPLAIN QUERY PLAN SELECT seq FROM events WHERE {} = 1 AND seq > 0",
+                    crate::runs::RUN_ID
+                ),
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("events_by_run"), "{plan}");
+        let compacted = [crate::ERROR_EVENT, crate::COMPACTED_EVENT];
+
+        // Age: only old, finished runs outside review (1 and 4).
+        let done = crate::runs::compact(&mut connection, 1000, u64::MAX).unwrap();
+        assert_eq!((done.runs, done.events), (2, 8));
+        for run in [1, 4] {
+            assert_eq!(kinds(&connection, run), compacted);
+        }
+        for run in [2, 3, 5] {
+            assert_eq!(kinds(&connection, run), full);
+        }
+        // Idempotent: nothing more to drop, no second marker.
+        let again = crate::runs::compact(&mut connection, 1000, u64::MAX).unwrap();
+        assert_eq!(again, crate::Compaction::default());
+
+        // Size budget: the recent finished run goes too; active and in-review runs never do.
+        let done = crate::runs::compact(&mut connection, 0, 0).unwrap();
+        assert_eq!(done.runs, 1);
+        assert_eq!(kinds(&connection, 5), compacted);
+        for run in [2, 3] {
+            assert_eq!(kinds(&connection, run), full);
+        }
+
+        // Replay by cursor walks the gaps without skipping or repeating anything.
+        let all: Vec<u64> = super::read_replay(&connection, 0, 1000)
+            .unwrap()
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        let mut paged = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = super::read_replay(&connection, cursor, 3).unwrap();
+            let Some(last) = page.last() else { break };
+            cursor = last.seq;
+            paged.extend(page.iter().map(|event| event.seq));
+        }
+        assert_eq!(paged, all);
+        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            all.len() < usize::try_from(*all.last().unwrap()).unwrap(),
+            "has gaps"
+        );
+        // `recent` returns the newest events even with gaps below them.
+        let recent: Vec<u64> = super::read_recent(&connection, 4)
+            .unwrap()
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(recent, all[all.len() - 4..]);
     }
 
     struct TestDirectory(PathBuf);

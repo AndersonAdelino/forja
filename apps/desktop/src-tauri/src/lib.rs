@@ -15,6 +15,7 @@ const OUTPUT_PAGE: u32 = 100;
 const PROJECT_LIST_LIMIT: u32 = 100;
 const EMPLOYEE_LIST_LIMIT: u32 = 100;
 const WORK_ITEM_LIST_LIMIT: u32 = 50;
+const CLEANABLE_LIST_LIMIT: u32 = 50;
 
 fn data_paths() -> Result<AppPaths, String> {
     AppPaths::discover().map_err(|error| {
@@ -340,6 +341,27 @@ async fn discard_result(state: State<'_, SharedDaemon>, id: u64) -> Result<Run, 
     expect_run(request(state, Command::DiscardResult { id }).await?)
 }
 
+/// Kept results of reviewed (accepted or rejected) or task-less runs, oldest first.
+#[tauri::command]
+async fn list_cleanable_results(state: State<'_, SharedDaemon>) -> Result<Vec<Run>, String> {
+    let command = Command::ListCleanableResults {
+        limit: CLEANABLE_LIST_LIMIT,
+    };
+    match request(state, command).await? {
+        ResponseBody::Runs { runs } => Ok(runs),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+/// Deletes the kept branches of these runs; the daemon refuses unreviewed results.
+#[tauri::command]
+async fn clean_results(state: State<'_, SharedDaemon>, ids: Vec<u64>) -> Result<Vec<Run>, String> {
+    match request(state, Command::CleanResults { ids }).await? {
+        ResponseBody::Runs { runs } => Ok(runs),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
 fn expect_run(body: ResponseBody) -> Result<Run, String> {
     match body {
         ResponseBody::Run(run) => Ok(run),
@@ -362,6 +384,8 @@ pub fn run() {
             cancel_run,
             get_run,
             discard_result,
+            list_cleanable_results,
+            clean_results,
             list_pending_permissions,
             answer_permission,
             add_project,

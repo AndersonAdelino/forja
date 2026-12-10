@@ -174,6 +174,11 @@ fn prompting(
         }
         // "--cwd" is argv[2] when the daemon starts this binary as if it were `opencode acp --cwd`.
         "echo" | "--cwd" => chunk(&format!("model={model};prompt={prompt};cwd={cwd}")),
+        // Leaves work behind, so the run keeps a result branch.
+        "write" => {
+            let written = std::fs::write(std::path::Path::new(cwd).join("hello.txt"), "hello");
+            chunk(&format!("wrote={}", written.is_ok()));
+        }
         "perm" | "permnone" => {
             let options = if mode == "perm" {
                 json!([

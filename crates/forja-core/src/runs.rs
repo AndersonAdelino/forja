@@ -26,6 +26,8 @@ pub const ERROR_EVENT: &str = "run_error";
 pub const PERMISSION_EVENT: &str = "run_permission";
 /// How many structured events were dropped after the per-run budget.
 pub const EVENTS_TRUNCATED_EVENT: &str = "run_events_truncated";
+/// Retention removed this run's output and tool calls; says how many events and bytes.
+pub const COMPACTED_EVENT: &str = "run_output_compacted";
 const MAX_STREAM_LINES: u64 = 100_000;
 const MAX_FLOOD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SILENT_MS: u64 = 60_000;
@@ -382,7 +384,16 @@ pub(crate) fn list(connection: &Connection, limit: usize) -> io::Result<Vec<Run>
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
 }
 
-// ponytail: scans the journal after the cursor; add a run_id column and index if it grows large.
+/// The run an event belongs to. Queries must use this exact expression to hit the index.
+/// `json_valid` first: one malformed payload must not fail every write to the journal.
+pub(crate) const RUN_ID: &str =
+    "(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.run_id') END)";
+
+/// Schema v9: run events by run, in sequence order.
+pub(crate) fn events_index() -> String {
+    format!("CREATE INDEX events_by_run ON events({RUN_ID}, seq);")
+}
+
 pub(crate) fn output(
     connection: &Connection,
     id: u64,
@@ -390,12 +401,11 @@ pub(crate) fn output(
     limit: usize,
 ) -> io::Result<Vec<Event>> {
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT seq, event_type, payload_json, created_at FROM events
-             WHERE seq > ?1 AND event_type IN (?2, ?3, ?6, ?7, ?8, ?9)
-                 AND json_extract(payload_json, '$.run_id') = ?4
-             ORDER BY seq LIMIT ?5",
-        )
+             WHERE {RUN_ID} = ?4 AND seq > ?1 AND event_type IN (?2, ?3, ?6, ?7, ?8, ?9, ?10)
+             ORDER BY seq LIMIT ?5"
+        ))
         .map_err(sql_error)?;
     let rows = statement
         .query_map(
@@ -408,12 +418,137 @@ pub(crate) fn output(
                 TOOL_CALL_EVENT,
                 ERROR_EVENT,
                 EVENTS_TRUNCATED_EVENT,
-                PERMISSION_EVENT
+                PERMISSION_EVENT,
+                COMPACTED_EVENT
             ],
             row_to_event,
         )
         .map_err(sql_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
+}
+
+/// What one compaction removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Compaction {
+    pub runs: u64,
+    pub events: u64,
+    pub bytes: u64,
+}
+
+/// Finished runs whose transcript may go: not active, and not part of a work item that is
+/// running or waiting for review. A deleted work item counts as none. Oldest first.
+const COMPACTABLE: &str = "SELECT id, updated_at FROM runs
+    WHERE state NOT IN ('starting', 'running')
+      AND (work_item_id IS NULL OR work_item_id NOT IN
+          (SELECT id FROM work_items WHERE state IN ('running', 'review')))
+    ORDER BY id";
+
+/// Deletes the output and tool-call events of compactable runs last updated before `cutoff`
+/// (unix seconds), and then of the oldest ones while the journal holds more than `max_bytes`
+/// of payload. Errors, permission decisions, state changes and the run records stay; each
+/// compacted run gets one [`COMPACTED_EVENT`] saying how much went. Sequence numbers are never
+/// reused (AUTOINCREMENT), so replay by cursor stays correct across the gaps.
+// ponytail: visits every finished run and sums the whole journal per call; fine at startup and
+// once per run end, revisit if the runs table reaches the hundreds of thousands.
+pub(crate) fn compact(
+    connection: &mut Connection,
+    cutoff: u64,
+    max_bytes: u64,
+) -> io::Result<Compaction> {
+    let now = to_sql(unix_timestamp())?;
+    let clamp = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    let (cutoff, max_bytes) = (clamp(cutoff), clamp(max_bytes));
+    let transaction = connection.transaction().map_err(sql_error)?;
+    let candidates = {
+        let mut statement = transaction.prepare(COMPACTABLE).map_err(sql_error)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(sql_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)?
+    };
+    let mut total: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(SUM(length(payload_json)), 0) FROM events",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let kinds = format!(
+        "event_type IN ('{OUTPUT_EVENT}', '{OUTPUT_TRUNCATED_EVENT}', '{TOOL_CALL_EVENT}')"
+    );
+    let mut done = Compaction::default();
+    for (id, updated_at) in candidates {
+        if updated_at >= cutoff && total <= max_bytes {
+            continue;
+        }
+        let (events, bytes): (i64, i64) = transaction
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(length(payload_json)), 0) FROM events
+                     WHERE {RUN_ID} = ?1 AND {kinds}"
+                ),
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql_error)?;
+        if events == 0 {
+            continue;
+        }
+        transaction
+            .execute(
+                &format!("DELETE FROM events WHERE {RUN_ID} = ?1 AND {kinds}"),
+                params![id],
+            )
+            .map_err(sql_error)?;
+        let note =
+            serde_json::json!({ "run_id": id, "dropped_events": events, "dropped_bytes": bytes });
+        transaction
+            .execute(
+                "INSERT INTO events (event_type, payload_json, created_at) VALUES (?1, ?2, ?3)",
+                params![COMPACTED_EVENT, note.to_string(), now],
+            )
+            .map_err(sql_error)?;
+        total -= bytes;
+        done.runs += 1;
+        done.events += events.unsigned_abs();
+        done.bytes += bytes.unsigned_abs();
+    }
+    transaction.commit().map_err(sql_error)?;
+    Ok(done)
+}
+
+/// Kept results the human may clean up: finished runs whose work item was accepted or
+/// rejected, or that never had one. A run whose work item was deleted is not included: nobody
+/// reviewed it. Oldest first.
+const CLEANABLE: &str = "state NOT IN ('starting', 'running')
+    AND json_extract(result_json, '$.status') = 'kept'
+    AND (work_item_id IS NULL OR work_item_id IN
+        (SELECT id FROM work_items WHERE state IN ('accepted', 'rejected')))";
+
+pub(crate) fn cleanable(connection: &Connection, limit: usize) -> io::Result<Vec<Run>> {
+    if limit == 0 || limit > MAX_LIST_RUNS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("run list limit must be between 1 and {MAX_LIST_RUNS}"),
+        ));
+    }
+    let mut statement = connection
+        .prepare(&format!("{SELECT} WHERE {CLEANABLE} ORDER BY id LIMIT ?1"))
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map(params![limit as i64], row_to_run)
+        .map_err(sql_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
+}
+
+pub(crate) fn is_cleanable(connection: &Connection, id: u64) -> io::Result<bool> {
+    connection
+        .query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM runs WHERE id = ?1 AND {CLEANABLE})"),
+            params![to_sql(id)?],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)
 }
 
 const SELECT: &str = "SELECT id, state, scenario_json, pid, exit_code, reason, created_at,
@@ -773,5 +908,55 @@ mod tests {
         assert_eq!(ids, [3, 2]);
         assert!(list(&connection, 0).is_err());
         assert!(list(&connection, MAX_LIST_RUNS + 1).is_err());
+    }
+
+    #[test]
+    fn only_reviewed_or_task_less_kept_results_are_cleanable() {
+        let connection = database();
+        connection
+            .execute_batch(
+                "INSERT INTO projects (name, path, created_at) VALUES ('p', 'C:\\p', 1);
+                 INSERT INTO employees (project_id, name, role_id, role_version, created_at)
+                     VALUES (1, 'Ada', 'full-stack', 1, 1);
+                 INSERT INTO work_items (employee_id, title, description, state, created_at,
+                         updated_at)
+                     VALUES (1, 'a', '', 'review', 1, 1), (1, 'b', '', 'accepted', 1, 1),
+                            (1, 'c', '', 'rejected', 1, 1), (1, 'd', '', 'running', 1, 1);",
+            )
+            .unwrap();
+        let kept = r#"{"status":"kept","files":[],"total_files":1}"#;
+        // (state, result, work item): no item, review, accepted, rejected, running item,
+        // deleted item, active run, nothing kept, discarded.
+        let runs = [
+            ("succeeded", Some(kept), None),
+            ("succeeded", Some(kept), Some(1)),
+            ("failed", Some(kept), Some(2)),
+            ("cancelled", Some(kept), Some(3)),
+            ("succeeded", Some(kept), Some(4)),
+            ("succeeded", Some(kept), Some(99)),
+            ("running", Some(kept), None),
+            ("succeeded", Some(r#"{"status":"no_changes"}"#), None),
+            ("succeeded", Some(r#"{"status":"discarded"}"#), None),
+            ("failed", None, None),
+        ];
+        for (state, result, item) in runs {
+            connection
+                .execute(
+                    "INSERT INTO runs (state, scenario_json, created_at, updated_at, result_json,
+                         work_item_id) VALUES (?1, '{\"name\":\"hang\"}', 1, 1, ?2, ?3)",
+                    params![state, result, item],
+                )
+                .unwrap();
+        }
+        let ids: Vec<u64> = cleanable(&connection, 50)
+            .unwrap()
+            .iter()
+            .map(|run| run.id)
+            .collect();
+        assert_eq!(ids, [1, 3, 4]);
+        for id in 1..=11 {
+            assert_eq!(is_cleanable(&connection, id).unwrap(), ids.contains(&id));
+        }
+        assert!(cleanable(&connection, 0).is_err());
     }
 }
