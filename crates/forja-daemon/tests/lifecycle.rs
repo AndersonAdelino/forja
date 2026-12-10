@@ -700,6 +700,42 @@ async fn heartbeat_benchmark() {
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }
 
+/// Daemon connection (FOR-46): a fresh daemon per round, from spawn until the first authenticated
+/// call is answered (1 ms polling), and that first connect + handshake + call on its own. Run idle:
+/// `cargo test --release -p forja-daemon --test lifecycle connection_benchmark -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn connection_benchmark() {
+    let (mut from_spawn, mut first_call) = (Vec::new(), Vec::new());
+    for round in 0..20 {
+        let directory = TestDirectory::new(&format!("bench-connect-{round}"));
+        let paths = AppPaths::at(directory.path());
+        let spawned = Instant::now();
+        let mut daemon = ChildGuard::spawn(directory.path());
+        loop {
+            let attempt = Instant::now();
+            if let Ok(mut client) = IpcClient::connect(&paths).await
+                && client.call(IpcCommand::Ping).await.is_ok()
+            {
+                first_call.push(attempt.elapsed());
+                from_spawn.push(spawned.elapsed());
+                break;
+            }
+            assert!(spawned.elapsed() < READY_WAIT, "daemon never answered");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            command(directory.path(), "stop")
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+    }
+    report("daemon spawn to first answered call", from_spawn);
+    report("first connect + handshake + call", first_call);
+}
+
 /// Workshop release measurements (FOR-26). Run on an idle machine:
 /// `cargo test --release -p forja-daemon --test lifecycle workshop_benchmark -- --ignored --nocapture`
 #[tokio::test]
