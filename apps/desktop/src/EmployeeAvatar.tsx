@@ -158,7 +158,9 @@ const CROPS: Record<SmithState, string> = {
 };
 
 // One slow clock for every moving smith. It runs only while one is on screen.
-const FRAME_MS = 280;
+// Every swap repaints the window. Measured on a working Home: about 14% of one core at 280 ms,
+// 9% at 700 ms.
+const FRAME_MS = 800;
 const watchers = new Set<() => void>();
 let beat = 0;
 let timer: number | undefined;
@@ -200,7 +202,7 @@ export default function EmployeeAvatar({ id, name, state, size = "medium", decor
   const step = useBeat(state);
   const label = decorative ? { "aria-hidden": true } : { role: "img", "aria-label": t.avatar[state](name) };
   return (
-    <svg className={`smith smith--${size}`} data-state={state} data-frame={step === null ? undefined : step % 4} data-blink={step !== null && step % 16 === 15} viewBox={size === "large" ? "0 0 220 168" : CROPS[state]} focusable="false" {...label}>
+    <svg className={`smith smith--${size}`} data-state={state} data-frame={step === null ? undefined : step % 2} data-blink={step !== null && step % 10 === 9} viewBox={size === "large" ? "0 0 220 168" : CROPS[state]} focusable="false" {...label}>
       {size === "large" && <path d="M14 158h192" stroke="#332c28" strokeWidth="2" strokeLinecap="round" />}
       <Pose look={lookOf(id)} />
     </svg>

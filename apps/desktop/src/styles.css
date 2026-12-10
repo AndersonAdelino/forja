@@ -232,7 +232,7 @@ section > .actions, section > details { margin-top: 10px; }
 
 /* Motion only where it means state. Without it, every pose and the stamp still read.
    A looping CSS animation repaints on every frame (measured: over half a core), so only finite
-   ones are used here. Working and testing smiths step through four still frames on a slow
+   ones are used here. Working and testing smiths swap between two still poses on a slow
    shared timer (EmployeeAvatar), which costs nothing between steps. */
 @media (prefers-reduced-motion: no-preference) {
   .stamp--slam { animation: slam 0.32s cubic-bezier(0.16, 1, 0.3, 1) both; }
@@ -246,25 +246,20 @@ section > .actions, section > details { margin-top: 10px; }
   .smith-wave { transform-origin: 60px 96px; animation: smith-wave 1.3s ease-in-out 3; }
   @keyframes smith-wave { 50% { transform: rotate(18deg); } }
 
-  /* Frame 0 is the blow: hammer down, sparks, bright ingot. */
+  /* Two poses: 0 is the blow (hammer down, sparks, bright ingot), 1 is the raised hammer. */
   .smith-hammer { transform-origin: 78px 96px; }
   .smith-lean { transform-origin: 68px 150px; }
   .smith-spark, .smith-steam { opacity: 0; }
   .smith[data-frame="0"] .smith-hammer { transform: rotate(14deg); }
-  .smith[data-frame="1"] .smith-hammer { transform: rotate(-16deg); }
-  .smith[data-frame="2"] .smith-hammer { transform: rotate(-46deg); }
-  .smith[data-frame="3"] .smith-hammer { transform: rotate(-10deg); }
+  .smith[data-frame="1"] .smith-hammer { transform: rotate(-46deg); }
   .smith[data-frame="0"] .smith-lean { transform: rotate(3deg); }
-  .smith[data-frame="2"] .smith-lean { transform: rotate(-3deg); }
+  .smith[data-frame="1"] .smith-lean { transform: rotate(-3deg); }
   .smith[data-state="working"][data-frame="0"] .smith-glow { fill: #ffd08a; }
-  .smith[data-frame="0"] .smith-spark { opacity: 1; transform: translate(calc(var(--x) * 0.5), calc(var(--y) * 0.5)); }
-  .smith[data-frame="1"] .smith-spark { opacity: 0.6; transform: translate(var(--x), var(--y)); }
+  .smith[data-frame="0"] .smith-spark { opacity: 1; transform: translate(calc(var(--x) * 0.7), calc(var(--y) * 0.7)); }
 
-  .smith[data-frame="1"] .smith-dip, .smith[data-frame="3"] .smith-dip { transform: translateY(5px); }
-  .smith[data-frame="2"] .smith-dip { transform: translateY(9px); }
-  .smith[data-frame="1"] .smith-steam { opacity: 0.8; }
-  .smith[data-frame="2"] .smith-steam { opacity: 0.55; transform: translateY(-9px); }
-  .smith[data-frame="3"] .smith-steam { opacity: 0.25; transform: translateY(-18px); }
+  .smith[data-frame="1"] .smith-dip { transform: translateY(9px); }
+  .smith[data-frame="0"] .smith-steam { opacity: 0.8; }
+  .smith[data-frame="1"] .smith-steam { opacity: 0.4; transform: translateY(-14px); }
 
   .smith-blink { transform-box: fill-box; transform-origin: center; }
   .smith[data-blink="true"] .smith-blink { transform: scaleY(0.1); }
