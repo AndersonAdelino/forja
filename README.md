@@ -8,35 +8,42 @@
 
 Forja is a local-first desktop app for software engineering. A small background daemon supervises agents on your machine, keeps their output and history, and stops them cleanly when asked. Its first customer is Forja itself.
 
-> **Early development (v0.0.5 First Employee).** You can hire a Full Stack employee for a project, give it memory notes and tasks, and review what it did on a local branch before accepting it. It is a first step, not a finished product: see the limits below.
+> **Early development (v0.0.6 Foundation).** You hire a Full Stack employee for a project, give it a task, answer its requests, and review what it did, with the checks Forja ran, before approving. It is a first step, not a finished product: read the limits below.
 
-![Run screen](docs/assets/run-screen.png)
+![A finished task waiting for review](docs/assets/home-review.png)
 
-## What works today (v0.0.5 First Employee)
+| Answer a request | Read the changes | Approve |
+|---|---|---|
+| ![Permission request](docs/assets/home-permission.png) | ![Checks and diff](docs/assets/review.png) | ![Approved task](docs/assets/approved.png) |
+
+## What works today
 
 | Capability | Detail |
 |---|---|
-| Employees | Per project, role Full Stack. Curated memory notes (50 notes, 2 KiB each, 24 KiB in total) written only by you and sent with every task |
-| Tasks and review | Create, start (`supervised` or `auto_edits`), watch live, then Accept or Reject with the evidence: run state, branch, changed files. Nothing is merged |
-| Kept results | Changes are committed to the local branch `forja/run-<id>`; you can discard it |
-| Real agent | OpenCode over ACP, model `opencode-go/deepseek-v4.1-flash` by default, in a fresh git worktree of a registered project. Needs `git` and a logged-in `opencode` on this machine |
-| Prompt and live output | A prompt (up to 64 KiB) per run; messages, tool calls and errors stream into the run screen |
-| Permissions | `supervised` (default: every request waits for you, Allow once or Deny, auto-denied after 120 s), `auto_edits`, `full_access` (explicit opt-in) |
-| Cancel | Graceful (`session/cancel`), then the whole process tree is ended after 3 s |
-| Supervised runs | One active run at a time; live output, hard cancel, crash recovery, test agent still available |
-| Isolation | One git worktree per run, removed when the run ends and its result is recorded |
-| Local and private | Authenticated named-pipe IPC with a per-user ACL; no network port. Forja never reads OpenCode's credentials |
+| First-run setup | Checks Git and OpenCode, can open OpenCode's login window, and can prepare a folder with Git after asking |
+| Projects and checks | Register a local project and up to 6 check commands (arguments only, no shell); Forja suggests some, you confirm |
+| Employees and memory | Role Full Stack, per project, with notes written only by you and sent with every task |
+| Tasks | Start `supervised` (default) or `auto_edits`, watch live, stop. One run at a time |
+| Permissions | Requests wait for you (Allow once or Deny) and are denied after 120 s |
+| Evidence | A secret scan and your checks run on a clean copy of the result, next to the changed files and the diff. Approve waits for them |
+| Review | Approve or ask for another version. The work stays on the local branch `forja/run-<id>`; nothing is merged or pushed |
+| Agent | OpenCode over ACP (tested with 1.19.6), model `opencode-go/deepseek-v4.1-flash` by default, in a fresh git worktree |
+| Languages | English and Brazilian Portuguese |
+| Local and private | Authenticated named pipe with a per-user ACL, no network port. Agent processes are refused on it. Forja never reads OpenCode's credentials |
+| Data safety | Backup before a database upgrade, log and journal retention, result branches deleted only when you ask |
 
-Honest limits (details in [docs/FIRST_EMPLOYEE_VALIDATION.md](docs/FIRST_EMPLOYEE_VALIDATION.md) and [docs/SECURITY.md](docs/SECURITY.md)):
+## Limits
 
-- A worktree is not a sandbox. OpenCode edits inside its worktree without asking, so permission requests are only a partial view of what it does.
-- An agent you allow to execute commands runs as your user and could accept its own task.
-- Going back to v0.0.4 needs another data folder (`FORJA_DATA_DIR`): the database was upgraded.
-- Changes are committed to the local branch `forja/run-<id>` (never pushed, never merged) and the worktree is removed. Files ignored by `.gitignore` are not kept.
-- ACP cannot rewind a session. Cancelling ends the run; it does not undo anything.
-- Forja does not log you in to OpenCode or manage its keys or quota.
+Details in [docs/FOUNDATION_VALIDATION.md](docs/FOUNDATION_VALIDATION.md) and [docs/SECURITY.md](docs/SECURITY.md).
 
-Earlier measurements (release build, see [Heartbeat validation](docs/HEARTBEAT_VALIDATION.md)): first event p95 136 ms on a quiet machine, cancel p95 12 ms, daemon under 3 MB with a run active.
+- **A worktree is not a sandbox.** The agent and your checks run as your user. OpenCode edits inside its worktree, and by default runs commands, without asking.
+- A deliberate agent can still get around the IPC check (WMI, Task Scheduler) until FOR-51. Do not give it untrusted prompts or repositories.
+- OpenCode 2 support was not tested logged in.
+- Cold start misses its 2 s budget, and a task waiting for review keeps part of a CPU core busy with its animation.
+- Accessibility is checked with axe-core only; no manual screen reader pass.
+- Going back to v0.0.5 means restoring the backup taken at upgrade ([steps](docs/FOUNDATION_VALIDATION.md#upgrade-from-v005-and-rollback)).
+- Files ignored by `.gitignore` are not kept. Cancelling does not undo anything.
+- Windows only. Forja does not manage your OpenCode keys or quota.
 
 ## Install
 
@@ -79,7 +86,8 @@ After a release build, `node scripts/smoke-runs.mjs` drives the real window once
 | v0.0.2 Heartbeat | Supervised runs, cancel, recovery, run screen (done) |
 | v0.0.3 Workshop | Projects, Git, one isolated worktree per run (done) |
 | v0.0.4 Intelligence | First real agent runtime (OpenCode over ACP), permissions (done) |
-| v0.0.5 First Employee | First role with permissions and basic memory (this release) |
+| v0.0.5 First Employee | First role with permissions and basic memory (done) |
+| v0.0.6 Foundation | Evidence gate, backups, new interface in two languages (this release) |
 | v0.1.0 Self-Build | Forja completes a real task on itself, with human approval |
 
 Details in [docs/ROADMAP.md](docs/ROADMAP.md).

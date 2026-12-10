@@ -1,8 +1,145 @@
-# Foundation v0.0.6 validation
+# Foundation v0.0.6 validation (FOR-50)
 
-FOR-50 completes this document. FOR-46 adds the performance section.
+Machine: Windows 11 Home build 26300, WebView2 158.0.4370.61, opencode 1.19.6, Rust 1.100.1. Single machine, **not idle** (other sessions were building). Observations, not guarantees.
 
-## Performance
+## What the version adds
+
+Agents are refused on the IPC, so a naive agent cannot approve its own work (FOR-42). Forja runs the project's checks and a secret scan on a clean copy of the result and shows the diff (FOR-43). Backup before migrations, log and journal retention, explicit cleanup (FOR-44). First-run setup (FOR-47), a new interface in English and Brazilian Portuguese (FOR-48, FOR-49), runtime recorded per run (FOR-46), OpenCode 2 support (FOR-52).
+
+## Suite
+
+`CARGO_TARGET_DIR=C:/forja/target` for every command; real sidecars built with `scripts/build-sidecar.ps1`.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 |
+| `cargo test --workspace` (debug) | exit 0: 59 + 86 + 1 + 39 + 7 + 18 = 210 passed, 9 ignored (benchmarks). One full run on the final code; flakiness over repeated runs was not measured |
+| `node scripts/smoke-runs.mjs --axe <axe-core 4.10.3> --screenshot-dir <dir>` (release, fake ACP server) | 12 steps passed, 0 axe violations, no console errors. Screenshots were looked at (taken on the build before the daemon fix below, which does not touch the UI; the smoke itself was repeated on the final build) |
+| `scripts/check-security.ps1` | cargo-deny: advisories, bans, licenses, sources ok (warnings: duplicate crates; `serde` 1.0.229, `serde_core` and `serde_derive` are yanked). `pnpm audit`: no known vulnerabilities. gitleaks: 139 commits and the working tree, no leaks |
+| `scripts/smoke-installer.ps1` on the final installer | 3 of 3 passed |
+| GitHub Actions CI (Windows) on `c997b1f` | success (run 48492485429) |
+
+Installer: `C:\forja-artifacts\Forja_0.0.6_x64-setup.exe`, 3,888,789 bytes, SHA-256 `7659a49185a08d5f4e1580b32827e51252c392e38034fbbbdad4ed7b8ddc37f7`, unsigned. Built with `pnpm --dir apps/desktop tauri build` from `cc80542`. Not reproducible bit for bit: the hash identifies that file only.
+
+### Found and fixed during validation
+
+- **Uninstall left `forjad.exe` behind** (installer smoke failed 4 of 5 times). `forjad stop` returned after 0.14 s while the process lived 7.9 s more, waiting for the first-run OpenCode probes. The daemon now exits without waiting for blocking work, except a repository being created. Regression test `a_slow_setup_check_does_not_keep_a_stopped_daemon_alive` fails without the fix. One other smoke attempt timed out waiting for the window title `Online`; it did not repeat and its cause is unknown.
+- **gitleaks failed** on two made-up keys that the fake ACP server prints to test redaction. `.gitleaks.toml` now allows exactly those two values in exactly that file. This changes the scanning policy: **the owner should confirm it**.
+- **CI was red on `foundation/v0.0.6`**: `the_environment_is_cleaned` read only the last 3 KiB of `set`, and the long PATH of the runner pushed the checked variables out. Test setup fixed, assertions unchanged; the product binaries are not affected.
+
+## Real end-to-end (real opencode, through the UI of the installed 0.0.6)
+
+Temp install, data and WebView folders; throwaway git project with `check.js` and an `opencode.json` holding `{"permission":{"edit":"ask"}}` (without it OpenCode 1.19.6 edits its folder without asking, ADR 0002). Model `opencode-go/deepseek-v4.1-flash`, mode supervised. One run. Steps: add project (typed path), configure the check `node check.js`, hire "Ada", create the task (`hello.txt` with the line `hello from forja`), start, **Allow once**, review, diff, approve.
+
+| Moment (seconds after "Start") | Value |
+|---|---|
+| Start answered | 1.4 |
+| First event | 35.7 |
+| Permission request on screen | 36.3 (allowed at 39.7 by the script) |
+| Task in review | 61.3 |
+| Checks finished, shown on Home | 63.9 |
+| Approve click to stamp | 0.12 |
+
+Evidence: "No password or key" and the project check passed; `hello.txt` listed as new; the diff showed `+hello from forja`. After approval `forja/run-1` held that file, HEAD and the checkout were untouched and only the main worktree remained. The agent also ran a shell command **without asking** (only `edit` was set to ask). Cost not measured. Forja never opened opencode's credential store.
+
+## Upgrade from v0.0.5 and rollback
+
+v0.0.5 installer from the GitHub release (SHA-256 `6252ad6b...0ec84`, matches the v0.0.5 record). Temp install and data folders. With v0.0.5: one project, one employee, one memory note, one accepted task with its run, one open task.
+
+- Upgrade over the running v0.0.5 daemon: exit 0, in place, uninstall entry 0.0.5 to 0.0.6, old daemon stopped by the installer.
+- First start of 0.0.6: schema 8 to 11, `backups/forja-v8-<ms>.db` (schema 8) created and logged in `forjad.log`; project, employee, note, both tasks and the run all present.
+- Rollback: uninstall 0.0.6 (data kept), install 0.0.5. It refuses the database: `database schema 11 is newer than supported schema 8`, and leaves it untouched.
+- Restore from the backup: verified, all the data above is back in 0.0.5.
+
+Steps to roll back (anything done after the upgrade is **not** in the backup):
+
+```powershell
+$app  = "$env:LOCALAPPDATA\Forja"             # install folder
+$data = "$env:LOCALAPPDATA\com.zenithon.forja"
+# 1. Close Forja, then stop the service and uninstall 0.0.6 (keep the data).
+& "$app\forjad.exe" stop
+# 2. Install Forja_0.0.5_x64-setup.exe. Do not open it yet.
+# 3. Put the new database aside (all three files) and restore the backup.
+New-Item -ItemType Directory "$data\after-0.0.6"
+Move-Item "$data\forja.db*" "$data\after-0.0.6"
+Copy-Item (Get-ChildItem "$data\backups\forja-v8-*.db" | Sort-Object Name | Select-Object -Last 1) "$data\forja.db"
+# 4. Open Forja.
+```
+
+The test used temp folders, not the default ones above. Result branches (`forja/run-<n>`) created by 0.0.6 stay in your projects; after a restore, run numbers start again from the backup, and a task whose number meets an existing branch fails to start with a generic error (seen in testing with a reset data folder). Start it again, or delete the old branch.
+
+## Idle CPU of the desktop tree on Home (release)
+
+`forja.exe` plus its 6 WebView2 processes (`forjad` and its children excluded), `TotalProcessorTime` over 60 s, window visible and on top (62 frames per second observed), fake agent. Two rounds.
+
+| Home with | CSS animations running | % of one core | % of the machine (8 logical) |
+|---|---|---|---|
+| (a) a project and an employee, no tasks | 0 | 3.2 / 4.7 | 0.39 / 0.59 |
+| (b) a task waiting for review | 6 | **55.7 / 68.0** | **6.96 / 8.50** |
+| (b) with "reduce motion" | 0 | 5.1 / 3.9 | 0.63 / 0.48 |
+
+**(b) is clearly above idle: 12 to 18 times.** The cause is the animated character; with reduced motion it returns to idle level. It lasts for as long as a task waits for you, on this machine more than half a core. System load was 41 to 100% during these rounds. Not fixed here. Next step: a separate issue (stop the animation after a few seconds, or animate more cheaply). In round 2 the task in review came from a failed start (see the rollback note); the screen state was the same.
+
+## Cold start and memory on the final build
+
+`scripts/benchmark-genesis.ps1 -Iterations 20`, load 37 to 80% before it, 51% after.
+
+| Metric | Result |
+|---|---|
+| Cold start p50 / p95 / max | 2501 / 3659 / 5448 ms (**budget 2 s p95 not met**; FOR-46 measured 1875 / 2292 / 3024 on a quieter machine, before the new interface; no side-by-side run) |
+| Desktop tree private bytes, 30 s after launch | 220.5 MiB, working set 368.4 MiB (budget 250 MiB private) |
+| Daemon private bytes, max | 1.49 MiB |
+
+The script reported 595.7 MiB for the desktop tree: 2 s after launch it counts the OpenCode processes that the daemon starts for the first-run check. Those are not the UI, but the machine does pay for them for a few seconds.
+
+## Limitations and known gaps
+
+- **Agents can still escape the IPC check** through WMI or Task Scheduler until FOR-51; an agent at your integrity level can also edit the database or drive the UI. A worktree is not a sandbox. See [SECURITY.md](SECURITY.md).
+- **OpenCode 2 was not tested logged in.**
+- **Native folder picker, "Connect account" and download buttons were not clicked** by any test.
+- **No manual screen reader pass**; axe-core only.
+- **Cold start budget not met.**
+- **A task waiting for review keeps the CPU busy** (table above).
+- While the first-run check is still running (about 7 s here), step 2 reads "Install the AI assistant (OpenCode)" even when it is installed and connected.
+- Uninstalling may still race with the daemon for a few milliseconds between `stop` returning and the process ending; not observed.
+- The first event of a real run took 36 s; it was 17 to 24 s in the v0.0.5 record. One sample, cause not investigated.
+- The installer is unsigned. Linux and macOS are untested.
+
+## Owner walk-through
+
+Preencha sozinho, sem ajuda. Use um projeto de teste, não um importante. Anote o tempo de cada passo e a nota **SEQ**: "Como foi este passo?" de 1 (muito difícil) a 7 (muito fácil).
+
+| Feito | Passo | O que fazer | Tempo | SEQ (1 a 7) | Onde travou |
+|---|---|---|---|---|---|
+| [ ] | 1. Adicionar projeto | **Projetos**, botão **Escolher pasta…** | | | |
+| [ ] | 2. Contratar | **Equipe**, digite um nome, **Contratar** | | | |
+| [ ] | 3. Criar a tarefa | **Tarefas**, **Nova tarefa**, título e o que deve ser feito, **Criar tarefa** | | | |
+| [ ] | 4. Começar | **Começar o trabalho** (deixe "Perguntar antes de cada ação") | | | |
+| [ ] | 5. Permissão | Se aparecer um pedido: ler e escolher **Permitir desta vez** ou **Negar** (pode não aparecer) | | | |
+| [ ] | 6. Revisar | **Revisar e decidir**, ver os testes e **Ver linha por linha** | | | |
+| [ ] | 7. Aprovar | **Aprovar com meu selo** | | | |
+
+### SUS (1 = discordo totalmente, 5 = concordo totalmente)
+
+| # | Frase | Nota |
+|---|---|---|
+| 1 | Eu gostaria de usar a Forja com frequência. | |
+| 2 | Achei a Forja complicada sem necessidade. | |
+| 3 | Achei a Forja fácil de usar. | |
+| 4 | Acho que precisaria de ajuda de um técnico para usar a Forja. | |
+| 5 | As funções da Forja funcionam bem juntas. | |
+| 6 | Achei que há muita coisa inconsistente na Forja. | |
+| 7 | Imagino que a maioria das pessoas aprenderia a usar a Forja rápido. | |
+| 8 | Achei a Forja muito atrapalhada de usar. | |
+| 9 | Me senti confiante usando a Forja. | |
+| 10 | Precisei aprender muita coisa antes de conseguir usar a Forja. | |
+
+Pontuação: nas ímpares, nota menos 1; nas pares, 5 menos a nota; some tudo e multiplique por 2,5.
+
+## Performance (FOR-46)
+
+Measured before the new interface. The final build is measured in the sections above.
 
 Measured 2026-12-10 (FOR-46) in **release** builds; no debug numbers are mixed in. Fake agents and a fake ACP server, no LLM: the figures are Forja's own overhead.
 

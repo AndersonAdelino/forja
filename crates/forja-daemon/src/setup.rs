@@ -27,6 +27,11 @@ static CACHE: Mutex<Option<(Instant, SetupStatus)>> = Mutex::new(None);
 /// One repository creation at a time: two clicks must not both pass the checks.
 static INIT: Mutex<()> = Mutex::new(());
 
+/// Waits for a repository being created right now.
+pub(crate) fn finish_init() {
+    drop(INIT.lock());
+}
+
 /// Blocking: call from `spawn_blocking`. Served from a short cache unless `refresh`.
 pub(crate) fn status(refresh: bool) -> SetupStatus {
     if !refresh {

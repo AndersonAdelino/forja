@@ -38,6 +38,11 @@ fn main() -> ExitCode {
         println!("{}", ipc_probe(number.unwrap_or(1)));
         return ExitCode::SUCCESS;
     }
+    // An OpenCode that is slow to answer the first-run check.
+    if scenario == "--version" && std::env::var("FAKE_ACP_MODE").as_deref() == Ok("slowversion") {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        return ExitCode::SUCCESS;
+    }
     // The UI smoke points the first-run check at this binary: an OpenCode with no account yet.
     if std::env::var("FAKE_ACP_MODE").as_deref() == Ok("demo") {
         match scenario.as_str() {

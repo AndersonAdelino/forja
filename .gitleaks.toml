@@ -6,3 +6,9 @@ useDefault = true
 [[allowlists]]
 description = "build output and installed packages"
 paths = ['''(^|/)target/''', '''(^|/)node_modules/''', '''(^|/)apps/desktop/dist/''']
+
+[[allowlists]]
+description = "two made-up keys the fake ACP server emits so tests can prove redaction"
+condition = "AND"
+paths = ['''(^|/)crates/forja-daemon/src/bin/fake_agent/acp\.rs$''']
+regexes = ['''^sk-(promptfail|oddstop)secret1234567890$''']

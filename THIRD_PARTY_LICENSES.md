@@ -5113,10 +5113,10 @@ Apache License
 ## Apache License 2.0
 
 Used by:
-- [forja-desktop 0.0.5](https://crates.io/crates/forja-desktop)
-- [forja-core 0.0.5](https://crates.io/crates/forja-core)
-- [forja-daemon 0.0.5](https://crates.io/crates/forja-daemon)
-- [forja-protocol 0.0.5](https://crates.io/crates/forja-protocol)
+- [forja-desktop 0.0.6](https://crates.io/crates/forja-desktop)
+- [forja-core 0.0.6](https://crates.io/crates/forja-core)
+- [forja-daemon 0.0.6](https://crates.io/crates/forja-daemon)
+- [forja-protocol 0.0.6](https://crates.io/crates/forja-protocol)
 - [anyhow 1.0.105](https://github.com/dtolnay/anyhow)
 - [dirs-sys 0.5.0](https://github.com/dirs-dev/dirs-sys-rs)
 - [dirs 7.0.0](https://codeberg.org/dirs/dirs-rs)
