@@ -30,6 +30,13 @@ async fn request(state: State<'_, SharedDaemon>, command: Command) -> Result<Res
     state.0.lock().await.request(&paths, command).await
 }
 
+/// For commands that can take seconds to minutes (setup checks, `InitRepository`): a
+/// connection of their own, so they never hold the shared one, and its lock, that every other
+/// command and the UI's polling wait for. The daemon serves connections concurrently.
+async fn request_alone(command: Command) -> Result<ResponseBody, String> {
+    daemon::request_once(&data_paths()?, command).await
+}
+
 #[tauri::command]
 async fn get_diagnostics(state: State<'_, SharedDaemon>) -> Result<DiagnosticsSnapshot, String> {
     let paths = data_paths()?;
@@ -124,11 +131,8 @@ async fn remove_project(state: State<'_, SharedDaemon>, id: u64) -> Result<Proje
 /// Git, OpenCode and the OpenCode login, each with a reason code. `refresh` skips the daemon's
 /// short cache (use it after the user installed something or logged in).
 #[tauri::command]
-async fn get_setup_status(
-    state: State<'_, SharedDaemon>,
-    refresh: bool,
-) -> Result<SetupStatus, String> {
-    match request(state, Command::GetSetupStatus { refresh }).await? {
+async fn get_setup_status(refresh: bool) -> Result<SetupStatus, String> {
+    match request_alone(Command::GetSetupStatus { refresh }).await? {
         ResponseBody::SetupStatus(status) => Ok(status),
         _ => Err(INVALID_RESPONSE.to_owned()),
     }
@@ -137,11 +141,11 @@ async fn get_setup_status(
 /// Opens the official OpenCode login (`opencode auth login`) in a new console window for the
 /// user to complete. The program is the one the daemon resolved; the arguments are fixed.
 #[tauri::command]
-async fn open_opencode_login(state: State<'_, SharedDaemon>) -> Result<(), String> {
+async fn open_opencode_login() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-    let status = match request(state, Command::GetSetupStatus { refresh: false }).await? {
+    let status = match request_alone(Command::GetSetupStatus { refresh: false }).await? {
         ResponseBody::SetupStatus(status) => status,
         _ => return Err(INVALID_RESPONSE.to_owned()),
     };
@@ -224,8 +228,8 @@ async fn pick_project_folder(window: tauri::WebviewWindow) -> Result<Option<Stri
 /// `already_repository`, `inside_repository`, `git_not_installed`, `git_timed_out`.
 /// Resolves to the canonical path; then call `add_project`.
 #[tauri::command]
-async fn init_repository(state: State<'_, SharedDaemon>, path: String) -> Result<String, String> {
-    match request(state, Command::InitRepository { path }).await? {
+async fn init_repository(path: String) -> Result<String, String> {
+    match request_alone(Command::InitRepository { path }).await? {
         ResponseBody::RepositoryInitialized { path } => Ok(path),
         _ => Err(INVALID_RESPONSE.to_owned()),
     }
