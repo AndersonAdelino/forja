@@ -1,4 +1,4 @@
-// Types and thin invoke wrappers for the evidence gate (FOR-43). No UI yet (FOR-48).
+// Types and thin invoke wrappers for the evidence gate (FOR-43).
 import { invoke } from "@tauri-apps/api/core";
 
 /**

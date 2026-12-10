@@ -236,6 +236,11 @@ fn prompting(
         // What the UI smoke drives: a message, a tool call that asks, then the outcome.
         "demo" => {
             chunk("starting work\n");
+            // Like opencode, it also edits inside its cwd without asking, so a result is kept.
+            let _ = std::fs::write(
+                std::path::Path::new(cwd).join("contact.html"),
+                "<h1>Hi</h1>\n",
+            );
             update(
                 json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"Write hello.txt","status":"pending","rawInput":{"path":"hello.txt"}}),
             );

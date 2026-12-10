@@ -38,6 +38,20 @@ fn main() -> ExitCode {
         println!("{}", ipc_probe(number.unwrap_or(1)));
         return ExitCode::SUCCESS;
     }
+    // The UI smoke points the first-run check at this binary: an OpenCode with no account yet.
+    if std::env::var("FAKE_ACP_MODE").as_deref() == Ok("demo") {
+        match scenario.as_str() {
+            "--version" => {
+                println!("1.19.6");
+                return ExitCode::SUCCESS;
+            }
+            "auth" => {
+                println!("0 credentials");
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+    }
     if scenario == "acp" {
         return acp::run(argument.as_deref());
     }
