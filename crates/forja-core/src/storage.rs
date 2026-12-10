@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AppPaths, Compaction, Employee, MemoryNote, Project, Run, RunResult, RunState, RunUpdate,
-    Scenario, WorkItem, employees, memory, projects, runs, work_items,
+    AppPaths, CheckSpec, Compaction, Employee, Evidence, MemoryNote, Project, Run, RunResult,
+    RunState, RunUpdate, Scenario, WorkItem, checks, employees, memory, projects, runs, work_items,
 };
 
 const QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: u32 = 9;
+const SCHEMA_VERSION: u32 = 10;
 /// Pre-migration copies kept in `AppPaths::backups_dir()`; older ones are deleted.
 const MIGRATION_BACKUPS_KEPT: usize = 5;
 pub const MAX_REPLAY_EVENTS: usize = 100;
@@ -448,6 +448,45 @@ impl StoreHandle {
             .await
     }
 
+    /// The project's checks, in order. `NotFound` for an unknown project.
+    pub async fn get_project_checks(&self, project_id: u64) -> io::Result<Vec<CheckSpec>> {
+        self.with(move |connection| checks::get_checks(connection, project_id))
+            .await
+    }
+
+    /// Replaces the project's checks; `InvalidInput` for a bad list.
+    pub async fn set_project_checks(
+        &self,
+        project_id: u64,
+        list: Vec<CheckSpec>,
+    ) -> io::Result<Vec<CheckSpec>> {
+        self.with(move |connection| checks::set_checks(connection, project_id, &list))
+            .await
+    }
+
+    /// Pending evidence for a work item run that kept a result; `None` for other runs.
+    pub async fn begin_evidence(&self, run_id: u64) -> io::Result<Option<Evidence>> {
+        self.with(move |connection| checks::begin(connection, run_id))
+            .await
+    }
+
+    /// `false` when the evidence no longer runs; nothing is written then.
+    pub async fn save_evidence(&self, evidence: Evidence) -> io::Result<bool> {
+        self.with(move |connection| checks::save(connection, &evidence))
+            .await
+    }
+
+    /// `NotFound` when the run has no evidence.
+    pub async fn get_evidence(&self, run_id: u64) -> io::Result<Evidence> {
+        self.with(move |connection| checks::get(connection, run_id))
+            .await
+    }
+
+    /// Marks evidence left running by a previous daemon interrupted. Call only at startup.
+    pub async fn recover_evidence(&self) -> io::Result<u64> {
+        self.with(checks::recover).await
+    }
+
     /// Creates a consistent backup using SQLite's online backup API.
     pub async fn backup_to(&self, path: impl Into<PathBuf>) -> io::Result<()> {
         let (response, receive) = oneshot::channel();
@@ -592,6 +631,12 @@ pub(crate) fn migrate(connection: &mut Connection) -> io::Result<()> {
     if current < 9 {
         transaction
             .execute_batch(&runs::events_index())
+            .map_err(sql_error)?;
+    }
+    if current < 10 {
+        // Additive: projects start with no checks.
+        transaction
+            .execute_batch(checks::SCHEMA)
             .map_err(sql_error)?;
     }
     transaction
@@ -1170,7 +1215,10 @@ mod tests {
         configure(&connection).unwrap();
         migrate(&mut connection).unwrap();
         connection
-            .execute_batch("DROP INDEX events_by_run; PRAGMA user_version = 8;")
+            .execute_batch(
+                "DROP INDEX events_by_run; DROP TABLE run_evidence;
+                 ALTER TABLE projects DROP COLUMN checks_json; PRAGMA user_version = 8;",
+            )
             .unwrap();
         apply_status(&mut connection, DaemonStatus::Running).unwrap();
     }

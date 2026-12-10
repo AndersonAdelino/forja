@@ -7,8 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forja_core::{
-    AppPaths, DaemonStatus, Event, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run,
-    RunResult, RunState, Scenario, Store, WorkItem, WorkItemState,
+    AppPaths, CheckSpec, CheckStatus, DaemonStatus, DiffStatus, Event, Evidence, EvidenceState,
+    INTERRUPTED_REASON, OUTPUT_EVENT, OUTPUT_TRUNCATED_EVENT, RECOVERED_REASON, Run, RunResult,
+    RunState, Scenario, Store, WorkItem, WorkItemState,
 };
 use forja_protocol::{
     AuthToken, Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request,
@@ -2835,6 +2836,8 @@ async fn an_agent_and_its_descendants_cannot_approve_their_own_work() {
         work_item(&mut acp.client, get.clone()).await.state,
         WorkItemState::Review
     );
+    // Nor could it set the checks its result is judged by (FOR-43).
+    assert!(get_checks(&mut acp.client, acp.project).await.is_empty());
 
     // The same probe from a job Forja did not create (like a terminal's or a CI runner's).
     let outside = Command::new(Path::new(binary()).with_file_name("fake-agent.exe"))
@@ -2849,6 +2852,8 @@ async fn an_agent_and_its_descendants_cannot_approve_their_own_work() {
         work_item(&mut acp.client, get).await.state,
         WorkItemState::Accepted
     );
+    // The probe's checks command is real: from outside an agent job it goes through.
+    assert_eq!(get_checks(&mut acp.client, acp.project).await.len(), 1);
     acp.stop().await;
 }
 
@@ -2943,4 +2948,301 @@ async fn only_reviewed_or_task_less_results_are_cleaned_up_and_only_on_request()
     assert!(cleanable(&mut acp.client).await.is_empty());
     assert_repository_clean(acp.repository.path(), &acp.head);
     acp.stop().await;
+}
+
+fn check(name: &str, program: &str, args: &[&str]) -> CheckSpec {
+    CheckSpec {
+        name: name.to_owned(),
+        program: program.to_owned(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+    }
+}
+
+fn fake_agent() -> String {
+    Path::new(binary())
+        .with_file_name("fake-agent.exe")
+        .to_string_lossy()
+        .into_owned()
+}
+
+async fn set_checks(client: &mut IpcClient, project_id: u64, checks: Vec<CheckSpec>) {
+    let command = IpcCommand::SetProjectChecks {
+        project_id,
+        checks: checks.clone(),
+    };
+    match client.call(command).await.unwrap() {
+        ResponseBody::ProjectChecks { checks: set, .. } => assert_eq!(set, checks),
+        other => panic!("unexpected checks response: {other:?}"),
+    }
+}
+
+async fn get_checks(client: &mut IpcClient, project_id: u64) -> Vec<CheckSpec> {
+    match client
+        .call(IpcCommand::GetProjectChecks { project_id })
+        .await
+        .unwrap()
+    {
+        ResponseBody::ProjectChecks { checks, .. } => checks,
+        other => panic!("unexpected checks response: {other:?}"),
+    }
+}
+
+async fn evidence(client: &mut IpcClient, run_id: u64) -> Evidence {
+    match client
+        .call(IpcCommand::GetEvidence { run_id })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Evidence(evidence) => evidence,
+        other => panic!("unexpected evidence response: {other:?}"),
+    }
+}
+
+async fn wait_for_evidence(
+    client: &mut IpcClient,
+    run_id: u64,
+    done: impl Fn(&Evidence) -> bool,
+) -> Evidence {
+    let deadline = Instant::now() + READY_WAIT;
+    loop {
+        // None until the run has ended.
+        let found = match client.call(IpcCommand::GetEvidence { run_id }).await {
+            Ok(ResponseBody::Evidence(evidence)) => Some(evidence),
+            Ok(other) => panic!("unexpected evidence response: {other:?}"),
+            Err(_) => None,
+        };
+        if let Some(evidence) = &found
+            && done(evidence)
+        {
+            return found.unwrap();
+        }
+        assert!(Instant::now() < deadline, "evidence stuck: {found:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn statuses(evidence: &Evidence) -> Vec<CheckStatus> {
+    evidence.checks.iter().map(|check| check.status).collect()
+}
+
+/// Only the main worktree: no check copy or run worktree is left registered.
+fn assert_single_worktree(repository: &Path) {
+    let listed = git(repository, &["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+}
+
+#[tokio::test]
+async fn the_evidence_gate_runs_the_checks_on_a_clean_copy_and_shows_the_diff() {
+    let mut acp = AcpDaemon::new("evidence", "write", &[("FORJA_CHECK_TIMEOUT_SECS", "3")]).await;
+    let project = acp.project;
+    let fake = fake_agent();
+
+    // The human sets the checks; bad lists are refused as a whole.
+    assert!(get_checks(&mut acp.client, project).await.is_empty());
+    let detect = IpcCommand::DetectProjectChecks {
+        project_id: project,
+    };
+    match acp.client.call(detect).await.unwrap() {
+        ResponseBody::SuggestedChecks { checks, .. } => assert!(checks.is_empty()),
+        other => panic!("unexpected detect response: {other:?}"),
+    }
+    for (project_id, checks, code) in [
+        (
+            project,
+            vec![check("Bad", "./x.cmd", &[])],
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            project,
+            vec![check("A", "cargo", &[]), check("a", "go", &[])],
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            project,
+            vec![check("A", "cargo", &[]); 7],
+            ErrorCode::InvalidRequest,
+        ),
+        (999, Vec::new(), ErrorCode::NotFound),
+    ] {
+        let command = IpcCommand::SetProjectChecks { project_id, checks };
+        assert_eq!(error_code(&mut acp.client, command).await, code);
+    }
+    let configured = vec![
+        check("Stream", &fake, &["stream", "3"]),
+        check("Where", &fake, &["touch"]),
+        check("Crash", &fake, &["crash", "4"]),
+        check("Missing", "forja-no-such-program", &[]),
+        check("Hang", &fake, &["hang"]),
+    ];
+    set_checks(&mut acp.client, project, configured.clone()).await;
+    assert_eq!(get_checks(&mut acp.client, project).await, configured);
+
+    let item = assign(&mut acp, "Write hello").await;
+    let run = start_item(&mut acp.client, item.id).await;
+    wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    let get_item = IpcCommand::GetWorkItem { id: item.id };
+    assert_eq!(
+        work_item(&mut acp.client, get_item.clone()).await.state,
+        WorkItemState::Review
+    );
+    let done = wait_for_evidence(&mut acp.client, run.id, |evidence| {
+        evidence.state != EvidenceState::Running
+    })
+    .await;
+    assert_eq!(done.state, EvidenceState::Finished, "{done:?}");
+    assert_eq!(done.error, None);
+    assert_eq!(
+        statuses(&done),
+        [
+            CheckStatus::Passed,
+            CheckStatus::Passed,
+            CheckStatus::Passed,
+            CheckStatus::Failed,
+            CheckStatus::CouldNotStart,
+            CheckStatus::TimedOut,
+        ]
+    );
+    let scan = &done.checks[0];
+    assert!(
+        scan.builtin && scan.output.contains("No credential-like text"),
+        "{scan:?}"
+    );
+    assert!(
+        done.checks[1].output.contains("line 3"),
+        "{:?}",
+        done.checks[1]
+    );
+    assert_eq!(done.checks[3].exit_code, Some(4));
+    assert!(done.checks[4].output.contains("not found on PATH"));
+    assert!(done.checks[5].duration_ms.unwrap() >= 3000);
+    // The checks ran in Forja's own fresh copy of the result, never the agent's worktree.
+    let checks_dir = AppPaths::at(acp.directory.path()).checks_dir();
+    let copy = checks_dir.join(format!("check-{}", run.id));
+    let printed = &done.checks[2].output;
+    assert!(
+        printed.contains(copy.to_string_lossy().as_ref()),
+        "{printed} vs {copy:?}"
+    );
+    assert!(!copy.exists(), "the copy is removed afterwards");
+    assert_single_worktree(acp.repository.path());
+    // Checks never decide: the item still waits for the human.
+    assert_eq!(
+        work_item(&mut acp.client, get_item).await.state,
+        WorkItemState::Review
+    );
+
+    let diff = match acp
+        .client
+        .call(IpcCommand::GetResultDiff { run_id: run.id })
+        .await
+        .unwrap()
+    {
+        ResponseBody::ResultDiff(diff) => diff,
+        other => panic!("unexpected diff response: {other:?}"),
+    };
+    assert_eq!(diff.base_commit, acp.head);
+    assert_eq!(diff.total_files, 1);
+    assert_eq!(diff.files[0].path, "hello.txt");
+    assert_eq!(diff.files[0].status, DiffStatus::Added);
+    assert_eq!(diff.files[0].additions, Some(1));
+    assert!(diff.patch.contains("+hello"), "{}", diff.patch);
+
+    for command in [
+        IpcCommand::GetEvidence { run_id: 999 },
+        IpcCommand::GetResultDiff { run_id: 999 },
+    ] {
+        assert_eq!(
+            error_code(&mut acp.client, command).await,
+            ErrorCode::NotFound
+        );
+    }
+    discard(&mut acp.client, run.id).await;
+    let gone = IpcCommand::GetResultDiff { run_id: run.id };
+    assert_eq!(
+        error_code(&mut acp.client, gone).await,
+        ErrorCode::InvalidRequest
+    );
+    // The evidence outlives the branch.
+    assert_eq!(evidence(&mut acp.client, run.id).await, done);
+    assert_repository_clean(acp.repository.path(), &acp.head);
+    acp.stop().await;
+}
+
+#[tokio::test]
+async fn checks_cut_short_by_a_restart_or_a_stop_are_recorded_interrupted() {
+    let mut acp = AcpDaemon::new("evidence-restart", "write", &[]).await;
+    let fake = fake_agent();
+    let project = acp.project;
+    set_checks(
+        &mut acp.client,
+        project,
+        vec![check("Forever", &fake, &["hang"])],
+    )
+    .await;
+    let item = assign(&mut acp, "Write hello").await;
+    let running = |evidence: &Evidence| evidence.checks[1].status == CheckStatus::Running;
+
+    // The daemon dies while the check runs: its job takes the check's tree with it.
+    let first = start_item(&mut acp.client, item.id).await;
+    wait_for_evidence(&mut acp.client, first.id, running).await;
+    // "running" is recorded just before the spawn; let the check really start.
+    thread::sleep(Duration::from_millis(500));
+    let AcpDaemon {
+        directory,
+        repository,
+        head,
+        daemon,
+        client,
+        ..
+    } = acp;
+    drop((client, daemon));
+    let checks_dir = AppPaths::at(directory.path()).checks_dir();
+    let copy = |id: u64| checks_dir.join(format!("check-{id}"));
+    assert!(copy(first.id).exists(), "a killed daemon cannot clean up");
+
+    let restart = |directory: &Path| {
+        let mut command = command(directory, "run");
+        command
+            .env("FORJA_OPENCODE_PATH", &fake)
+            .env("FORJA_FAKE_ACP_MODE", "write");
+        ChildGuard(Some(command.spawn().expect("daemon should start")))
+    };
+    let daemon = restart(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let interrupted = evidence(&mut client, first.id).await;
+    assert_eq!(interrupted.state, EvidenceState::Interrupted);
+    assert_eq!(interrupted.error.as_deref(), Some(INTERRUPTED_REASON));
+    assert_eq!(
+        statuses(&interrupted),
+        [CheckStatus::Passed, CheckStatus::Interrupted]
+    );
+    assert!(
+        !copy(first.id).exists(),
+        "the leftover copy is swept at startup"
+    );
+    assert_single_worktree(repository.path());
+
+    // A clean stop does not wait out the check: it ends it and records why.
+    let second = start_item(&mut client, item.id).await;
+    wait_for_evidence(&mut client, second.id, running).await;
+    drop(client);
+    let started = Instant::now();
+    stop_daemon(directory.path(), daemon);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!copy(second.id).exists());
+    let daemon = restart(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let stopped = evidence(&mut client, second.id).await;
+    assert_eq!(stopped.state, EvidenceState::Interrupted);
+    assert_eq!(
+        statuses(&stopped),
+        [CheckStatus::Passed, CheckStatus::Interrupted]
+    );
+    assert_single_worktree(repository.path());
+    assert_eq!(git(repository.path(), &["rev-parse", "HEAD"]), head);
+    assert!(get_checks(&mut client, project).await.len() == 1);
+    drop(client);
+    stop_daemon(directory.path(), daemon);
 }

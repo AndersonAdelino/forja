@@ -312,6 +312,11 @@ impl AppPaths {
         self.root().join("worktrees")
     }
 
+    /// Fresh, temporary checkouts of results that project checks run in (FOR-43).
+    pub fn checks_dir(&self) -> PathBuf {
+        self.root().join("checks")
+    }
+
     /// Database copies taken before a schema migration.
     pub fn backups_dir(&self) -> PathBuf {
         self.root().join("backups")

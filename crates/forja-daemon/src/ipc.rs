@@ -5,14 +5,14 @@ use std::time::Instant;
 use forja_core::{AppPaths, Event, RunResult, StoreHandle, VERSION};
 use forja_protocol::{
     AuthToken, Command, ErrorCode, ErrorInfo, IncomingConnection, IpcServer, MAX_FRAME_BYTES,
-    Response, ResponseBody,
+    Response, ResponseBody, ResponsePayload,
 };
 use tokio::sync::Semaphore;
 
 use crate::output::redact;
 use crate::permissions::Answer;
 use crate::supervisor::Supervisor;
-use crate::{instance, job, metrics, setup};
+use crate::{checks, instance, job, metrics, setup};
 
 const MAX_CLIENTS: usize = 8;
 
@@ -405,6 +405,19 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
+                    command @ (Command::GetProjectChecks { .. }
+                    | Command::SetProjectChecks { .. }
+                    | Command::DetectProjectChecks { .. }
+                    | Command::GetEvidence { .. }
+                    | Command::GetResultDiff { .. }) => {
+                        let response = match evidence_command(&store, command).await {
+                            Ok(body) => fit_diff(request_id, body),
+                            Err(error) => run_response(request_id, Err(error)),
+                        };
+                        if connection.respond(&response).await.is_err() {
+                            return;
+                        }
+                    }
                     Command::Shutdown => {
                         let response =
                             Response::success(request_id, ResponseBody::ShutdownAccepted);
@@ -490,6 +503,62 @@ async fn work_item_command(
     }
 }
 
+/// Checks are set only here, by the human: agents cannot open an IPC session at all.
+async fn evidence_command(store: &StoreHandle, command: Command) -> io::Result<ResponseBody> {
+    match command {
+        Command::GetProjectChecks { project_id } => store
+            .get_project_checks(project_id)
+            .await
+            .map(|checks| ResponseBody::ProjectChecks { project_id, checks }),
+        Command::SetProjectChecks { project_id, checks } => store
+            .set_project_checks(project_id, checks)
+            .await
+            .map(|checks| ResponseBody::ProjectChecks { project_id, checks }),
+        Command::DetectProjectChecks { project_id } => {
+            let repo = std::path::PathBuf::from(store.get_project(project_id).await?.path);
+            let checks = tokio::task::spawn_blocking(move || checks::detect(&repo))
+                .await
+                .map_err(io::Error::other)?;
+            Ok(ResponseBody::SuggestedChecks { project_id, checks })
+        }
+        Command::GetEvidence { run_id } => {
+            store.get_evidence(run_id).await.map(ResponseBody::Evidence)
+        }
+        Command::GetResultDiff { run_id } => checks::result_diff(store, run_id)
+            .await
+            .map(ResponseBody::ResultDiff),
+        _ => unreachable!("matched evidence commands only"),
+    }
+}
+
+/// A diff's patch is cut (on a character boundary) until the reply fits one IPC frame.
+fn fit_diff(request_id: String, mut body: ResponseBody) -> Response {
+    const BUDGET: usize = MAX_FRAME_BYTES - 1024;
+    loop {
+        let response = Response::success(request_id.clone(), body);
+        let size = serde_json::to_vec(&response).map_or(usize::MAX, |bytes| bytes.len());
+        let ResponsePayload::Ok {
+            body: ResponseBody::ResultDiff(mut diff),
+        } = response.payload
+        else {
+            return response;
+        };
+        if size <= BUDGET || diff.patch.is_empty() {
+            return Response::success(request_id, ResponseBody::ResultDiff(diff));
+        }
+        // Proportional: escaping makes JSON up to six times the raw size.
+        let len = diff.patch.len();
+        let mut end = (len as u128 * BUDGET as u128 / size as u128) as usize;
+        end = end.min(len - 1);
+        while !diff.patch.is_char_boundary(end) {
+            end -= 1;
+        }
+        diff.patch.truncate(end);
+        diff.patch_truncated = true;
+        body = ResponseBody::ResultDiff(diff);
+    }
+}
+
 /// File lists would not fit one frame; `GetRun` carries them.
 fn without_file_lists(mut runs: Vec<forja_core::Run>) -> ResponseBody {
     for run in &mut runs {
@@ -556,4 +625,44 @@ fn fit_in_frame(mut events: Vec<Event>, keep_newest: bool) -> Vec<Event> {
         events.truncate(keep);
     }
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use forja_core::ResultDiff;
+
+    use super::*;
+
+    #[test]
+    fn a_large_diff_is_cut_on_a_character_boundary_to_fit_one_frame() {
+        // Control characters take six bytes each in JSON; "é" takes two raw bytes.
+        let patch = "é\u{1}".repeat(200 * 1024);
+        let diff = ResultDiff {
+            run_id: 1,
+            base_commit: "a".repeat(40),
+            head_commit: "b".repeat(40),
+            files: Vec::new(),
+            total_files: 1,
+            additions: 1,
+            deletions: 0,
+            patch,
+            patch_truncated: false,
+        };
+        let response = fit_diff("r1".to_owned(), ResponseBody::ResultDiff(diff));
+        assert!(serde_json::to_vec(&response).unwrap().len() <= MAX_FRAME_BYTES - 1024);
+        let ResponsePayload::Ok {
+            body: ResponseBody::ResultDiff(diff),
+        } = response.payload
+        else {
+            panic!("expected a diff")
+        };
+        assert!(diff.patch_truncated && !diff.patch.is_empty());
+
+        // Other bodies pass through untouched.
+        let pong = ResponseBody::Pong {
+            daemon_version: "x".to_owned(),
+        };
+        let response = fit_diff("r2".to_owned(), pong.clone());
+        assert_eq!(response, Response::success("r2".to_owned(), pong));
+    }
 }

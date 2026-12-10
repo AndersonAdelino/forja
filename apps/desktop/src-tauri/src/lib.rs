@@ -2,7 +2,8 @@ mod daemon;
 
 use daemon::{DaemonManager, DiagnosticsSnapshot};
 use forja_core::{
-    AppPaths, Employee, Event, MemoryNote, Project, Run, Scenario, WorkItem, sanitize_log_message,
+    AppPaths, CheckSpec, Employee, Event, Evidence, MemoryNote, Project, ResultDiff, Run, Scenario,
+    WorkItem, sanitize_log_message,
 };
 use forja_protocol::{Command, PendingPermission, ResponseBody, SetupStatus};
 use tauri::State;
@@ -472,6 +473,66 @@ async fn clean_results(state: State<'_, SharedDaemon>, ids: Vec<u64>) -> Result<
     }
 }
 
+/// The checks Forja runs on every kept result of this project's tasks (FOR-43).
+#[tauri::command]
+async fn get_project_checks(
+    state: State<'_, SharedDaemon>,
+    project_id: u64,
+) -> Result<Vec<CheckSpec>, String> {
+    expect_checks(request(state, Command::GetProjectChecks { project_id }).await?)
+}
+
+/// Replaces the project's checks; only the human calls this. An empty list turns them off.
+#[tauri::command]
+async fn set_project_checks(
+    state: State<'_, SharedDaemon>,
+    project_id: u64,
+    checks: Vec<CheckSpec>,
+) -> Result<Vec<CheckSpec>, String> {
+    expect_checks(request(state, Command::SetProjectChecks { project_id, checks }).await?)
+}
+
+/// Suggestions from files in the repository. Nothing is stored or run until the human confirms
+/// them with `set_project_checks`.
+#[tauri::command]
+async fn detect_project_checks(
+    state: State<'_, SharedDaemon>,
+    project_id: u64,
+) -> Result<Vec<CheckSpec>, String> {
+    match request(state, Command::DetectProjectChecks { project_id }).await? {
+        ResponseBody::SuggestedChecks { checks, .. } => Ok(checks),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+fn expect_checks(body: ResponseBody) -> Result<Vec<CheckSpec>, String> {
+    match body {
+        ResponseBody::ProjectChecks { checks, .. } => Ok(checks),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+/// What Forja checked on a task run's kept result.
+#[tauri::command]
+async fn get_evidence(state: State<'_, SharedDaemon>, run_id: u64) -> Result<Evidence, String> {
+    match request(state, Command::GetEvidence { run_id }).await? {
+        ResponseBody::Evidence(evidence) => Ok(evidence),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+/// Per-file changes and a bounded unified diff of a kept result against its base commit.
+#[tauri::command]
+async fn get_result_diff(
+    state: State<'_, SharedDaemon>,
+    run_id: u64,
+) -> Result<ResultDiff, String> {
+    match request(state, Command::GetResultDiff { run_id }).await? {
+        ResponseBody::ResultDiff(diff) => Ok(diff),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
 fn expect_run(body: ResponseBody) -> Result<Run, String> {
     match body {
         ResponseBody::Run(run) => Ok(run),
@@ -520,7 +581,12 @@ pub fn run() {
             add_memory_note,
             edit_memory_note,
             delete_memory_note,
-            list_memory_notes
+            list_memory_notes,
+            get_project_checks,
+            set_project_checks,
+            detect_project_checks,
+            get_evidence,
+            get_result_diff
         ])
         .run(tauri::generate_context!())
         .expect("error while running Forja desktop");

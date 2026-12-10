@@ -31,7 +31,8 @@ fn response_timeout(command: &Command) -> Duration {
         | Command::StartWorkItem { .. }
         | Command::CancelRun { .. }
         | Command::DiscardResult { .. }
-        | Command::CleanResults { .. } => SLOW_TIMEOUT,
+        | Command::CleanResults { .. }
+        | Command::GetResultDiff { .. } => SLOW_TIMEOUT,
         _ => IO_TIMEOUT,
     }
 }

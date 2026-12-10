@@ -1,4 +1,6 @@
-use forja_core::{Employee, Event, MemoryNote, Project, Run, Scenario, WorkItem};
+use forja_core::{
+    CheckSpec, Employee, Event, Evidence, MemoryNote, Project, ResultDiff, Run, Scenario, WorkItem,
+};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -164,6 +166,32 @@ pub enum Command {
     /// `RepositoryInitialized`; registering the project is a separate `AddProject`.
     InitRepository {
         path: String,
+    },
+    /// The checks Forja runs on every kept result of the project's work items, in order. Set
+    /// only by the human; argv only, never a shell. Answers with `ProjectChecks`.
+    GetProjectChecks {
+        project_id: u64,
+    },
+    /// Replaces the project's checks (at most 6; see `forja_core::CheckSpec`). An empty list
+    /// turns them off. Answers with `ProjectChecks`.
+    SetProjectChecks {
+        project_id: u64,
+        checks: Vec<CheckSpec>,
+    },
+    /// Suggests checks from files in the repository (Cargo.toml, package.json, pyproject.toml,
+    /// go.mod). Nothing is stored or run: the human confirms with `SetProjectChecks`.
+    /// Answers with `SuggestedChecks`.
+    DetectProjectChecks {
+        project_id: u64,
+    },
+    /// What Forja checked on a work item run's kept result. Answers with `Evidence`.
+    GetEvidence {
+        run_id: u64,
+    },
+    /// Per-file changes and a bounded unified diff between the run's base commit and its kept
+    /// branch. Answers with `ResultDiff`.
+    GetResultDiff {
+        run_id: u64,
     },
     Shutdown,
 }
@@ -340,6 +368,16 @@ pub enum ResponseBody {
         /// Canonical path of the new repository.
         path: String,
     },
+    ProjectChecks {
+        project_id: u64,
+        checks: Vec<CheckSpec>,
+    },
+    SuggestedChecks {
+        project_id: u64,
+        checks: Vec<CheckSpec>,
+    },
+    Evidence(Evidence),
+    ResultDiff(ResultDiff),
     ShutdownAccepted,
 }
 
@@ -512,6 +550,59 @@ mod tests {
         let note = r#"{"add_memory_note":{"employee_id":1,"content":"x"}}"#;
         let command = serde_json::from_str::<Command>(note).unwrap();
         assert_eq!(serde_json::to_string(&command).unwrap(), note);
+    }
+
+    /// The largest evidence the daemon can store still fits one frame.
+    #[test]
+    fn the_largest_evidence_fits_one_frame() {
+        use forja_core::{
+            CheckResult, CheckStatus, Evidence, EvidenceState, MAX_CHECK_ARGS,
+            MAX_CHECK_ARGS_BYTES, MAX_CHECK_NAME_CHARS, MAX_CHECK_OUTPUT_BYTES,
+            MAX_CHECK_PROGRAM_BYTES, MAX_CHECKS,
+        };
+        // Worst case for JSON: every byte escaped. The daemon keeps only newlines and tabs
+        // among control characters in output, so two bytes per byte is the bound there.
+        let check = CheckResult {
+            name: "\"".repeat(MAX_CHECK_NAME_CHARS),
+            program: "\\".repeat(MAX_CHECK_PROGRAM_BYTES),
+            args: vec!["\\".repeat(MAX_CHECK_ARGS_BYTES / MAX_CHECK_ARGS); MAX_CHECK_ARGS],
+            builtin: false,
+            status: CheckStatus::CouldNotStart,
+            duration_ms: Some(u64::MAX),
+            exit_code: Some(i32::MIN),
+            output: "\n".repeat(MAX_CHECK_OUTPUT_BYTES),
+        };
+        let evidence = Evidence {
+            run_id: u64::MAX,
+            state: EvidenceState::Interrupted,
+            error: Some("\\".repeat(512)),
+            // The secret scan comes on top of the configured checks.
+            checks: vec![check; MAX_CHECKS + 1],
+            created_at: u64::MAX,
+            updated_at: u64::MAX,
+        };
+        let response = super::Response::success("x".repeat(64), ResponseBody::Evidence(evidence));
+        let size = serde_json::to_vec(&response).unwrap().len();
+        assert!(size < crate::MAX_FRAME_BYTES, "{size}");
+    }
+
+    #[test]
+    fn evidence_messages_are_additive_to_protocol_v1() {
+        let set = r#"{"set_project_checks":{"project_id":1,"checks":[{"name":"Tests","program":"cargo","args":["test"]}]}}"#;
+        let command = serde_json::from_str::<Command>(set).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), set);
+        // There is no shell field: unknown fields are refused.
+        let shell = r#"{"set_project_checks":{"project_id":1,"checks":[{"name":"T","program":"cmd","shell":"x"}]}}"#;
+        assert!(serde_json::from_str::<Command>(shell).is_err());
+        for json in [
+            r#"{"get_project_checks":{"project_id":1}}"#,
+            r#"{"detect_project_checks":{"project_id":1}}"#,
+            r#"{"get_evidence":{"run_id":2}}"#,
+            r#"{"get_result_diff":{"run_id":2}}"#,
+        ] {
+            let command = serde_json::from_str::<Command>(json).unwrap();
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        }
     }
 
     #[test]

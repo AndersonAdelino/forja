@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::acp::{AcpRuntime, Limits, model_from_env, resolve_opencode};
+use crate::checks::Checks;
 use crate::cleanup::{self, Target};
 use crate::git;
 use crate::logging::Logger;
@@ -42,6 +43,8 @@ pub(crate) struct Supervisor {
     agent: PathBuf,
     logger: Arc<Logger>,
     slot: Arc<Mutex<Slot>>,
+    /// Runs the evidence of kept work item results (FOR-43).
+    checks: Checks,
 }
 
 #[derive(Default)]
@@ -70,6 +73,7 @@ impl Supervisor {
         // replace this lookup in a later version.
         let agent = std::env::current_exe()?.with_file_name("fake-agent.exe");
         Ok(Self {
+            checks: Checks::new(store.clone(), paths.clone(), logger.clone()),
             store,
             paths,
             agent,
@@ -357,6 +361,8 @@ impl Supervisor {
         if let Some(active) = active {
             active.stop("daemon stopped").await;
         }
+        // After the run: its end may still have queued checks.
+        self.checks.shutdown().await;
     }
 
     /// Hard-terminates the whole tree of an active run and returns the recorded outcome.
@@ -466,6 +472,7 @@ impl Supervisor {
             target,
             self.logger.clone(),
             finished,
+            self.checks.clone(),
         ));
         let active = Active {
             id,
@@ -540,6 +547,7 @@ async fn monitor(
     cleanup: Option<Target>,
     logger: Arc<Logger>,
     finished: watch::Sender<()>,
+    checks: Checks,
 ) {
     let waited = tokio::task::spawn_blocking({
         let store = store.clone();
@@ -597,8 +605,20 @@ async fn monitor(
                 .map_or(note.clone(), |reason| format!("{reason}; {note}")),
         );
     }
+    // Recorded before the item reaches review, so review never shows a result without its
+    // pending evidence. Only work item runs that kept a result get one.
+    let evidence = match store.begin_evidence(id).await {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            logger.info(&format!("could not record the checks of run {id}: {error}"));
+            None
+        }
+    };
     // A run closed meanwhile rejects this transition on purpose.
     let _ = store.transition_run(id, state, update).await;
     drop(finished);
+    if let Some(evidence) = evidence {
+        checks.spawn(evidence);
+    }
     cleanup::compact_journal(&store, &logger).await;
 }
