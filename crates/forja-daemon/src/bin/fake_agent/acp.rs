@@ -22,8 +22,10 @@
 //! `session/cancel` included), waitcancel (says "working", answers `cancelled` to
 //! `session/cancel`), chatty (a message every 200 ms, forever), crashprompt (exit 9 mid
 //! prompt), garbage (floods non-JSON lines), longline (one 1.1 MiB line).
-//! When the mode is `--cwd` (the daemon starts this binary as `opencode acp --cwd`), the
-//! environment variable FAKE_ACP_MODE picks the mode (not FORJA_*: the daemon strips those).
+//! permdenyv2: like OpenCode 2, asks for an edit outside the cwd and ends the turn `cancelled`
+//! when it is not allowed.
+//! When there is no mode (the daemon starts this binary as `opencode acp`), the environment
+//! variable FAKE_ACP_MODE picks it, else echo (not FORJA_*: the daemon strips those).
 //! envnames: says the names (never the values) of its environment variables.
 use std::io::{self, BufRead, Write};
 use std::os::windows::process::CommandExt;
@@ -53,12 +55,9 @@ fn reply(id: &Value, result: Value) {
     send(&json!({"jsonrpc":"2.0","id":id,"result":result}));
 }
 
-pub fn run(mode: &str) -> ExitCode {
+pub fn run(mode: Option<&str>) -> ExitCode {
     let from_env = std::env::var("FAKE_ACP_MODE").ok();
-    let mode = match from_env.as_deref() {
-        Some(picked) if mode == "--cwd" => picked,
-        _ => mode,
-    };
+    let mode = mode.or(from_env.as_deref()).unwrap_or("echo");
     let mut model = String::new();
     let mut cwd = String::new();
     let mut input = io::stdin().lock();
@@ -173,8 +172,7 @@ fn prompting(
                 chunk(&format!("line {n}\n"));
             }
         }
-        // "--cwd" is argv[2] when the daemon starts this binary as if it were `opencode acp --cwd`.
-        "echo" | "--cwd" => chunk(&format!("model={model};prompt={prompt};cwd={cwd}")),
+        "echo" => chunk(&format!("model={model};prompt={prompt};cwd={cwd}")),
         // Names of its environment variables, sorted; never their values.
         "envnames" => {
             let mut names: Vec<String> = std::env::vars_os()
@@ -261,6 +259,13 @@ fn prompting(
             return "refusal";
         }
         "cancelled" => return "cancelled",
+        "permdenyv2" => {
+            let parent = cwd.rsplit_once('\\').map_or(cwd, |(parent, _)| parent);
+            let picked = ask(input, "edit", Some(&format!("{parent}\\outside.txt")));
+            if picked != "once" && picked != "always" {
+                return "cancelled";
+            }
+        }
         "oddstop" => return "rejected: api_key=sk-oddstopsecret1234567890",
         "hang" => {
             chunk("working");

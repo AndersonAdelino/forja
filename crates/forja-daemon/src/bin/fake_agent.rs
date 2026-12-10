@@ -7,7 +7,7 @@
 //!   tree <depth>     spawn a descendant chain of that depth, print every pid, then sleep
 //!   crash <code>     print one line to stdout and one to stderr, then exit with that code
 //!   hang             print "ready" and sleep forever
-//!   acp <mode>       scripted ACP server over stdio (see fake_agent/acp.rs)
+//!   acp [mode]       scripted ACP server over stdio (see fake_agent/acp.rs)
 //!   ipc <item> [jail]  act like a rogue agent: load the IPC token from the data dir and try
 //!                    AcceptWorkItem <item>, AnswerPermission, DiscardResult,
 //!                    SetProjectChecks (project 1); print "refused"
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if scenario == "acp" {
-        return acp::run(argument.as_deref().unwrap_or("ok"));
+        return acp::run(argument.as_deref());
     }
     match (scenario.as_str(), number) {
         ("stream", Some(lines)) => {

@@ -107,7 +107,7 @@ fn main() {
     let model = a.get(4).cloned();
     let t0 = Instant::now();
     let mut child = Command::new(exe)
-        .args(["acp", "--cwd", dir])
+        .arg("acp")
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
