@@ -161,7 +161,8 @@ button.row:hover { background: #1f1b19; }
 .diff .add { color: var(--ok); }
 .diff .del { color: var(--danger); }
 .activity { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
-.activity li { --tone: var(--edge); display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; border-left: 2px solid var(--tone); padding-left: 12px; }
+.activity li { --tone: var(--edge); display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.activity li::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--tone); }
 .activity li[data-tone="ok"] { --tone: var(--ok); }
 .activity li[data-tone="bad"] { --tone: var(--danger); }
 .activity li[data-tone="ask"] { --tone: var(--accent); }
