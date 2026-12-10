@@ -181,9 +181,9 @@ function subscribe(watcher: () => void) {
 }
 const never = () => () => {};
 
-/** The current step of a working or testing smith; 0 for the still poses and reduced motion. */
-function useBeat(state: SmithState) {
-  const moving = (state === "working" || state === "testing") && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+/** The current step of a moving smith; null for still poses and reduced motion. */
+function useBeat(state: SmithState, animate: boolean) {
+  const moving = animate && (state === "working" || state === "testing") && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   return useSyncExternalStore(moving ? subscribe : never, () => (moving ? beat : null));
 }
 
@@ -199,7 +199,8 @@ type Props = {
 export default function EmployeeAvatar({ id, name, state, size = "medium", decorative = false }: Props) {
   const { t } = useT();
   const Pose = POSES[state];
-  const step = useBeat(state);
+  // The small copies on the production line hold still: one moving smith says it, and each costs.
+  const step = useBeat(state, size !== "small");
   const label = decorative ? { "aria-hidden": true } : { role: "img", "aria-label": t.avatar[state](name) };
   return (
     <svg className={`smith smith--${size}`} data-state={state} data-frame={step === null ? undefined : step % 2} data-blink={step !== null && step % 10 === 9} viewBox={size === "large" ? "0 0 220 168" : CROPS[state]} focusable="false" {...label}>
