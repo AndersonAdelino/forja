@@ -1,6 +1,6 @@
 # ADR 0003: Agents cannot approve their own work (FOR-42)
 
-Date: 2026-12-09. Status: proposed; needs human decision (it changes security policy). Nothing here is implemented.
+Date: 2026-12-09. Status: accepted by the owner on 2026-12-09 as option (d) in two steps: (c) in v0.0.6 (FOR-42); (a1) low-integrity agents as a separate issue before v0.1.0, after testing whether a separate opencode login is simple enough for non-technical users. (c) narrows the risk and does not close it; this stays documented until (a1) ships.
 
 Probe: `docs/adr/0003-probe.ps1` (throwaway, Windows PowerShell 5.1 compiling a small C# exe into `%TEMP%`; it deletes its folder, scheduled task and AppContainer profile at the end). Run: `powershell -ExecutionPolicy Bypass -File docs\adr\0003-probe.ps1 [-Opencode <opencode.exe>]`.
 
