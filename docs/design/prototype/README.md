@@ -9,3 +9,4 @@ Approved by the owner on 2026-12-10. Source of truth for FOR-48: `ForgeHome.dc.h
 - Plain words for non-technical users; technical detail on demand.
 
 `Setup.dc.html` is the earlier light first-run screen: keep its structure and copy, restyled to this direction.
+- Employees are drawn as small smiths (`Characters.dc.html`, approved 2026-12-10): hammering while a task runs, quenching while checks run, holding the finished piece while waiting for the seal, dozing when idle. Each employee gets a stable hair and apron variation.
