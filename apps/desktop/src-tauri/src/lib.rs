@@ -199,7 +199,10 @@ fn open_download_page(tool: String) -> Result<(), String> {
 
 /// Native folder picker. `None` when the user closes it without choosing.
 #[tauri::command]
-async fn pick_project_folder(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+async fn pick_project_folder(
+    window: tauri::WebviewWindow,
+    title: String,
+) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
 
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -207,7 +210,7 @@ async fn pick_project_folder(window: tauri::WebviewWindow) -> Result<Option<Stri
         .dialog()
         .file()
         .set_parent(&window)
-        .set_title("Choose the project folder")
+        .set_title(title)
         .pick_folder(move |folder| {
             let _ = sender.send(folder);
         });

@@ -1,135 +1,165 @@
-import { useState } from "react";
+// Project folders, their automatic checks, and old result copies.
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import AddProject from "./AddProject";
+import { detectProjectChecks, getProjectChecks, setProjectChecks, type CheckSpec } from "./evidence";
+import { useT } from "./i18n";
+import { cleanResults, listCleanableResults } from "./results";
+import type { Project, Run } from "./types";
+import { Confirm, Header, Path, Problem, useAction } from "./ui";
+import type { ForjaApi } from "./useForja";
 
-export type Project = { id: number; name: string; path: string; created_at: number };
-
-// The daemon reports "Code: message"; show a sentence a person can act on.
-export function readable(failure: unknown): string {
-  const text = String(failure);
-  if (text.includes("employee has work items")) return "This employee still has tasks. Delete them first.";
-  if (text.includes("employee has memory notes")) return "This employee still has memory notes. Delete them first.";
-  if (text.includes("project has employees")) return "This project still has employees. Remove them in Team first.";
-  if (text.includes("employee with this name")) return "This project already has an employee with that name.";
-  if (text.includes("a run is already active")) return "A run is already active. Cancel it or wait for it to finish.";
-  if (text.includes("already has a running work item")) return "This employee is already working on a task.";
-  if (text.includes("running or already accepted")) return "This task is running or was already accepted.";
-  if (text.includes("running work item cannot be deleted")) return "This task is running. Cancel its run or wait before deleting it.";
-  if (text.includes("only a work item in review")) return "This task is no longer waiting for review.";
-  if (text.includes("contains a credential")) return "That note looks like it holds a password or key. Remove it and save again.";
-  if (text.includes("reserved section delimiter")) return "The text cannot contain <<<forja: (Forja uses it to separate parts of the prompt).";
-  if (text.includes("composed prompt exceeds")) return "The task and the memory notes together are too long (64 KiB). Shorten them.";
-  if (text.includes("could not create the worktree")) return "Forja could not create the isolated copy of the project. Is the repository healthy?";
-  if (text.includes("operation failed")) return "The daemon could not do that. Details are in forjad.log.";
-  if (text.includes("not a Git repository")) return "That folder is not a Git repository.";
-  if (text.includes("already registered")) return "This repository is already in the list.";
-  if (text.includes("project path")) return "That path cannot be used. Type the full path of an existing folder.";
-  if (text.includes("project not found")) return "That project no longer exists.";
-  return text.replace(/^(InvalidRequest|Conflict|NotFound|Internal): /, "");
-}
-
-type Props = { projects: Project[]; online: boolean; onChange: () => Promise<void> };
-
-export default function Projects({ projects, online, onChange }: Props) {
-  const [path, setPath] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [confirming, setConfirming] = useState<number | null>(null);
-
-  const act = async (work: () => Promise<unknown>, done?: () => void) => {
-    setBusy(true);
-    setError("");
-    try {
-      await work();
-      done?.();
-      await onChange();
-    } catch (failure) {
-      setError(readable(failure));
-    }
-    setBusy(false);
-  };
-
+export default function Projects({ forja }: { forja: ForjaApi }) {
+  const { t } = useT();
+  const { busy, error, act } = useAction(forja.reload);
   return (
-    <section className="projects" aria-labelledby="projects-title">
-      <div className="section-heading">
-        <div>
-          <p className="eyebrow">Git repositories</p>
-          <h2 id="projects-title">Projects</h2>
-        </div>
-        <form
-          className="run-controls"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (path.trim()) void act(() => invoke("add_project", { path: path.trim() }), () => setPath(""));
-          }}
-        >
-          <label htmlFor="project-path">Repository path</label>
-          <input
-            id="project-path"
-            className="path-input"
-            type="text"
-            value={path}
-            placeholder="C:\code\my-repo"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setPath(event.target.value)}
-          />
-          <button type="submit" className="refresh-button primary-button" disabled={busy || !online || !path.trim()}>
-            Add project
-          </button>
-        </form>
-      </div>
-
-      {error && <p className="run-error" role="alert">{error}</p>}
-
-      {projects.length === 0 ? (
-        <div className="empty-state">
-          <span className="empty-line" aria-hidden="true" />
-          <p>{online ? "No projects yet. Add a Git repository to run work in an isolated branch." : "Not connected to the daemon."}</p>
-        </div>
+    <div className="page">
+      <Header title={t.projects.title} />
+      <AddProject forja={forja} />
+      <Problem text={error} />
+      {forja.projects.length === 0 ? (
+        <p className="muted">{t.projects.empty}</p>
       ) : (
-        <ul className="project-list" aria-label="Projects">
-          {projects.map((project) => (
-            <li key={project.id} className="project-row">
-              <div className="project-info">
-                <strong>{project.name}</strong>
-                <span className="project-path">{project.path}</span>
-              </div>
-              {confirming === project.id ? (
-                <div
-                  className="project-confirm"
-                  role="group"
-                  aria-label={`Confirm removing ${project.name}`}
-                  onKeyDown={(event) => event.key === "Escape" && setConfirming(null)}
-                >
-                  <span>Remove from Forja? Files on disk are not deleted.</span>
-                  <button
-                    type="button"
-                    className="refresh-button danger-button"
-                    disabled={busy}
-                    autoFocus
-                    onClick={() => void act(() => invoke("remove_project", { id: project.id }), () => setConfirming(null))}
-                  >
-                    Remove
-                  </button>
-                  <button type="button" className="refresh-button" onClick={() => setConfirming(null)}>
-                    Keep
-                  </button>
+        <ul className="cards">
+          {forja.projects.map((project) => (
+            <li key={project.id} className="card" data-testid="project">
+              <div className="inline">
+                <div className="grow">
+                  <h2>{project.name}</h2>
+                  <Path value={project.path} />
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  className="refresh-button"
-                  disabled={busy || !online}
-                  aria-label={`Remove ${project.name}`}
-                  onClick={() => setConfirming(project.id)}
-                >
-                  Remove
-                </button>
-              )}
+                <Confirm
+                  name="remove-project"
+                  label={t.projects.remove}
+                  ariaLabel={t.projects.removeLabel(project.name)}
+                  question={t.projects.removeQuestion}
+                  action={t.projects.removeAction}
+                  busy={busy || !forja.online}
+                  onConfirm={() => act(() => invoke("remove_project", { id: project.id }))}
+                />
+              </div>
+              <ProjectChecks project={project} online={forja.online === true} />
             </li>
           ))}
         </ul>
       )}
+      <Cleanup online={forja.online === true} />
+    </div>
+  );
+}
+
+// Options are shown as one line; double quotes keep an option with spaces together.
+const splitArgs = (line: string) => [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]);
+const joinArgs = (args: string[]) => args.map((arg) => (/\s/.test(arg) || arg === "" ? `"${arg}"` : arg)).join(" ");
+
+type Draft = { name: string; program: string; line: string };
+const toDraft = (check: CheckSpec): Draft => ({ name: check.name, program: check.program, line: joinArgs(check.args) });
+
+function ProjectChecks({ project, online }: { project: Project; online: boolean }) {
+  const { t } = useT();
+  const [checks, setChecks] = useState<Draft[]>([]);
+  const [suggested, setSuggested] = useState<CheckSpec[]>([]);
+  const [saved, setSaved] = useState(false);
+  const reload = useCallback(
+    () => getProjectChecks(project.id).then((list) => setChecks(list.map(toDraft))).catch(() => undefined),
+    [project.id],
+  );
+  const { busy, error, act } = useAction(reload);
+
+  useEffect(() => {
+    if (!online) return;
+    void reload();
+    detectProjectChecks(project.id).then(setSuggested).catch(() => setSuggested([]));
+  }, [reload, project.id, online]);
+
+  const change = (next: Draft[]) => {
+    setChecks(next);
+    setSaved(false);
+  };
+  const set = (index: number, patch: Partial<Draft>) =>
+    change(checks.map((check, at) => (at === index ? { ...check, ...patch } : check)));
+  const open = suggested.filter((item) => !checks.some((check) => check.name === item.name));
+
+  return (
+    <details>
+      <summary data-do="checks">{t.projects.checks(checks.length)}</summary>
+      <p className="muted">{t.projects.checksHelp}</p>
+      {open.length > 0 && (
+        <div data-testid="suggestions">
+          <h3>{t.projects.suggestions}</h3>
+          <ul className="rows">
+            {open.map((item) => (
+              <li key={item.name} className="row">
+                <span className="grow"><strong>{item.name}</strong> <code>{`${item.program} ${joinArgs(item.args)}`}</code></span>
+                <button type="button" className="button" data-do="use-check" onClick={() => change([...checks, toDraft(item)])}>{t.projects.use}</button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <form
+        className="form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const list = checks.map((check) => ({ name: check.name.trim(), program: check.program.trim(), args: splitArgs(check.line) }));
+          void act(() => setProjectChecks(project.id, list), () => setSaved(true));
+        }}
+      >
+        {checks.map((check, index) => (
+          <fieldset key={index} className="check-row">
+            <label>{t.projects.checkName}<input data-field="name" value={check.name} maxLength={60} onChange={(event) => set(index, { name: event.target.value })} /></label>
+            <label>{t.projects.checkProgram}<input data-field="program" value={check.program} spellCheck={false} onChange={(event) => set(index, { program: event.target.value })} /></label>
+            <label>{t.projects.checkArgs}<input data-field="args" value={check.line} spellCheck={false} onChange={(event) => set(index, { line: event.target.value })} /></label>
+            <button type="button" className="link danger" data-do="remove-check" onClick={() => change(checks.filter((_, at) => at !== index))}>{t.projects.removeCheck}</button>
+          </fieldset>
+        ))}
+        <div className="actions">
+          <button type="button" className="button" data-do="add-check" disabled={checks.length >= 6} onClick={() => change([...checks, { name: t.projects.defaultCheckName(checks.length + 1), program: "", line: "" }])}>
+            {t.projects.addCheck}
+          </button>
+          <button type="submit" className="button primary" data-do="save-checks" disabled={busy || !online || checks.some((check) => !check.name.trim() || !check.program.trim())}>
+            {t.projects.saveChecks}
+          </button>
+          {saved && <span role="status">{t.projects.saved}</span>}
+        </div>
+      </form>
+      <Problem text={error} />
+    </details>
+  );
+}
+
+function Cleanup({ online }: { online: boolean }) {
+  const { t } = useT();
+  const [results, setResults] = useState<Run[]>([]);
+  const reload = useCallback(() => listCleanableResults().then(setResults).catch(() => undefined), []);
+  const { busy, error, act } = useAction(reload);
+  useEffect(() => {
+    if (online) void reload();
+  }, [reload, online]);
+
+  return (
+    <section aria-labelledby="cleanup-title">
+      <h2 id="cleanup-title">{t.cleanup.title}</h2>
+      {results.length === 0 ? (
+        <p className="muted">{t.cleanup.none}</p>
+      ) : (
+        <>
+          <p>{t.cleanup.some(results.length)}</p>
+          <details>
+            <summary>{t.common.details}</summary>
+            {results.map((run) => <p key={run.id}><code>{run.branch}</code></p>)}
+          </details>
+          <Confirm
+            name="cleanup"
+            label={t.cleanup.clean}
+            question={t.cleanup.question}
+            action={t.cleanup.action}
+            busy={busy || !online}
+            onConfirm={() => act(() => cleanResults(results.map((run) => run.id)))}
+          />
+        </>
+      )}
+      <Problem text={error} />
     </section>
   );
 }

@@ -1,6 +1,6 @@
-// Thin invoke wrappers for cleaning up kept run results (FOR-44). No UI yet.
+// Thin invoke wrappers for cleaning up kept run results (FOR-44).
 import { invoke } from "@tauri-apps/api/core";
-import type { Run } from "./RunResult";
+import type { Run } from "./types";
 
 /**
  * Kept results whose task was accepted or rejected, or that had no task. Oldest first, at
