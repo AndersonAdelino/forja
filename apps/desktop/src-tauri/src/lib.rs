@@ -4,7 +4,7 @@ use daemon::{DaemonManager, DiagnosticsSnapshot};
 use forja_core::{
     AppPaths, Employee, Event, MemoryNote, Project, Run, Scenario, WorkItem, sanitize_log_message,
 };
-use forja_protocol::{Command, PendingPermission, ResponseBody};
+use forja_protocol::{Command, PendingPermission, ResponseBody, SetupStatus};
 use tauri::State;
 use tokio::sync::Mutex;
 
@@ -119,6 +119,116 @@ async fn list_projects(state: State<'_, SharedDaemon>) -> Result<Vec<Project>, S
 #[tauri::command]
 async fn remove_project(state: State<'_, SharedDaemon>, id: u64) -> Result<Project, String> {
     expect_project(request(state, Command::RemoveProject { id }).await?)
+}
+
+/// Git, OpenCode and the OpenCode login, each with a reason code. `refresh` skips the daemon's
+/// short cache (use it after the user installed something or logged in).
+#[tauri::command]
+async fn get_setup_status(
+    state: State<'_, SharedDaemon>,
+    refresh: bool,
+) -> Result<SetupStatus, String> {
+    match request(state, Command::GetSetupStatus { refresh }).await? {
+        ResponseBody::SetupStatus(status) => Ok(status),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
+}
+
+/// Opens the official OpenCode login (`opencode auth login`) in a new console window for the
+/// user to complete. The program is the one the daemon resolved; the arguments are fixed.
+#[tauri::command]
+async fn open_opencode_login(state: State<'_, SharedDaemon>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    let status = match request(state, Command::GetSetupStatus { refresh: false }).await? {
+        ResponseBody::SetupStatus(status) => status,
+        _ => return Err(INVALID_RESPONSE.to_owned()),
+    };
+    let exe = status
+        .opencode
+        .path
+        .map(std::path::PathBuf::from)
+        .filter(|exe| is_opencode_exe(exe))
+        .ok_or_else(|| "not_installed: OpenCode was not found".to_owned())?;
+    // Dropping the child does not end it: the window lives until the user finishes.
+    std::process::Command::new(exe)
+        .args(["auth", "login"])
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(drop)
+        .map_err(|error| sanitize_log_message(&format!("could not open the login: {error}")))
+}
+
+fn is_opencode_exe(exe: &std::path::Path) -> bool {
+    exe.is_absolute()
+        && exe.is_file()
+        && exe
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("opencode.exe"))
+}
+
+/// Official download pages. Keep in sync with `DOWNLOAD_PAGES` in src/setup.ts.
+const DOWNLOAD_PAGES: [(&str, &str); 2] = [
+    ("git", "https://git-scm.com/downloads/win"),
+    ("opencode", "https://opencode.ai/terminal"),
+];
+
+/// Opens the official download page of `tool` ("git" or "opencode") in the default browser.
+/// Only these fixed addresses can be opened.
+#[tauri::command]
+fn open_download_page(tool: String) -> Result<(), String> {
+    let url = DOWNLOAD_PAGES
+        .iter()
+        .find(|(name, _)| *name == tool)
+        .map(|(_, url)| *url)
+        .ok_or_else(|| "unknown tool".to_owned())?;
+    let windows = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+    // explorer.exe hands a URL to the default browser; no shell is involved.
+    std::process::Command::new(std::path::Path::new(&windows).join("explorer.exe"))
+        .arg(url)
+        .spawn()
+        .map(drop)
+        .map_err(|error| sanitize_log_message(&format!("could not open the page: {error}")))
+}
+
+/// Native folder picker. `None` when the user closes it without choosing.
+#[tauri::command]
+async fn pick_project_folder(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Choose the project folder")
+        .pick_folder(move |folder| {
+            let _ = sender.send(folder);
+        });
+    let folder = receiver
+        .await
+        .map_err(|_| "the folder picker closed".to_owned())?;
+    folder
+        .map(|folder| {
+            folder
+                .into_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|_| "the chosen folder is not a local path".to_owned())
+        })
+        .transpose()
+}
+
+/// Makes `path` a Git repository with one commit of its files (human action only). Refusals
+/// start with a code: `invalid_path`, `drive_root`, `user_profile`, `system_folder`,
+/// `already_repository`, `inside_repository`, `git_not_installed`, `git_timed_out`.
+/// Resolves to the canonical path; then call `add_project`.
+#[tauri::command]
+async fn init_repository(state: State<'_, SharedDaemon>, path: String) -> Result<String, String> {
+    match request(state, Command::InitRepository { path }).await? {
+        ResponseBody::RepositoryInitialized { path } => Ok(path),
+        _ => Err(INVALID_RESPONSE.to_owned()),
+    }
 }
 
 fn expect_project(body: ResponseBody) -> Result<Project, String> {
@@ -374,8 +484,14 @@ const INVALID_RESPONSE: &str = "daemon returned an unexpected response";
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(SharedDaemon(Mutex::new(DaemonManager::new())))
         .invoke_handler(tauri::generate_handler![
+            get_setup_status,
+            open_opencode_login,
+            open_download_page,
+            pick_project_folder,
+            init_repository,
             get_diagnostics,
             list_runs,
             run_output,
@@ -413,6 +529,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fixed_download_pages_open_and_only_opencode_runs_the_login() {
+        for tool in ["", "Git", "https://evil.example", "git ", "../git"] {
+            assert_eq!(
+                open_download_page(tool.to_owned()),
+                Err("unknown tool".to_owned())
+            );
+        }
+        assert!(
+            DOWNLOAD_PAGES
+                .iter()
+                .all(|(_, url)| url.starts_with("https://"))
+        );
+        let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert!(!is_opencode_exe(&windows.join("explorer.exe")));
+        assert!(!is_opencode_exe(std::path::Path::new("opencode.exe")));
+        assert!(!is_opencode_exe(&windows.join("opencode.exe")));
+    }
 
     #[test]
     fn project_responses_are_checked() {
