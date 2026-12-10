@@ -15,12 +15,20 @@ Agents are refused on the IPC, so a naive agent cannot approve its own work (FOR
 | `cargo fmt --all --check` | exit 0 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 |
 | `cargo test --workspace` (debug) | exit 0: 59 + 86 + 1 + 39 + 7 + 18 = 210 passed, 9 ignored (benchmarks). One full run on the final code; flakiness over repeated runs was not measured |
-| `node scripts/smoke-runs.mjs --axe <axe-core 4.10.3> --screenshot-dir <dir>` (release, fake ACP server) | 12 steps passed, 0 axe violations, no console errors. Screenshots were looked at (taken on the build before the daemon fix below, which does not touch the UI; the smoke itself was repeated on the final build) |
-| `scripts/check-security.ps1` | cargo-deny: advisories, bans, licenses, sources ok (warnings: duplicate crates; `serde` 1.0.229, `serde_core` and `serde_derive` are yanked). `pnpm audit`: no known vulnerabilities. gitleaks: 139 commits and the working tree, no leaks |
+| `pnpm --dir apps/desktop build` (inside `tauri build`) | exit 0 |
+| `node scripts/smoke-runs.mjs --axe <axe-core 4.10.3> --screenshot-dir <dir>` (release, fake ACP server) | 13 steps passed, 0 axe violations, no console errors. The new first step records every text of the Git and OpenCode items from the first paint: "checking" was shown and "install" never was. Screenshots of the checking state and Home were looked at |
+| `scripts/check-security.ps1` | cargo-deny: advisories, bans, licenses, sources ok (warnings: duplicate crates; `serde` 1.0.229, `serde_core` and `serde_derive` are yanked). `pnpm audit`: no known vulnerabilities. gitleaks: history and working tree, no leaks |
 | `scripts/smoke-installer.ps1` on the final installer | 3 of 3 passed |
-| GitHub Actions CI (Windows) on `c997b1f` | success (run 48492485429) |
+| GitHub Actions CI (Windows) | success on `c997b1f`; see the branch for later commits |
 
-Installer: `C:\forja-artifacts\Forja_0.0.6_x64-setup.exe`, 3,888,789 bytes, SHA-256 `7659a49185a08d5f4e1580b32827e51252c392e38034fbbbdad4ed7b8ddc37f7`, unsigned. Built with `pnpm --dir apps/desktop tauri build` from `cc80542`. Not reproducible bit for bit: the hash identifies that file only.
+Installer: `C:\forja-artifacts\Forja_0.0.6_x64-setup.exe`, 3,888,219 bytes, SHA-256 `3a9ad7c4af8ce469fccbd347b803ca75edfa0b419215a611f81d0122950ec7cd`, unsigned. Built with `pnpm --dir apps/desktop tauri build` from `65323da`. Not reproducible bit for bit: the hash identifies that file only.
+
+### What was and was not repeated on this build
+
+Two release blockers (animation CPU, "Install OpenCode" during the first-run check) were fixed after the first validation pass, so the installer was rebuilt.
+
+- Repeated: fmt, clippy, `cargo test --workspace` (210 passed; the commits after that run touch only the frontend), `pnpm build`, UI smoke with axe, security checks, installer smoke, CPU of idle, waiting and working.
+- **Not repeated** (measured on the earlier build `cc80542`, SHA-256 `7659a491...37f7`): the real opencode end-to-end, upgrade and rollback, cold start and memory, README screenshots.
 
 ### Found and fixed during validation
 
@@ -69,19 +77,22 @@ Copy-Item (Get-ChildItem "$data\backups\forja-v8-*.db" | Sort-Object Name | Sele
 
 The test used temp folders, not the default ones above. Result branches (`forja/run-<n>`) created by 0.0.6 stay in your projects; after a restore, run numbers start again from the backup, and a task whose number meets an existing branch fails to start with a generic error (seen in testing with a reset data folder). Start it again, or delete the old branch.
 
-## Idle CPU of the desktop tree on Home (release)
+## CPU of the desktop tree on Home (release)
 
-`forja.exe` plus its 6 WebView2 processes (`forjad` and its children excluded), `TotalProcessorTime` over 60 s, window visible and on top (62 frames per second observed), fake agent. Two rounds.
+`forja.exe` plus its 6 WebView2 processes (`forjad` and its children excluded), `TotalProcessorTime` over 60 s, window visible and on top, fake agent (`working` is a run that never answers). Percent of **one core** (divide by 8 for the whole machine). Two rounds each; system load 3 to 100% across the sessions.
 
-| Home with | CSS animations running | % of one core | % of the machine (8 logical) |
-|---|---|---|---|
-| (a) a project and an employee, no tasks | 0 | 3.2 / 4.7 | 0.39 / 0.59 |
-| (b) a task waiting for review | 6 | **55.7 / 68.0** | **6.96 / 8.50** |
-| (b) with "reduce motion" | 0 | 5.1 / 3.9 | 0.63 / 0.48 |
+| Home | Before (`cc80542`) | After (this build) |
+|---|---|---|
+| Idle, no tasks | 2.8, 3.2 | 2.0, 3.2 |
+| Task waiting for review | 50.0, 55.7 (68.0 in another round) | **2.8, 2.6** |
+| Task being worked on | 71.2 | **10.2, 8.9** |
 
-**(b) is clearly above idle: 12 to 18 times.** The cause is the animated character; with reduced motion it returns to idle level. It lasts for as long as a task waits for you, on this machine more than half a core. System load was 41 to 100% during these rounds. Not fixed here. Next step: a separate issue (stop the animation after a few seconds, or animate more cheaply). In round 2 the task in review came from a failed start (see the rollback note); the screen state was the same.
+- Waiting now costs the same as idle: the character waves three times when it appears, then holds still.
+- Working and testing: the large character swaps between two poses every 1.2 s; the small copies on the production line hold still. The target was under 10% of one core: met in one round, 0.2 points over in the other. The same screen with no motion at all cost 5.6% (measured on an intermediate build), so most of the rest is not animation.
+- Intermediate builds, for the record: four poses every 280 ms cost 13 to 15%, two poses every 800 ms 10.5 to 11.1%.
+- Minimized: the animation timer stops (checked: the pose did not change for 6 s). WebView2 still reports a minimized page as visible, so the window is asked. A window merely covered by another one is not detected here.
 
-## Cold start and memory on the final build
+## Cold start and memory (build `cc80542`)
 
 `scripts/benchmark-genesis.ps1 -Iterations 20`, load 37 to 80% before it, 51% after.
 
@@ -100,8 +111,8 @@ The script reported 595.7 MiB for the desktop tree: 2 s after launch it counts t
 - **Native folder picker, "Connect account" and download buttons were not clicked** by any test.
 - **No manual screen reader pass**; axe-core only.
 - **Cold start budget not met.**
-- **A task waiting for review keeps the CPU busy** (table above).
-- While the first-run check is still running (about 7 s here), step 2 reads "Install the AI assistant (OpenCode)" even when it is installed and connected.
+- A working or testing character costs a few percent of a core while it is on screen (table above).
+- The minimized pause and the finite wave have no automated test; they were checked by hand-written scripts that are not in the repository.
 - Uninstalling may still race with the daemon for a few milliseconds between `stop` returning and the process ending; not observed.
 - The first event of a real run took 36 s; it was 17 to 24 s in the v0.0.5 record. One sample, cause not investigated.
 - The installer is unsigned. Linux and macOS are untested.
