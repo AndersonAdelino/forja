@@ -17,14 +17,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, OpenThread, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
-    WaitForSingleObject,
+    OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
+    THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -33,6 +33,35 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_LISTED: usize = 64;
 /// How long [`Job::wait_gone`] waits for terminated processes to finish exiting.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// Raw handles of every job this daemon holds open, for [`is_agent_process`]. A job leaves the
+/// list (under the lock) before its handle is closed, so a listed handle is always valid.
+static LIVE_JOBS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Whether `process_id` is inside a job this daemon created for an agent run, which covers the
+/// agent and every descendant. Jobs the daemon did not create (a terminal's, a CI runner's) do
+/// not count. An error means the process could not be checked; callers must treat it as "yes".
+pub(crate) fn is_agent_process(process_id: u32) -> io::Result<bool> {
+    // SAFETY: a query-only handle; null is checked below.
+    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) });
+    if process.0.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let live = LIVE_JOBS
+        .lock()
+        .map_err(|_| io::Error::other("job list poisoned"))?;
+    for &job in live.iter() {
+        let mut inside = 0;
+        // SAFETY: both handles are valid while the lock is held; `inside` outlives the call.
+        if unsafe { IsProcessInJob(process.0, job as HANDLE, &mut inside) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if inside != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 struct Handle(HANDLE);
 
@@ -69,6 +98,10 @@ impl Job {
             dying: Mutex::default(),
         };
         job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+        LIVE_JOBS
+            .lock()
+            .map_err(|_| io::Error::other("job list poisoned"))?
+            .push(raw as usize);
         Ok(job)
     }
 
@@ -167,6 +200,16 @@ impl Job {
     }
 }
 
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Runs before the handle field closes it.
+        let mut live = LIVE_JOBS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.retain(|&job| job != self.handle.0 as usize);
+    }
+}
+
 /// Starts `command` inside a new job. The process is created suspended and only resumed once
 /// it belongs to the job, so no descendant can ever be created outside it.
 pub(crate) fn spawn_in_job(command: &mut Command) -> io::Result<(Child, Job)> {
@@ -262,6 +305,11 @@ mod tests {
             sleep(Duration::from_millis(25));
         };
         assert!(ids.contains(&child.id()));
+        // The agent, its child and its grandchild are agent processes; this test is not.
+        for id in &ids {
+            assert!(is_agent_process(*id).unwrap(), "process {id}");
+        }
+        assert!(!is_agent_process(std::process::id()).unwrap());
 
         let started = Instant::now();
         drop(job);
@@ -270,5 +318,36 @@ mod tests {
             assert!(is_gone(*id), "process {id} survived the job");
         }
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_process_in_a_job_the_daemon_did_not_create_is_not_an_agent() {
+        // A registered agent job exists, so the check really walks the list.
+        let mut agent = Command::new("cmd");
+        agent.args(["/c", "ping -n 30 127.0.0.1 >nul"]);
+        let (mut agent, agent_job) = spawn_in_job(&mut agent).unwrap();
+
+        // SAFETY: an anonymous job owned by this test, never put in LIVE_JOBS.
+        let unrelated = Handle(unsafe { CreateJobObjectW(null(), null()) });
+        assert!(!unrelated.0.is_null());
+        let mut other = Command::new("cmd")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        // SAFETY: both handles are valid.
+        assert_ne!(
+            unsafe { AssignProcessToJobObject(unrelated.0, other.as_raw_handle()) },
+            0
+        );
+        assert!(!is_agent_process(other.id()).unwrap());
+        assert!(is_agent_process(agent.id()).unwrap());
+        // A pid that does not exist cannot be checked: an error, never "not an agent".
+        assert!(is_agent_process(u32::MAX - 2).is_err());
+
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(agent_job);
+        let _ = agent.wait();
     }
 }

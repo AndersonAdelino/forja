@@ -4,16 +4,36 @@ use std::time::Instant;
 
 use forja_core::{AppPaths, Event, RunResult, StoreHandle, VERSION};
 use forja_protocol::{
-    AuthToken, Command, ErrorCode, ErrorInfo, IpcServer, MAX_FRAME_BYTES, Response, ResponseBody,
+    AuthToken, Command, ErrorCode, ErrorInfo, IncomingConnection, IpcServer, MAX_FRAME_BYTES,
+    Response, ResponseBody,
 };
 use tokio::sync::Semaphore;
 
 use crate::output::redact;
 use crate::permissions::Answer;
 use crate::supervisor::Supervisor;
-use crate::{instance, metrics};
+use crate::{instance, job, metrics};
 
 const MAX_CLIENTS: usize = 8;
+
+/// Agents may not use the IPC at all (ADR 0003, option c): a client inside an agent run's job
+/// (the agent or any descendant) is refused before the handshake, whatever token it holds.
+/// Fails closed: a client whose process cannot be identified or checked is refused too. The
+/// whole connection is refused, not single commands: agents have no legitimate IPC use, and
+/// real clients (the UI, the CLI) are live processes of the user, always checkable.
+/// Returns the journal payload (pid and reason, never the token) when refused.
+fn refusal(incoming: &IncomingConnection) -> Option<String> {
+    let (pid, reason) = match incoming.client_process_id() {
+        Err(_) => (None, "client process unknown"),
+        Ok(pid) => match job::is_agent_process(pid) {
+            Ok(false) => return None,
+            Ok(true) => (Some(pid), "client is inside an agent run"),
+            Err(_) => (Some(pid), "client process cannot be checked"),
+        },
+    };
+    // ponytail: one event per refused connection; rate-limit if an agent floods the journal.
+    Some(serde_json::json!({ "pid": pid, "reason": reason }).to_string())
+}
 
 pub(crate) async fn serve(
     server: IpcServer,
@@ -37,6 +57,13 @@ pub(crate) async fn serve(
         let supervisor = supervisor.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            if let Some(refusal) = refusal(&incoming) {
+                // Dropping `incoming` closes the pipe without a reply.
+                let _ = store
+                    .append_events(vec![("ipc_refused".to_owned(), refusal)])
+                    .await;
+                return;
+            }
             let Ok(mut connection) = incoming.authenticate(&token).await else {
                 return;
             };

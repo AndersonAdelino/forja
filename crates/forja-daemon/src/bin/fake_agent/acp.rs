@@ -12,6 +12,8 @@
 //! Modes (the prompt phase): ok, echo, perm, permnone, tools, cancelled, oddstop (an unknown
 //! stop reason holding a credential), promptfail, big,
 //! toolsfail (message, tool call with a secret, tool update, then an error).
+//! selfapprove: tries to approve its own work over IPC, itself and through a grandchild
+//! (`cmd /c fake-agent ipc 1`), and says `self=<outcome>;grandchild=<outcome>`.
 //! Other modes: v2err (refuses protocolVersion 2), crash (exit 7 at initialize, noisy
 //! stderr with credential-looking lines), inithang (never answers initialize), authfail
 //! (session/new fails like a missing login), tree (descendants, never answers), deaf (stops
@@ -23,6 +25,7 @@
 //! When the mode is `--cwd` (the daemon starts this binary as `opencode acp --cwd`), the
 //! environment variable FORJA_FAKE_ACP_MODE picks the mode.
 use std::io::{self, BufRead, Write};
+use std::os::windows::process::CommandExt;
 use std::process::{Command, ExitCode};
 use std::thread::sleep;
 use std::time::Duration;
@@ -300,6 +303,20 @@ fn prompting(
             sleep(Duration::from_secs(3600));
         }
         "big" => chunk(&"x".repeat(100_000)),
+        "selfapprove" => {
+            let me = super::ipc_probe(1);
+            let exe = std::env::current_exe().expect("own path");
+            let grandchild = Command::new("cmd")
+                .arg("/c")
+                .arg(exe)
+                .args(["ipc", "1"])
+                .stdin(std::process::Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .unwrap_or_else(|error| error.to_string());
+            chunk(&format!("self={me};grandchild={grandchild}"));
+        }
         _ => {}
     }
     "end_turn"
