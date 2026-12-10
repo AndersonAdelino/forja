@@ -1311,6 +1311,34 @@ fn projects_are_added_listed_and_removed_over_ipc_without_touching_disk() {
     assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
 }
 
+/// The uninstaller deletes forjad.exe as soon as `stop` returns.
+#[tokio::test]
+async fn a_slow_setup_check_does_not_keep_a_stopped_daemon_alive() {
+    let directory = TestDirectory::new("stop-during-setup");
+    let fake = Path::new(env!("CARGO_BIN_EXE_fake-agent"));
+    let child = command(directory.path(), "run")
+        .env("FORJA_OPENCODE_PATH", fake)
+        .env("FAKE_ACP_MODE", "slowversion")
+        .spawn()
+        .unwrap();
+    let mut daemon = ChildGuard(Some(child));
+    let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+    let check = tokio::spawn(async move {
+        let _ = client
+            .call(IpcCommand::GetSetupStatus { refresh: true })
+            .await;
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        command(directory.path(), "stop")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait_timeout(Duration::from_secs(2)).success());
+    check.abort();
+}
+
 #[test]
 fn setup_status_and_repository_creation_over_ipc() {
     let directory = TestDirectory::new("setup");

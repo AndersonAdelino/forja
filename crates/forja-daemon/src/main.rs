@@ -63,7 +63,12 @@ fn run_cli() -> io::Result<ExitCode> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(run_daemon())
+            let result = runtime.block_on(run_daemon());
+            // Dropping the runtime would wait for blocking work such as the first-run probes
+            // (seconds). `stop` has already returned by then and the installer deletes
+            // forjad.exe next, so the process must end now.
+            runtime.shutdown_background();
+            result
         }
         "stop" => {
             let paths = AppPaths::discover()?;
@@ -224,6 +229,8 @@ async fn run_daemon() -> io::Result<ExitCode> {
     // Before the store closes: an active run must be terminated and recorded, and its blocking
     // wait must end or the process would outlive "stop".
     supervisor.shutdown().await;
+    // The one piece of blocking work that must not be cut in half.
+    setup::finish_init();
     store.handle().record_status(DaemonStatus::Stopped).await?;
     store.shutdown().await?;
     logger.info("daemon stopped cleanly");
