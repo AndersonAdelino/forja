@@ -18,15 +18,17 @@ pub enum Command {
         limit: u32,
     },
     StartRun {
-        scenario: Scenario,
+        /// The fake agent's behaviour; required for runtime "fake", ignored for "opencode".
+        #[serde(default)]
+        scenario: Option<Scenario>,
         /// Run inside an isolated worktree of this project; `None` keeps the daemon's directory.
         #[serde(default)]
         project_id: Option<u64>,
         /// Sent to the agent once its session is ready. Required for runtime "opencode".
         #[serde(default)]
         prompt: Option<String>,
-        /// "fake" (default) or "opencode". "opencode" needs `project_id` and `prompt`;
-        /// `scenario` is then only recorded.
+        /// "fake" (default) or "opencode". "opencode" needs `project_id` and `prompt`; the run
+        /// records runtime "opencode" and no scenario.
         #[serde(default)]
         runtime: Option<String>,
         /// "supervised" (default), "auto_edits" or "full_access". Only for runtime "opencode".
@@ -486,6 +488,12 @@ mod tests {
             } => assert_eq!(permission_mode, None),
             other => panic!("unexpected command: {other:?}"),
         }
+        // Agent runs need no placeholder scenario.
+        let agent = r#"{"start_run":{"project_id":1,"prompt":"x","runtime":"opencode"}}"#;
+        match serde_json::from_str::<Command>(agent).unwrap() {
+            Command::StartRun { scenario, .. } => assert_eq!(scenario, None),
+            other => panic!("unexpected command: {other:?}"),
+        }
         let answer = Command::AnswerPermission {
             run_id: 3,
             request_id: "p1".to_owned(),
@@ -534,7 +542,11 @@ mod tests {
         // A run record from before work items still parses.
         let old = r#"{"kind":"run","id":1,"state":"failed","scenario":{"name":"hang"},"pid":null,"exit_code":null,"reason":null,"created_at":1,"updated_at":1}"#;
         match serde_json::from_str::<ResponseBody>(old).unwrap() {
-            ResponseBody::Run(run) => assert_eq!(run.work_item_id, None),
+            ResponseBody::Run(run) => {
+                assert_eq!(run.work_item_id, None);
+                assert_eq!(run.runtime, forja_core::Runtime::Fake);
+                assert_eq!(run.scenario, Some(forja_core::Scenario::Hang));
+            }
             other => panic!("unexpected body: {other:?}"),
         }
         let start = r#"{"start_work_item":{"id":4}}"#;

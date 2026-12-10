@@ -76,7 +76,7 @@ async fn run_output(
 #[tauri::command]
 async fn start_run(
     state: State<'_, SharedDaemon>,
-    scenario: Scenario,
+    scenario: Option<Scenario>,
     project_id: Option<u64>,
     prompt: Option<String>,
     runtime: Option<String>,

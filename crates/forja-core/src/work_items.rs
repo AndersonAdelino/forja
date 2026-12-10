@@ -336,7 +336,7 @@ mod tests {
     use std::io::ErrorKind;
 
     use super::*;
-    use crate::{RECOVERED_REASON, RunState, RunUpdate, Scenario, runs};
+    use crate::{RECOVERED_REASON, RunState, RunUpdate, runs};
 
     fn database() -> Connection {
         let mut connection = Connection::open_in_memory().unwrap();
@@ -352,7 +352,7 @@ mod tests {
     }
 
     fn run(db: &mut Connection, item: u64) -> io::Result<crate::Run> {
-        runs::start(db, &Scenario::Hang, Some(item))
+        runs::start(db, None, Some(item))
     }
 
     fn end(db: &mut Connection, run: u64, state: RunState) {
