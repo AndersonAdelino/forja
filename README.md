@@ -39,7 +39,7 @@ Details in [docs/FOUNDATION_VALIDATION.md](docs/FOUNDATION_VALIDATION.md) and [d
 - **A worktree is not a sandbox.** The agent and your checks run as your user. OpenCode edits inside its worktree, and by default runs commands, without asking.
 - A deliberate agent can still get around the IPC check (WMI, Task Scheduler) until FOR-51. Do not give it untrusted prompts or repositories.
 - OpenCode 2 support was not tested logged in.
-- Cold start misses its 2 s budget, and a task waiting for review keeps part of a CPU core busy with its animation.
+- Cold start misses its 2 s budget.
 - Accessibility is checked with axe-core only; no manual screen reader pass.
 - Going back to v0.0.5 means restoring the backup taken at upgrade ([steps](docs/FOUNDATION_VALIDATION.md#upgrade-from-v005-and-rollback)).
 - Files ignored by `.gitignore` are not kept. Cancelling does not undo anything.

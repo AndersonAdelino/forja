@@ -52,6 +52,9 @@ export default function FirstRun({ forja, onDone }: { forja: ForjaApi; onDone: (
   const gitDone = status?.git.reason === "ready";
   const aiDone = status?.opencode.reason === "ready" && status.opencode_login === "ready";
   const aiInstalled = status?.opencode.reason === "ready";
+  // Until the first result is in, nothing is said to be missing.
+  const unknown = status === null;
+  const pending = (waiting: string, failed: string) => (checking ? waiting : failed);
 
   return (
     <div className="page page--narrow">
@@ -62,15 +65,22 @@ export default function FirstRun({ forja, onDone }: { forja: ForjaApi; onDone: (
       {checking && <p role="status" data-testid="checking">{t.setup.checking}</p>}
       <Problem text={error} />
       <ol className="steps">
-        <Step number={1} done={gitDone} title={gitDone ? t.setup.git.done : t.setup.git.todo} help={status?.git.reason === "not_working" ? t.setup.git.broken : t.setup.git.help}>
+        <Step
+          number={1}
+          done={gitDone}
+          title={unknown ? pending(t.setup.git.checking, t.setup.git.unchecked) : gitDone ? t.setup.git.done : t.setup.git.todo}
+          help={status?.git.reason === "not_working" ? t.setup.git.broken : t.setup.git.help}
+        >
+          {unknown && !checking && again}
           {status && !gitDone && <>{download("git")}{again}</>}
         </Step>
         <Step
           number={2}
           done={aiDone}
-          title={aiDone ? t.setup.ai.done : aiInstalled ? t.setup.ai.connect : t.setup.ai.install}
-          help={aiDone ? "" : aiInstalled ? t.setup.ai.connectHelp : status?.opencode.reason === "not_working" ? t.setup.ai.broken : t.setup.ai.installHelp}
+          title={unknown ? pending(t.setup.ai.checking, t.setup.ai.unchecked) : aiDone ? t.setup.ai.done : aiInstalled ? t.setup.ai.connect : t.setup.ai.install}
+          help={unknown || aiDone ? "" : aiInstalled ? t.setup.ai.connectHelp : status?.opencode.reason === "not_working" ? t.setup.ai.broken : t.setup.ai.installHelp}
         >
+          {unknown && !checking && again}
           {status && !aiDone && (
             <>
               {aiInstalled ? (

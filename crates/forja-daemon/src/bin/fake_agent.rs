@@ -47,6 +47,8 @@ fn main() -> ExitCode {
     if std::env::var("FAKE_ACP_MODE").as_deref() == Ok("demo") {
         match scenario.as_str() {
             "--version" => {
+                // Slow enough for the smoke to see the "checking" state.
+                std::thread::sleep(std::time::Duration::from_secs(3));
                 println!("1.19.6");
                 return ExitCode::SUCCESS;
             }

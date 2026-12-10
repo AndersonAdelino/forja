@@ -1,6 +1,6 @@
 // The employees as small smiths (approved: docs/design/prototype/Characters.dc.html). The pose
 // is the real state; the look is derived from the employee id, never from the name.
-import type { CSSProperties } from "react";
+import { useSyncExternalStore, type CSSProperties } from "react";
 import { useT } from "./i18n";
 import type { SmithState } from "./useForja";
 
@@ -37,7 +37,7 @@ function Head({ x, y, look, face }: { x: number; y: number; look: Look; face: "o
       {face === "asleep" ? (
         <path d="M-12 3q4 3 8 0M2 3q4 3 8 0" stroke="#1b1512" strokeWidth="2" fill="none" strokeLinecap="round" />
       ) : (
-        <g className="smith-blink">
+        <g>
           <circle cx={eyes < 0 ? -6 : -4} cy={eyes} r="2.6" fill="#1b1512" />
           <circle cx={eyes < 0 ? 8 : 10} cy={eyes} r="2.6" fill="#1b1512" />
         </g>
@@ -110,8 +110,8 @@ function Testing({ look }: { look: Look }) {
           <path d="M144 109h12" stroke="#ffd08a" strokeWidth="2" strokeLinecap="round" />
         </g>
       </g>
-      {[142, 156, 168].map((x, index) => (
-        <path key={x} className="smith-steam" style={{ animationDelay: `${index * 0.7}s` }} d={`M${x} 106q-7-10 0-18t0-18`} stroke="#cfe6f5" strokeWidth="3" fill="none" strokeLinecap="round" />
+      {[142, 156, 168].map((x) => (
+        <path key={x} className="smith-steam" d={`M${x} 106q-7-10 0-18t0-18`} stroke="#cfe6f5" strokeWidth="3" fill="none" strokeLinecap="round" />
       ))}
     </>
   );
@@ -157,6 +157,36 @@ const CROPS: Record<SmithState, string> = {
   working: "40 36 152 126", testing: "42 36 146 126", waiting: "28 40 152 122", idle: "46 8 128 154",
 };
 
+// One slow clock for every moving smith. It runs only while one is on screen.
+// Every swap repaints the window, so the clock is slow: a working Home cost 13 to 15% of one
+// core at 280 ms and 10 to 11% at 800 ms.
+const FRAME_MS = 1200;
+const watchers = new Set<() => void>();
+let beat = 0;
+let timer: number | undefined;
+
+function subscribe(watcher: () => void) {
+  watchers.add(watcher);
+  timer ??= window.setInterval(() => {
+    if (document.documentElement.dataset.hidden === "true") return;
+    beat += 1;
+    watchers.forEach((each) => each());
+  }, FRAME_MS);
+  return () => {
+    watchers.delete(watcher);
+    if (watchers.size > 0) return;
+    window.clearInterval(timer);
+    timer = undefined;
+  };
+}
+const never = () => () => {};
+
+/** The current step of a moving smith; null for still poses and reduced motion. */
+function useBeat(state: SmithState, animate: boolean) {
+  const moving = animate && (state === "working" || state === "testing") && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return useSyncExternalStore(moving ? subscribe : never, () => (moving ? beat : null));
+}
+
 type Props = {
   id: number;
   name: string;
@@ -169,9 +199,11 @@ type Props = {
 export default function EmployeeAvatar({ id, name, state, size = "medium", decorative = false }: Props) {
   const { t } = useT();
   const Pose = POSES[state];
+  // The small copies on the production line hold still: one moving smith says it, and each costs.
+  const step = useBeat(state, size !== "small");
   const label = decorative ? { "aria-hidden": true } : { role: "img", "aria-label": t.avatar[state](name) };
   return (
-    <svg className={`smith smith--${size}`} data-state={state} viewBox={size === "large" ? "0 0 220 168" : CROPS[state]} focusable="false" {...label}>
+    <svg className={`smith smith--${size}`} data-state={state} data-frame={step === null ? undefined : step % 2} viewBox={size === "large" ? "0 0 220 168" : CROPS[state]} focusable="false" {...label}>
       {size === "large" && <path d="M14 158h192" stroke="#332c28" strokeWidth="2" strokeLinecap="round" />}
       <Pose look={lookOf(id)} />
     </svg>

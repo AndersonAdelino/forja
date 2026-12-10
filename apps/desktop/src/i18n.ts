@@ -242,12 +242,16 @@ const en = {
     git: {
       done: "Version control (Git) installed",
       todo: "Install version control (Git)",
+      checking: "Checking version control (Git)…",
+      unchecked: "Version control (Git) could not be checked",
       help: "It keeps every change, so you can go back.",
       broken: "Git is installed but did not answer.",
     },
     ai: {
       done: "AI assistant (OpenCode) connected",
       install: "Install the AI assistant (OpenCode)",
+      checking: "Checking the AI assistant (OpenCode)…",
+      unchecked: "The AI assistant (OpenCode) could not be checked",
       installHelp: "It is the program that does the work. Install it, then check again.",
       broken: "OpenCode is installed but did not answer.",
       connect: "Connect the AI assistant (OpenCode)",
@@ -569,12 +573,16 @@ const ptBR: Catalogue = {
     git: {
       done: "Controle de versões (Git) instalado",
       todo: "Instalar o controle de versões (Git)",
+      checking: "Conferindo o controle de versões (Git)…",
+      unchecked: "Não deu para conferir o controle de versões (Git)",
       help: "É o que guarda cada mudança, para você poder voltar atrás.",
       broken: "O Git está instalado, mas não respondeu.",
     },
     ai: {
       done: "Assistente de IA (OpenCode) conectado",
       install: "Instalar o assistente de IA (OpenCode)",
+      checking: "Conferindo o assistente de IA (OpenCode)…",
+      unchecked: "Não deu para conferir o assistente de IA (OpenCode)",
       installHelp: "É o programa que faz o trabalho. Instale e depois confira de novo.",
       broken: "O OpenCode está instalado, mas não respondeu.",
       connect: "Conectar o assistente de IA (OpenCode)",

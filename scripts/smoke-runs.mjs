@@ -135,12 +135,27 @@ try {
 
   await resize(1280, 860);
   await until("the app", () => exists(".rail"));
+  // Records every text steps 1 and 2 ever had, from the first paint of the reloaded page.
+  await send("Page.enable", {});
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `window.seenSteps = new Set(); new MutationObserver(() => {
+      for (const step of document.querySelectorAll('[data-testid="step-1"], [data-testid="step-2"]')) window.seenSteps.add(step.textContent);
+    }).observe(document, { subtree: true, childList: true, characterData: true });`,
+  });
   await evaluate(`localStorage.clear(); localStorage.setItem("forja.lang", "pt-BR"); location.reload()`);
 
   // First run: no project yet, so the setup checklist is shown.
+  await shows('[data-testid="step-2"]', "Conferindo o assistente");
+  await shows('[data-testid="step-1"]', "Conferindo o controle");
+  await axe("setup checking");
+  await shot("setup-checking-pt-BR");
   await shows("h1", "Vamos preparar seu computador");
   await shows('[data-testid="step-1"]', "Git) instalado");
   await shows('[data-testid="step-2"]', "Conectar o assistente de IA");
+  const seen = await evaluate("[...window.seenSteps]");
+  assert(seen.some((step) => step.includes("Conferindo")), "the checking state was shown");
+  assert(!seen.some((step) => step.includes("Instalar")), `told to install before knowing: ${seen}`);
+  passed("setup says checking, never install, before the result");
   assert(await exists('[data-do="login"]') && await exists('[data-do="check-again"]'));
   await axe("setup");
   await shot("setup-pt-BR");
