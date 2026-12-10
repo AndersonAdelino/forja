@@ -254,10 +254,6 @@ section > .actions, section > details { margin-top: 10px; }
   @keyframes smith-dip { 50% { transform: translateY(9px); } }
   .smith-steam { opacity: 0; animation: smith-steam 2.1s ease-out infinite; }
   @keyframes smith-steam { 20% { opacity: 0.8; } 100% { opacity: 0; transform: translateY(-22px); } }
-  .smith-breath { transform-origin: 82px 142px; animation: smith-breath 3.6s ease-in-out infinite; }
-  @keyframes smith-breath { 50% { transform: scaleY(1.04); } }
-  .smith-z { opacity: 0; animation: smith-z 2.4s ease-out infinite; }
-  @keyframes smith-z { 30% { opacity: 1; } 100% { opacity: 0; transform: translate(8px, -14px); } }
   .smith-blink { transform-box: fill-box; transform-origin: center; animation: smith-blink 4.2s infinite; }
   @keyframes smith-blink { 0%, 95%, 100% { transform: scaleY(1); } 97% { transform: scaleY(0.1); } }
 }
