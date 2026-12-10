@@ -157,7 +157,15 @@ async fn run_daemon() -> io::Result<ExitCode> {
     let logger = Arc::new(Logger::open(&paths.log_path())?);
     let token = AuthToken::load_or_create(&paths)?;
     let ipc_server = IpcServer::bind(&paths)?;
-    let store = Store::open(&paths)?;
+    let store = Store::open(&paths).inspect_err(|error| {
+        logger.info(&format!("could not open the database: {error}"));
+    })?;
+    if let Some(backup) = store.migration_backup() {
+        logger.info(&format!(
+            "database backed up before its schema migration: {}",
+            backup.display()
+        ));
+    }
     store.handle().record_status(DaemonStatus::Running).await?;
     logger.info(&format!(
         "daemon started; version={VERSION}; pid={}",
@@ -168,6 +176,7 @@ async fn run_daemon() -> io::Result<ExitCode> {
         logger.info(&format!("recovered orphan run {}; marked failed", run.id));
     }
     cleanup::recover(&store.handle(), &paths, &logger).await;
+    cleanup::compact_journal(&store.handle(), &logger).await;
 
     let raw_handle = guard.wait_handle();
     let mut shutdown_wait =

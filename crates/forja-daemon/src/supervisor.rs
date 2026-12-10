@@ -7,14 +7,15 @@ use std::sync::{Arc, OnceLock};
 
 use forja_core::paths::{ensure_inside, worktree_path};
 use forja_core::{
-    AppPaths, Project, Run, RunResult, RunState, RunUpdate, Scenario, StoreHandle, roles,
+    AppPaths, MAX_LIST_RUNS, Project, Run, RunResult, RunState, RunUpdate, Scenario, StoreHandle,
+    roles,
 };
 use forja_protocol::PendingPermission;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::acp::{AcpRuntime, Limits, model_from_env, resolve_opencode};
-use crate::cleanup::Target;
+use crate::cleanup::{self, Target};
 use crate::git;
 use crate::logging::Logger;
 use crate::output::Journal;
@@ -55,6 +56,8 @@ struct Active {
     /// Set before terminating the job, so the monitor records why the run ended.
     stop_reason: Arc<OnceLock<&'static str>>,
     monitor: JoinHandle<()>,
+    /// Closes when the monitor ends, so a cancel can wait without holding the slot.
+    done: watch::Receiver<()>,
 }
 
 impl Supervisor {
@@ -223,8 +226,48 @@ impl Supervisor {
 
     /// Deletes the kept branch of a finished run. Nothing else is touched.
     pub(crate) async fn discard_result(&self, id: u64) -> io::Result<Run> {
-        // Serializes with starts, cancels and other discards.
+        // Serializes with starts and other discards.
         let _slot = self.slot.lock().await;
+        self.discard(id).await
+    }
+
+    /// Deletes the kept branches of `ids`, only when every one is a finished run whose work
+    /// item was accepted or rejected, or that had none: otherwise nothing is deleted. Only on
+    /// the human's request, never automatically. Stops at the first git failure.
+    pub(crate) async fn clean_results(&self, mut ids: Vec<u64>) -> io::Result<Vec<Run>> {
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() || ids.len() > MAX_LIST_RUNS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("give between 1 and {MAX_LIST_RUNS} run ids"),
+            ));
+        }
+        let _slot = self.slot.lock().await;
+        for &id in &ids {
+            if !self.store.is_result_cleanable(id).await? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "run {id} has no kept result that was reviewed (accepted or rejected) \
+                         or belongs to no task; nothing was deleted"
+                    ),
+                ));
+            }
+        }
+        let mut cleaned = Vec::with_capacity(ids.len());
+        for id in ids {
+            cleaned.push(self.discard(id).await?);
+        }
+        self.logger.info(&format!(
+            "cleaned up the kept results of {} runs",
+            cleaned.len()
+        ));
+        Ok(cleaned)
+    }
+
+    /// Call with the slot held.
+    async fn discard(&self, id: u64) -> io::Result<Run> {
         let missing = || io::Error::new(io::ErrorKind::NotFound, "run not found");
         let run = self.store.get_run(id).await?.ok_or_else(missing)?;
         let (Some(RunResult::Kept { .. }), Some(branch), Some(project)) =
@@ -319,10 +362,23 @@ impl Supervisor {
     /// Hard-terminates the whole tree of an active run and returns the recorded outcome.
     /// Idempotent: a run that already ended is returned unchanged.
     pub(crate) async fn cancel(&self, id: u64) -> io::Result<Run> {
-        // Held until the outcome is recorded, so a concurrent cancel sees the final state.
-        let mut slot = self.slot.lock().await;
-        if let Some(active) = slot.active.take_if(|active| active.id == id) {
-            active.stop("cancelled by user").await;
+        // The slot is held only to signal: preserving the result runs git for up to tens of
+        // seconds, and permission answers or a discard must not wait for it. Every cancel,
+        // concurrent ones included, still waits for the recorded outcome. A start meanwhile
+        // is refused by SQLite (one active run).
+        let done = {
+            let slot = self.slot.lock().await;
+            slot.active
+                .as_ref()
+                .filter(|active| active.id == id)
+                .map(|active| {
+                    active.request_stop("cancelled by user");
+                    active.done.clone()
+                })
+        };
+        if let Some(mut done) = done {
+            // Errs once the monitor ended and dropped its sender: that is the signal.
+            let _ = done.changed().await;
         }
         self.store
             .get_run(id)
@@ -400,19 +456,23 @@ impl Supervisor {
             .await?;
 
         let stop_reason = Arc::new(OnceLock::new());
+        let (finished, done) = watch::channel(());
         let monitor = tokio::spawn(monitor(
             self.store.clone(),
             id,
             session.clone(),
             events,
             stop_reason.clone(),
-            target.map(|target| (target, self.logger.clone())),
+            target,
+            self.logger.clone(),
+            finished,
         ));
         let active = Active {
             id,
             session,
             stop_reason,
             monitor,
+            done,
         };
         Ok((running, active))
     }
@@ -427,11 +487,15 @@ fn active_run(slot: &Slot, id: u64) -> io::Result<&Active> {
 
 impl Active {
     /// Cancelling kills the whole tree; the processes inside cannot intercept it.
-    async fn stop(self, reason: &'static str) {
+    fn request_stop(&self, reason: &'static str) {
         if !self.monitor.is_finished() {
             let _ = self.stop_reason.set(reason);
             self.session.cancel();
         }
+    }
+
+    async fn stop(self, reason: &'static str) {
+        self.request_stop(reason);
         let _ = self.monitor.await;
     }
 }
@@ -466,13 +530,16 @@ fn journal(id: u64, events: &Receiver<Event>, store: StoreHandle) -> Option<End>
     end
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn monitor(
     store: StoreHandle,
     id: u64,
     session: Arc<dyn Session>,
     events: Receiver<Event>,
     stop_reason: Arc<OnceLock<&'static str>>,
-    cleanup: Option<(Target, Arc<Logger>)>,
+    cleanup: Option<Target>,
+    logger: Arc<Logger>,
+    finished: watch::Sender<()>,
 ) {
     let waited = tokio::task::spawn_blocking({
         let store = store.clone();
@@ -514,7 +581,7 @@ async fn monitor(
     };
     // The worktree is settled before anyone can see the run as finished. A failed cleanup
     // never changes the outcome; it is appended to the reason and logged.
-    if let Some((target, logger)) = cleanup
+    if let Some(target) = cleanup
         && let Err(error) = target.settle(&store).await.inspect(|result| {
             if let RunResult::Preserved { error } = result {
                 logger.info(&format!("kept the worktree of run {id}: {error}"));
@@ -532,4 +599,6 @@ async fn monitor(
     }
     // A run closed meanwhile rejects this transition on purpose.
     let _ = store.transition_run(id, state, update).await;
+    drop(finished);
+    cleanup::compact_journal(&store, &logger).await;
 }

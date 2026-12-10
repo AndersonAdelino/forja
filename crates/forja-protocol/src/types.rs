@@ -45,6 +45,16 @@ pub enum Command {
     DiscardResult {
         id: u64,
     },
+    /// Kept results that may be cleaned up: finished runs whose work item was accepted or
+    /// rejected, or that have none. Oldest first, without file lists. Answers with `Runs`.
+    ListCleanableResults {
+        limit: u32,
+    },
+    /// Deletes the kept branches of these runs (1 to 50 ids). Refused as a whole, deleting
+    /// nothing, when one of them is not cleanable. Answers with `Runs`: the discarded runs.
+    CleanResults {
+        ids: Vec<u64>,
+    },
     RunOutput {
         id: u64,
         after: u64,

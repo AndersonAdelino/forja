@@ -25,7 +25,8 @@ fn response_timeout(command: &Command) -> Duration {
         Command::StartRun { .. }
         | Command::StartWorkItem { .. }
         | Command::CancelRun { .. }
-        | Command::DiscardResult { .. } => SLOW_TIMEOUT,
+        | Command::DiscardResult { .. }
+        | Command::CleanResults { .. } => SLOW_TIMEOUT,
         _ => IO_TIMEOUT,
     }
 }
@@ -124,6 +125,7 @@ mod tests {
             },
             Command::CancelRun { id: 1 },
             Command::DiscardResult { id: 1 },
+            Command::CleanResults { ids: vec![1] },
         ] {
             assert_eq!(response_timeout(&command), SLOW_TIMEOUT, "{command:?}");
         }

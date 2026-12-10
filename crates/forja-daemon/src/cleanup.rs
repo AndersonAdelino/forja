@@ -250,6 +250,31 @@ pub(crate) async fn recover(store: &StoreHandle, paths: &AppPaths, logger: &Logg
     }
 }
 
+/// Transcripts of finished runs are kept this long (by the run's last update)...
+const JOURNAL_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+/// ...and older ones go first while the journal holds more payload than this.
+const JOURNAL_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Journal retention: at startup and after every run. Never touches the active run or a work
+/// item that runs or waits for review. Failures are logged, never fatal.
+pub(crate) async fn compact_journal(store: &StoreHandle, logger: &Logger) {
+    let cutoff = unix_now().saturating_sub(JOURNAL_MAX_AGE_SECS);
+    match store.compact_journal(cutoff, JOURNAL_MAX_BYTES).await {
+        Ok(done) if done.runs > 0 => logger.info(&format!(
+            "journal retention: dropped {} events ({} bytes) of {} finished runs",
+            done.events, done.bytes, done.runs
+        )),
+        Ok(_) => {}
+        Err(error) => logger.info(&format!("journal retention failed: {error}")),
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

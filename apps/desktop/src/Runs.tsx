@@ -69,6 +69,10 @@ function toChunk(event: DaemonEvent): Chunk {
     const text = `\n[limit reached: ${payload.dropped_events} tool or error events were not stored]\n`;
     return { seq: event.seq, kind: "note", text };
   }
+  if (event.event_type === "run_output_compacted") {
+    const text = `\n[retention: ${payload.dropped_events} older output events (${payload.dropped_bytes} bytes) were removed]\n`;
+    return { seq: event.seq, kind: "note", text };
+  }
   if (event.event_type === "run_output_truncated") {
     const text = `\n[limit reached: ${payload.dropped_bytes} bytes of ${payload.stream} were not stored]\n`;
     return { seq: event.seq, kind: "note", text };

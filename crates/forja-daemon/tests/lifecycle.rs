@@ -2733,3 +2733,96 @@ async fn a_killed_daemon_sends_the_running_work_item_to_review() {
     drop(client);
     stop_daemon(directory.path(), daemon);
 }
+
+#[tokio::test]
+async fn concurrent_cancels_both_wait_for_the_recorded_outcome() {
+    let directory = TestDirectory::new("cancel-twice");
+    let repository = TestDirectory::new("cancel-twice-repo");
+    make_repository(repository.path());
+    let daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let paths = AppPaths::at(directory.path());
+    let mut first = connect_when_ready(&paths).await;
+    let mut second = connect_when_ready(&paths).await;
+    let project = add_project(&mut first, repository.path()).await;
+    let run = start_in(&mut first, Scenario::Hang, Some(project)).await.id;
+    wait_for_worktree(&mut first, run).await;
+
+    let (a, b) = tokio::join!(
+        first.call(IpcCommand::CancelRun { id: run }),
+        second.call(IpcCommand::CancelRun { id: run })
+    );
+    for response in [a, b] {
+        match response.unwrap() {
+            ResponseBody::Run(done) => {
+                assert_eq!(done.state, RunState::Cancelled);
+                assert!(done.result.is_some(), "the outcome was recorded first");
+            }
+            other => panic!("unexpected cancel response: {other:?}"),
+        }
+    }
+    drop((first, second));
+    stop_daemon(directory.path(), daemon);
+}
+
+async fn cleanable(client: &mut IpcClient) -> Vec<u64> {
+    match client
+        .call(IpcCommand::ListCleanableResults { limit: 50 })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Runs { runs } => runs.iter().map(|run| run.id).collect(),
+        other => panic!("unexpected list response: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn only_reviewed_or_task_less_results_are_cleaned_up_and_only_on_request() {
+    let mut acp = AcpDaemon::new("clean-results", "write", &[]).await;
+    let item = assign(&mut acp, "Write hello").await;
+    let run = start_item(&mut acp.client, item.id).await;
+    let reviewed = wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    assert!(
+        matches!(reviewed.result, Some(RunResult::Kept { .. })),
+        "{:?}",
+        reviewed.result
+    );
+    let touch = start_in(&mut acp.client, Scenario::Touch, Some(acp.project)).await;
+    let touched = wait_for_state(&mut acp.client, touch.id, RunState::Succeeded).await;
+    assert!(matches!(touched.result, Some(RunResult::Kept { .. })));
+    let branches = |acp: &AcpDaemon| git(acp.repository.path(), &["branch", "--list", "forja/*"]);
+    let both = branches(&acp);
+    assert!(both.contains(&format!("forja/run-{}", run.id)), "{both}");
+    assert!(both.contains(&format!("forja/run-{}", touch.id)), "{both}");
+
+    // The task's result waits for review: not listed, and a request naming it deletes nothing.
+    assert_eq!(cleanable(&mut acp.client).await, [touch.id]);
+    for ids in [vec![touch.id, run.id], Vec::new(), vec![9999]] {
+        assert_eq!(
+            error_code(&mut acp.client, IpcCommand::CleanResults { ids }).await,
+            ErrorCode::InvalidRequest
+        );
+    }
+    assert_eq!(branches(&acp), both);
+
+    let reject = IpcCommand::RejectWorkItem { id: item.id };
+    work_item(&mut acp.client, reject).await;
+    assert_eq!(cleanable(&mut acp.client).await, [run.id, touch.id]);
+    let clean = IpcCommand::CleanResults {
+        ids: vec![touch.id, run.id, run.id],
+    };
+    match acp.client.call(clean).await.unwrap() {
+        ResponseBody::Runs { runs } => {
+            assert_eq!(runs.len(), 2);
+            assert!(
+                runs.iter()
+                    .all(|run| run.result == Some(RunResult::Discarded))
+            );
+        }
+        other => panic!("unexpected clean response: {other:?}"),
+    }
+    assert_eq!(branches(&acp), "");
+    assert!(cleanable(&mut acp.client).await.is_empty());
+    assert_repository_clean(acp.repository.path(), &acp.head);
+    acp.stop().await;
+}

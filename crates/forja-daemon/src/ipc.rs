@@ -230,6 +230,29 @@ pub(crate) async fn serve(
                             return;
                         }
                     }
+                    Command::ListCleanableResults { limit } => {
+                        let result = store
+                            .cleanable_results(limit as usize)
+                            .await
+                            .map(without_file_lists);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Command::CleanResults { ids } => {
+                        let result = supervisor.clean_results(ids).await.map(without_file_lists);
+                        if connection
+                            .respond(&run_response(request_id, result))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Command::AddProject { path, name } => {
                         let result = store
                             .add_project(path, name)
@@ -410,6 +433,16 @@ async fn work_item_command(
             .map(|notes| ResponseBody::MemoryNotes { notes }),
         _ => unreachable!("matched work item and memory commands only"),
     }
+}
+
+/// File lists would not fit one frame; `GetRun` carries them.
+fn without_file_lists(mut runs: Vec<forja_core::Run>) -> ResponseBody {
+    for run in &mut runs {
+        if let Some(RunResult::Kept { files, .. }) = &mut run.result {
+            files.clear();
+        }
+    }
+    ResponseBody::Runs { runs }
 }
 
 /// A note the journal's redaction would mask is refused rather than stored: notes go to the
