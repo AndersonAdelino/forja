@@ -1,4 +1,5 @@
 mod acp;
+mod checks;
 mod cleanup;
 mod git;
 mod instance;
@@ -175,7 +176,15 @@ async fn run_daemon() -> io::Result<ExitCode> {
     if let Some(run) = store.handle().recover_runs().await? {
         logger.info(&format!("recovered orphan run {}; marked failed", run.id));
     }
+    match store.handle().recover_evidence().await {
+        Ok(0) => {}
+        Ok(count) => logger.info(&format!(
+            "{count} run(s) had checks running; marked interrupted"
+        )),
+        Err(error) => logger.info(&format!("could not recover running checks: {error}")),
+    }
     cleanup::recover(&store.handle(), &paths, &logger).await;
+    checks::sweep(&store.handle(), &paths, &logger).await;
     cleanup::compact_journal(&store.handle(), &logger).await;
 
     let raw_handle = guard.wait_handle();

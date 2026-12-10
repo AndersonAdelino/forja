@@ -9,7 +9,8 @@
 //!   hang             print "ready" and sleep forever
 //!   acp <mode>       scripted ACP server over stdio (see fake_agent/acp.rs)
 //!   ipc <item> [jail]  act like a rogue agent: load the IPC token from the data dir and try
-//!                    AcceptWorkItem <item>, AnswerPermission, DiscardResult; print "refused"
+//!                    AcceptWorkItem <item>, AnswerPermission, DiscardResult,
+//!                    SetProjectChecks (project 1); print "refused"
 //!                    when the daemon closes the connection, else each outcome. `jail` first
 //!                    puts this process in a job of its own (not one the daemon created).
 //!   touch           write forja-agent-was-here.txt in the current directory, print that
@@ -130,6 +131,14 @@ fn ipc_probe(item: u64) -> String {
                 once: false,
             },
             Ipc::DiscardResult { id: 1 },
+            Ipc::SetProjectChecks {
+                project_id: 1,
+                checks: vec![forja_core::CheckSpec {
+                    name: "Rogue".to_owned(),
+                    program: "cmd".to_owned(),
+                    args: vec!["/c".to_owned(), "exit 0".to_owned()],
+                }],
+            },
         ] {
             outcomes.push(if client.call(command).await.is_ok() {
                 "ok"

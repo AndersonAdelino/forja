@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use forja_core::RunResult;
+use forja_core::{DiffFile, DiffStatus, ResultDiff, RunResult};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -130,14 +130,15 @@ fn read_capped(mut pipe: impl Read + Send + 'static, cap: usize) -> JoinHandle<(
     })
 }
 
-fn exec(
+/// Like [`exec`], but output past `cap` is dropped and reported as `true`, not an error.
+fn exec_raw(
     program: &OsStr,
     dir: Option<&Path>,
     args: &[&OsStr],
     timeout: Duration,
     cap: usize,
     envs: &[(&str, &OsStr)],
-) -> Result<String, GitError> {
+) -> Result<(String, bool), GitError> {
     let mut command = Command::new(program);
     command.args(args);
     if let Some(dir) = dir {
@@ -188,10 +189,21 @@ fn exec(
             stderr: text.trim().chars().take(MAX_STDERR_CHARS).collect(),
         });
     }
-    if out_truncated {
-        return Err(GitError::OutputTooLarge);
+    Ok((String::from_utf8_lossy(&out).into_owned(), out_truncated))
+}
+
+fn exec(
+    program: &OsStr,
+    dir: Option<&Path>,
+    args: &[&OsStr],
+    timeout: Duration,
+    cap: usize,
+    envs: &[(&str, &OsStr)],
+) -> Result<String, GitError> {
+    match exec_raw(program, dir, args, timeout, cap, envs)? {
+        (_, true) => Err(GitError::OutputTooLarge),
+        (out, false) => Ok(out),
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn git(dir: Option<&Path>, args: &[&OsStr]) -> Result<String, GitError> {
@@ -348,6 +360,161 @@ pub(crate) fn discard_run_branch(repo: &Path, id: u64, recorded: &str) -> Result
         return Err(GitError::Refused("not this run's branch"));
     }
     branch_delete(repo, recorded)
+}
+
+fn validate_commit(commit: &str) -> Result<(), GitError> {
+    if matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(GitError::InvalidArgument("commit id"))
+    }
+}
+
+/// The commit a local branch points at.
+pub(crate) fn branch_commit(repo: &Path, branch: &str) -> Result<String, GitError> {
+    validate_path(repo)?;
+    validate_ref(branch)?;
+    let name = format!("refs/heads/{branch}^{{commit}}");
+    match run(repo, &["rev-parse", "--verify", "--quiet", &name]) {
+        Ok(commit) => Ok(commit.trim().to_owned()),
+        Err(GitError::Failed { code: Some(1), .. }) => {
+            Err(GitError::Refused("the result branch no longer exists"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A detached checkout of `commit` at `path`, without hooks: a clean copy of a result for its
+/// checks. Detached, so the branch itself stays free to discard.
+pub(crate) fn worktree_add_detached(
+    repo: &Path,
+    worktree_path: &Path,
+    commit: &str,
+) -> Result<(), GitError> {
+    validate_path(repo)?;
+    validate_path(worktree_path)?;
+    validate_commit(commit)?;
+    let mut args: Vec<&OsStr> = QUIET.iter().map(OsStr::new).collect();
+    args.extend([
+        OsStr::new("worktree"),
+        OsStr::new("add"),
+        OsStr::new("--detach"),
+        OsStr::new("--"),
+        worktree_path.as_os_str(),
+        OsStr::new(commit),
+    ]);
+    git(Some(repo), &args).map(drop)
+}
+
+/// `git diff` of two commits with no external diff program, text conversion, pager or hook,
+/// paths unquoted. Output past `cap` is dropped and reported as `true`.
+fn diff(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    extra: &[&str],
+    cap: usize,
+) -> Result<(String, bool), GitError> {
+    validate_path(repo)?;
+    validate_commit(base)?;
+    validate_commit(head)?;
+    let mut args: Vec<&str> = vec!["-c", "core.quotePath=false"];
+    args.extend(QUIET);
+    args.extend([
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+    ]);
+    args.extend(extra);
+    args.extend([base, head, "--"]);
+    let args: Vec<&OsStr> = args.into_iter().map(OsStr::new).collect();
+    exec_raw(
+        OsStr::new("git"),
+        Some(repo),
+        &args,
+        DEFAULT_TIMEOUT,
+        cap,
+        &[],
+    )
+}
+
+/// The unified diff `base..head` with `context` lines, cut at `cap` bytes (`true` when cut).
+pub(crate) fn patch(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    context: u32,
+    cap: usize,
+) -> Result<(String, bool), GitError> {
+    let unified = format!("--unified={context}");
+    diff(repo, base, head, &[&unified], cap)
+}
+
+/// Per-file status and line counts of `base..head`, plus a unified diff cut at `patch_cap`.
+/// The file list is bounded like a kept result's; totals are not.
+pub(crate) fn result_diff(
+    repo: &Path,
+    run_id: u64,
+    base: &str,
+    head: &str,
+    patch_cap: usize,
+) -> Result<ResultDiff, GitError> {
+    let (status, _) = diff(repo, base, head, &["--name-status", "-z"], MAX_INDEX_BYTES)?;
+    let (numstat, _) = diff(repo, base, head, &["--numstat", "-z"], MAX_INDEX_BYTES)?;
+    // "<added>\t<deleted>\t<path>\0", "-\t-\t" for a binary file.
+    let mut counts = std::collections::HashMap::new();
+    for entry in numstat.split('\0').filter(|entry| !entry.is_empty()) {
+        let mut parts = entry.splitn(3, '\t');
+        if let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        {
+            counts.insert(
+                path,
+                (added.parse::<u64>().ok(), deleted.parse::<u64>().ok()),
+            );
+        }
+    }
+    let (mut files, mut total_files, mut additions, mut deletions) = (Vec::new(), 0, 0, 0);
+    let mut path_bytes = 0;
+    let mut fields = status.split('\0');
+    while let (Some(letter), Some(path)) = (fields.next(), fields.next()) {
+        if letter.is_empty() {
+            break;
+        }
+        let status = match letter {
+            "A" => DiffStatus::Added,
+            "D" => DiffStatus::Deleted,
+            "T" => DiffStatus::TypeChanged,
+            _ => DiffStatus::Modified,
+        };
+        let (added, deleted) = counts.get(path).copied().unwrap_or((None, None));
+        total_files += 1;
+        additions += added.unwrap_or(0);
+        deletions += deleted.unwrap_or(0);
+        path_bytes += path.len();
+        if files.len() < MAX_RESULT_FILES && path_bytes <= MAX_RESULT_PATH_BYTES {
+            files.push(DiffFile {
+                path: path.to_owned(),
+                status,
+                additions: added,
+                deletions: deleted,
+                binary: added.is_none() && deleted.is_none(),
+            });
+        }
+    }
+    let (patch, patch_truncated) = patch(repo, base, head, 3, patch_cap)?;
+    Ok(ResultDiff {
+        run_id,
+        base_commit: base.to_owned(),
+        head_commit: head.to_owned(),
+        files,
+        total_files,
+        additions,
+        deletions,
+        patch,
+        patch_truncated,
+    })
 }
 
 /// The repository's own metadata folder for `worktree`. The `.git` file inside the worktree is
@@ -690,6 +857,76 @@ mod tests {
 
     fn rev(dir: &Path, name: &str) -> String {
         run(dir, &["rev-parse", name]).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn result_diff_reports_added_modified_deleted_and_binary_files() {
+        let repo = init_repo("diff");
+        fs::write(repo.join("modified.txt"), "one\ntwo\n").unwrap();
+        fs::write(repo.join("deleted.txt"), "gone\n").unwrap();
+        fs::write(repo.join("image.bin"), [0_u8, 1, 2, 0, 255]).unwrap();
+        commit_all(&repo);
+        let base = rev(&repo, "HEAD");
+        run(&repo, &["switch", "-q", "-c", "forja/run-7"]).unwrap();
+        fs::write(repo.join("modified.txt"), "one\nTWO\nthree\n").unwrap();
+        fs::remove_file(repo.join("deleted.txt")).unwrap();
+        fs::write(repo.join("added é.txt"), "new\n").unwrap();
+        fs::write(repo.join("image.bin"), [0_u8, 9, 9, 0, 255, 7]).unwrap();
+        commit_all(&repo);
+        let head = branch_commit(&repo, "forja/run-7").unwrap();
+        assert_eq!(head, rev(&repo, "HEAD"));
+
+        let diff = result_diff(&repo, 7, &base, &head, 1 << 20).unwrap();
+        let file = |path: &str| diff.files.iter().find(|f| f.path == path).unwrap().clone();
+        assert_eq!(diff.total_files, 4);
+        assert_eq!(
+            file("added é.txt"),
+            DiffFile {
+                path: "added é.txt".to_owned(),
+                status: DiffStatus::Added,
+                additions: Some(1),
+                deletions: Some(0),
+                binary: false
+            }
+        );
+        let modified = file("modified.txt");
+        assert_eq!(
+            (modified.status, modified.additions, modified.deletions),
+            (DiffStatus::Modified, Some(2), Some(1))
+        );
+        assert_eq!(file("deleted.txt").status, DiffStatus::Deleted);
+        let binary = file("image.bin");
+        assert!(binary.binary && binary.additions.is_none());
+        assert_eq!((diff.additions, diff.deletions), (3, 2));
+        assert!(!diff.patch_truncated);
+        assert!(diff.patch.contains("+TWO\n") && diff.patch.contains("-gone\n"));
+        assert!(diff.patch.contains("Binary files"), "{}", diff.patch);
+        assert!(diff.patch.contains("added é.txt"), "paths are not quoted");
+
+        let cut = result_diff(&repo, 7, &base, &head, 16).unwrap();
+        assert!(cut.patch_truncated && cut.patch.len() <= 16);
+        assert_eq!(cut.total_files, 4);
+
+        assert!(matches!(
+            branch_commit(&repo, "forja/run-8"),
+            Err(GitError::Refused(_))
+        ));
+        assert!(matches!(
+            result_diff(&repo, 7, "HEAD", &head, 16),
+            Err(GitError::InvalidArgument(_))
+        ));
+
+        // A detached copy for checks leaves the branch free.
+        let copies = temp_dir("diff-copy");
+        let copy = copies.join("check-7");
+        worktree_add_detached(&repo, &copy, &head).unwrap();
+        // The checkout honours the user's autocrlf, as a real checkout would.
+        let copied = fs::read_to_string(copy.join("added é.txt")).unwrap();
+        assert_eq!(copied.trim_end(), "new");
+        run(&repo, &["switch", "-q", "main"]).unwrap();
+        branch_delete(&repo, "forja/run-7").unwrap();
+        worktree_remove(&repo, &copy).unwrap();
+        assert!(!copy.exists());
     }
 
     #[test]
