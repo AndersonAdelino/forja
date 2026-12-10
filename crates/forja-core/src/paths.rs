@@ -201,6 +201,11 @@ impl AppPaths {
     pub fn worktrees_dir(&self) -> PathBuf {
         self.root().join("worktrees")
     }
+
+    /// Database copies taken before a schema migration.
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root().join("backups")
+    }
 }
 
 #[cfg(all(test, windows))]
