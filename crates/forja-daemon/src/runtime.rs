@@ -33,8 +33,23 @@ pub(crate) struct StartSpec {
     pub(crate) executable: PathBuf,
     pub(crate) args: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
-    /// Added on top of the daemon's own environment.
+    /// Added on top of [`agent_env`].
     pub(crate) env: Vec<(OsString, OsString)>,
+}
+
+/// The environment an agent (or a check) starts with: the daemon's, minus everything Forja's
+/// own (`FORJA_*`) and git's redirections (`GIT_*`). A denylist, not an allowlist: the user's
+/// provider keys and tool settings have open-ended names (`ANTHROPIC_API_KEY`, `OPENCODE_*`,
+/// proxies, `NODE_*`) and must keep working; Forja keeps its own settings under one prefix
+/// and never puts secrets (the IPC token) in the environment. See docs/SECURITY.md.
+pub(crate) fn agent_env(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    vars.filter(|(key, _)| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        !key.starts_with("GIT_") && !key.starts_with("FORJA_")
+    })
+    .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +139,8 @@ impl Runtime for FakeAgentRuntime {
         let mut command = Command::new(&spec.executable);
         command
             .args(&spec.args)
+            .env_clear()
+            .envs(agent_env(std::env::vars_os()))
             .envs(spec.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

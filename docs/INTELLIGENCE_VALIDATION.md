@@ -15,7 +15,7 @@ Machine: Windows 11 Home build 26300, WebView2 158.0.4370.61, Rust 1.100.1, git 
 
 Installer: 3,220,895 bytes, SHA-256 `a08948ceebe06fd9cac1cb2f60aebc40aaeb1a7f99957fe067fd782bb4231e84`, unsigned. Built with `pnpm --dir apps/desktop tauri build` (the sidecar step builds the real `forjad.exe` and `fake-agent.exe`; `scripts/build-sidecar.ps1` now honors `CARGO_TARGET_DIR`).
 
-The smoke test opens the app window briefly and needs no LLM and no login: `FORJA_OPENCODE_PATH` points at `fake-agent.exe` and `FORJA_FAKE_ACP_MODE=demo` (message, tool call, one edit permission, outcome).
+The smoke test opens the app window briefly and needs no LLM and no login: `FORJA_OPENCODE_PATH` points at `fake-agent.exe` and `FAKE_ACP_MODE=demo` (message, tool call, one edit permission, outcome).
 
 ## Real end-to-end run (real opencode, through UI, Tauri and daemon)
 
