@@ -23,7 +23,8 @@
 //! `session/cancel`), chatty (a message every 200 ms, forever), crashprompt (exit 9 mid
 //! prompt), garbage (floods non-JSON lines), longline (one 1.1 MiB line).
 //! When the mode is `--cwd` (the daemon starts this binary as `opencode acp --cwd`), the
-//! environment variable FORJA_FAKE_ACP_MODE picks the mode.
+//! environment variable FAKE_ACP_MODE picks the mode (not FORJA_*: the daemon strips those).
+//! envnames: says the names (never the values) of its environment variables.
 use std::io::{self, BufRead, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, ExitCode};
@@ -53,7 +54,7 @@ fn reply(id: &Value, result: Value) {
 }
 
 pub fn run(mode: &str) -> ExitCode {
-    let from_env = std::env::var("FORJA_FAKE_ACP_MODE").ok();
+    let from_env = std::env::var("FAKE_ACP_MODE").ok();
     let mode = match from_env.as_deref() {
         Some(picked) if mode == "--cwd" => picked,
         _ => mode,
@@ -174,6 +175,14 @@ fn prompting(
         }
         // "--cwd" is argv[2] when the daemon starts this binary as if it were `opencode acp --cwd`.
         "echo" | "--cwd" => chunk(&format!("model={model};prompt={prompt};cwd={cwd}")),
+        // Names of its environment variables, sorted; never their values.
+        "envnames" => {
+            let mut names: Vec<String> = std::env::vars_os()
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            chunk(&format!("env={}", names.join(",")));
+        }
         // Leaves work behind, so the run keeps a result branch.
         "write" => {
             let written = std::fs::write(std::path::Path::new(cwd).join("hello.txt"), "hello");

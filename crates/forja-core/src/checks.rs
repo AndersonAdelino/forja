@@ -614,12 +614,27 @@ mod tests {
         evidence.checks[0].status = CheckStatus::Passed;
         evidence.checks[1].status = CheckStatus::Running;
         assert!(save(&mut db, &evidence).unwrap());
+        // While checks run the item cannot be accepted (a plain conflict), only rejected.
+        let refused = crate::work_items::decide(&mut db, item.id, true).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            refused.to_string(),
+            "checks are still running on this result"
+        );
+        let other = crate::work_items::create(&mut db, employee.id, "Other", "").unwrap();
+        let second = runs::start(&mut db, &crate::Scenario::Hang, Some(other.id)).unwrap();
+        runs::set_worktree(&db, second.id, project.id, "forja/run-3", "w", "abc").unwrap();
+        runs::set_result(&db, second.id, &kept()).unwrap();
+        begin(&mut db, second.id).unwrap().unwrap();
+        end(&mut db, second.id);
+        let rejected = crate::work_items::decide(&mut db, other.id, false).unwrap();
+        assert_eq!(rejected.state, crate::WorkItemState::Rejected);
         drop(db);
 
         // The daemon died while the check ran: a restart reads it back and interrupts it.
         let mut db = open(&database);
         assert_eq!(get(&db, run.id).unwrap().checks, evidence.checks);
-        assert_eq!(recover(&mut db).unwrap(), 1);
+        assert_eq!(recover(&mut db).unwrap(), 2);
         let after = get(&db, run.id).unwrap();
         assert_eq!(after.state, EvidenceState::Interrupted);
         assert_eq!(after.error.as_deref(), Some(INTERRUPTED_REASON));
@@ -629,6 +644,9 @@ mod tests {
         assert!(!save(&mut db, &evidence).unwrap());
         assert_eq!(recover(&mut db).unwrap(), 0);
         assert_eq!(get(&db, plain.id).unwrap_err().kind(), ErrorKind::NotFound);
+        // Interrupted evidence no longer holds the decision.
+        let accepted = crate::work_items::decide(&mut db, item.id, true).unwrap();
+        assert_eq!(accepted.state, crate::WorkItemState::Accepted);
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
     }

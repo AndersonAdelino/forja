@@ -190,6 +190,19 @@ pub(crate) fn decide(connection: &mut Connection, id: u64, accept: bool) -> io::
     if get(&transaction, id)?.state != WorkItemState::Review {
         return Err(conflict("only a work item in review can be decided"));
     }
+    // The evidence gate (FOR-43): no acceptance before Forja's own checks have finished.
+    // Rejecting needs no evidence and stays allowed.
+    let checking: bool = transaction
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM run_evidence e JOIN runs r ON r.id = e.run_id
+                 WHERE r.work_item_id = ?1 AND e.state = 'running')",
+            params![id_to_sql(id)?],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if accept && checking {
+        return Err(conflict("checks are still running on this result"));
+    }
     set_state(&transaction, id_to_sql(id)?, state, now)?;
     let item = get(&transaction, id)?;
     transaction.commit().map_err(sql_error)?;

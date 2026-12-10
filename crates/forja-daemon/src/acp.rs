@@ -131,6 +131,8 @@ impl Runtime for AcpRuntime {
         let mut command = Command::new(&spec.executable);
         command
             .args(&spec.args)
+            .env_clear()
+            .envs(crate::runtime::agent_env(std::env::vars_os()))
             .envs(spec.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

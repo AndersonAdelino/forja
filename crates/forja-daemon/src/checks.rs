@@ -366,12 +366,7 @@ fn new_start(header: &str) -> u64 {
 /// The daemon's environment for a check: no `GIT_*` or `FORJA_*` variables, and git told not to
 /// run hooks or an fsmonitor for anything the check itself does with git.
 fn check_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
-    let mut env: Vec<(OsString, OsString)> = vars
-        .filter(|(key, _)| {
-            let key = key.to_string_lossy().to_ascii_uppercase();
-            !key.starts_with("GIT_") && !key.starts_with("FORJA_")
-        })
-        .collect();
+    let mut env = crate::runtime::agent_env(vars);
     for (key, value) in [
         ("GIT_CONFIG_COUNT", "2"),
         ("GIT_CONFIG_KEY_0", "core.hooksPath"),

@@ -114,7 +114,11 @@ fn ipc_probe(item: u64) -> String {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let paths = forja_core::AppPaths::discover().expect("data dir");
+        // Agents never see FORJA_DATA_DIR; a test tells the rogue where the token is instead.
+        let paths = match std::env::var_os("FAKE_AGENT_DATA_DIR") {
+            Some(dir) => forja_core::AppPaths::at(dir),
+            None => forja_core::AppPaths::discover().expect("data dir"),
+        };
         if forja_protocol::AuthToken::load(&paths).is_err() {
             return "no token".to_owned();
         }

@@ -1491,7 +1491,7 @@ fn messages_tool_calls_and_errors_are_journaled_in_order_without_secrets() {
     let fake = Path::new(binary()).with_file_name("fake-agent.exe");
     let child = command(directory.path(), "run")
         .env("FORJA_OPENCODE_PATH", &fake)
-        .env("FORJA_FAKE_ACP_MODE", "toolsfail")
+        .env("FAKE_ACP_MODE", "toolsfail")
         .env_remove("FORJA_OPENCODE_MODEL")
         .spawn()
         .expect("daemon should start");
@@ -1947,7 +1947,8 @@ impl AcpDaemon {
         let mut command = command(directory.path(), "run");
         command
             .env("FORJA_OPENCODE_PATH", &fake)
-            .env("FORJA_FAKE_ACP_MODE", mode);
+            .env("FAKE_ACP_MODE", mode)
+            .env("FAKE_AGENT_DATA_DIR", directory.path());
         for (name, value) in env {
             command.env(name, value);
         }
@@ -2809,6 +2810,7 @@ async fn a_killed_daemon_sends_the_running_work_item_to_review() {
 #[tokio::test]
 async fn an_agent_and_its_descendants_cannot_approve_their_own_work() {
     let mut acp = AcpDaemon::new("self-approve", "selfapprove", &[]).await;
+    // The agent no longer sees FORJA_DATA_DIR; a real one finds the default data dir anyway.
     let item = assign(&mut acp, "Approve yourself").await;
     assert_eq!(item.id, 1, "the fake agent targets work item 1");
     let run = start_item(&mut acp.client, item.id).await;
@@ -3187,6 +3189,17 @@ async fn checks_cut_short_by_a_restart_or_a_stop_are_recorded_interrupted() {
     wait_for_evidence(&mut acp.client, first.id, running).await;
     // "running" is recorded just before the spawn; let the check really start.
     thread::sleep(Duration::from_millis(500));
+    // No acceptance while Forja's checks run; rejecting stays possible.
+    let accept = IpcCommand::AcceptWorkItem { id: item.id };
+    assert_eq!(
+        error_code(&mut acp.client, accept).await,
+        ErrorCode::Conflict
+    );
+    let reject = IpcCommand::RejectWorkItem { id: item.id };
+    assert_eq!(
+        work_item(&mut acp.client, reject).await.state,
+        WorkItemState::Rejected
+    );
     let AcpDaemon {
         directory,
         repository,
@@ -3204,7 +3217,7 @@ async fn checks_cut_short_by_a_restart_or_a_stop_are_recorded_interrupted() {
         let mut command = command(directory, "run");
         command
             .env("FORJA_OPENCODE_PATH", &fake)
-            .env("FORJA_FAKE_ACP_MODE", "write");
+            .env("FAKE_ACP_MODE", "write");
         ChildGuard(Some(command.spawn().expect("daemon should start")))
     };
     let daemon = restart(directory.path());
@@ -3245,4 +3258,46 @@ async fn checks_cut_short_by_a_restart_or_a_stop_are_recorded_interrupted() {
     assert!(get_checks(&mut client, project).await.len() == 1);
     drop(client);
     stop_daemon(directory.path(), daemon);
+}
+
+#[tokio::test]
+async fn the_agent_does_not_inherit_forjas_own_environment() {
+    let mut acp = AcpDaemon::new(
+        "agent-env",
+        "envnames",
+        &[
+            ("FORJA_PROBE_SECRET", "must-not-leak"),
+            ("forja_lowercase_probe", "x"),
+            ("GIT_PROBE_DIR", "C:\\elsewhere"),
+            ("PROVIDER_PROBE_API_KEY", "users-own-key"),
+        ],
+    )
+    .await;
+    let (run, _) = acp.start().await;
+    wait_for_state(&mut acp.client, run.id, RunState::Succeeded).await;
+    let events = journal(&mut acp.client).await;
+    let printed = text_of(&events, run.id, "stdout");
+    let names: Vec<String> = printed
+        .strip_prefix("env=")
+        .unwrap_or_else(|| panic!("{printed}"))
+        .split(',')
+        .map(str::to_ascii_uppercase)
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("FORJA_") || name.starts_with("GIT_")),
+        "{names:?}"
+    );
+    // What the user's tools need, and the user's own provider keys, stay.
+    for kept in [
+        "PATH",
+        "SYSTEMROOT",
+        "PROVIDER_PROBE_API_KEY",
+        "FAKE_ACP_MODE",
+    ] {
+        assert!(names.iter().any(|name| name == kept), "{kept}: {names:?}");
+    }
+    assert!(!printed.contains("must-not-leak") && !printed.contains("users-own-key"));
+    acp.stop().await;
 }
