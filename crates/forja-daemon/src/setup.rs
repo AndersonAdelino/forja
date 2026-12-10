@@ -1,9 +1,10 @@
 //! First-run setup (FOR-47): is Git there, is OpenCode there, is OpenCode logged in, and
 //! turning a plain folder into a repository on the human's request.
 //!
-//! The login check runs `opencode auth list` and reads only the two totals it prints
-//! ("N credentials", "N environment variables"). It never opens OpenCode's credential store,
-//! makes no model call, and never logs or keeps the output.
+//! The login check runs `opencode auth list` and reads only whether anything is listed: the
+//! two totals OpenCode 1 prints ("N credentials", "N environment variables"), or the length of
+//! the JSON list OpenCode 2 prints with `--format json`. It never opens OpenCode's credential
+//! store, makes no model call, and never logs or keeps the output.
 
 use std::ffi::OsStr;
 use std::io;
@@ -53,9 +54,21 @@ fn check() -> SetupStatus {
                 SetupReason::Unknown,
             ),
             Ok(exe) => {
-                let version = scope.spawn(|| run_opencode(exe, &["--version"]));
-                let login = run_opencode(exe, &["auth", "list"]);
-                let version = version.join().unwrap_or(Err(GitError::Timeout));
+                // The version decides how to ask about the login, so these two run in turn.
+                let version = run_opencode(exe, &["--version"]);
+                let v2 = version
+                    .as_deref()
+                    .ok()
+                    .and_then(parse_version)
+                    .is_some_and(|version| !version.starts_with("1."));
+                // OpenCode 2 would otherwise start its shared background server and leave it
+                // running (measured: 240 MB); `--standalone` keeps the check self-contained.
+                // OpenCode 1 refuses that flag.
+                let login = if v2 {
+                    run_opencode(exe, &["auth", "list", "--standalone", "--format", "json"])
+                } else {
+                    run_opencode(exe, &["auth", "list"])
+                };
                 opencode_status(exe, version, login)
             }
         };
@@ -126,9 +139,11 @@ fn opencode_status(
     (tool(SetupReason::Ready, Some(exe), Some(version)), login)
 }
 
-/// The first line, when it looks like a version (digits, letters, `.`, `-`, `+`).
+/// The first line, when it looks like a version (digits, letters, `.`, `-`, `+`). OpenCode 2
+/// prints `opencode v2.5.1`; that prefix is dropped.
 fn parse_version(out: &str) -> Option<String> {
     let line = out.lines().next()?.trim();
+    let line = line.strip_prefix("opencode v").unwrap_or(line);
     let plausible = !line.is_empty()
         && line.chars().count() <= MAX_VERSION_CHARS
         && line.starts_with(|c: char| c.is_ascii_digit())
@@ -139,9 +154,13 @@ fn parse_version(out: &str) -> Option<String> {
 }
 
 /// `Some(true)` when `opencode auth list` reports at least one stored credential or provider
-/// environment variable, `Some(false)` when it reports none, `None` when the totals are not
-/// there (another format: do not guess). Reads only the totals, never provider lines.
+/// environment variable, `Some(false)` when it reports none, `None` when the format is not
+/// known (do not guess). OpenCode 1: reads only the totals, never provider lines. OpenCode 2
+/// (`--format json`): a list with one entry per provider; only its length is used.
 fn parse_auth_list(out: &str) -> Option<bool> {
+    if let Ok(serde_json::Value::Array(providers)) = serde_json::from_str(out.trim()) {
+        return Some(!providers.is_empty());
+    }
     let mut credentials = None;
     let mut variables = 0_u64;
     for line in strip_ansi(out).lines() {
@@ -228,6 +247,11 @@ mod tests {
     const LOGGED_IN: &str = "\u{1b}[90m\u{250c}\u{1b}[39m  Credentials \u{1b}[90m~\\.local\\share\\opencode\\auth.json\n\u{1b}[90m\u{2502}\u{1b}[39m\n\u{1b}[34m\u{25cf}\u{1b}[39m  OpenCode Go \u{1b}[90mapi\n\u{1b}[90m\u{2502}\u{1b}[39m\n\u{1b}[90m\u{2514}\u{1b}[39m  1 credentials\n\n\u{1b}[90m\u{250c}\u{1b}[39m  Environment\n\u{1b}[90m\u{2502}\u{1b}[39m\n\u{1b}[34m\u{25cf}\u{1b}[39m  OpenRouter \u{1b}[90mOPENROUTER_API_KEY\n\u{1b}[90m\u{2502}\u{1b}[39m\n\u{1b}[90m\u{2514}\u{1b}[39m  1 environment variables\n";
     /// Same version with an empty data folder and `NO_COLOR=1`.
     const LOGGED_OUT: &str = "\u{250c}  Credentials \u{1b}[90m~\\x\\opencode\\auth.json\n\u{2502}\n\u{2514}  0 credentials\n\n";
+    /// `opencode auth list --standalone --format json` of opencode 2.5.1, empty data folder,
+    /// one provider variable set (its name is listed, never its value).
+    const V2_ENV_ONLY: &str = "[\r\n  {\r\n    \"id\": \"nvidia\",\r\n    \"name\": \"Nvidia\",\r\n    \"connections\": [\r\n      {\r\n        \"type\": \"env\",\r\n        \"name\": \"NVIDIA_API_KEY\"\r\n      }\r\n    ]\r\n  }\r\n]\r\n";
+    /// The same, nothing configured.
+    const V2_LOGGED_OUT: &str = "[]\r\n";
 
     #[test]
     fn auth_list_totals_decide_the_login() {
@@ -237,12 +261,18 @@ mod tests {
         let env_only = "\u{2514}  0 credentials\n\u{2514}  2 environment variables\n";
         assert_eq!(parse_auth_list(env_only), Some(true));
         assert_eq!(parse_auth_list("\u{2514}  1 credential\n"), Some(true));
+        assert_eq!(parse_auth_list(V2_ENV_ONLY), Some(true));
+        assert_eq!(parse_auth_list(V2_LOGGED_OUT), Some(false));
         // Unknown formats are not guessed.
         for odd in [
             "",
             "error: something",
             "Credentials\n",
             "\u{2514}  x credentials\n",
+            // OpenCode 2's text format (without `--format json`) has no totals.
+            "No authenticated integrations\r\n",
+            "Nvidia   NVIDIA_API_KEY   environment\r\n",
+            "{}",
         ] {
             assert_eq!(parse_auth_list(odd), None, "{odd:?}");
         }
@@ -252,10 +282,22 @@ mod tests {
     fn versions_must_look_like_versions() {
         assert_eq!(parse_version("1.19.6\n").as_deref(), Some("1.19.6"));
         assert_eq!(
+            parse_version("opencode v2.5.1\r\n").as_deref(),
+            Some("2.5.1")
+        );
+        assert_eq!(
             parse_version("2.54.0.windows.1").as_deref(),
             Some("2.54.0.windows.1")
         );
-        for odd in ["", "\n", "error: no", "v1.0", "1.0 extra", &"1".repeat(65)] {
+        for odd in [
+            "",
+            "\n",
+            "error: no",
+            "v1.0",
+            "1.0 extra",
+            "opencode v",
+            &"1".repeat(65),
+        ] {
             assert_eq!(parse_version(odd), None, "{odd:?}");
         }
     }
@@ -270,6 +312,11 @@ mod tests {
         assert_eq!(login, SetupReason::NotLoggedIn);
         let (_, login) = opencode_status(exe, ok("1.19.6"), ok(LOGGED_IN));
         assert_eq!(login, SetupReason::Ready);
+        let (tool, login) = opencode_status(exe, ok("opencode v2.5.1\r\n"), ok(V2_LOGGED_OUT));
+        assert_eq!(
+            (tool.version.as_deref(), login),
+            (Some("2.5.1"), SetupReason::NotLoggedIn)
+        );
         let (_, login) = opencode_status(exe, ok("1.19.6"), Err(GitError::Timeout));
         assert_eq!(login, SetupReason::Unknown);
         let (tool, login) = opencode_status(exe, Err(GitError::Timeout), ok(LOGGED_IN));

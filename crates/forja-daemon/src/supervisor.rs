@@ -14,7 +14,7 @@ use forja_protocol::PendingPermission;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::acp::{AcpRuntime, Limits, model_from_env, resolve_opencode};
+use crate::acp::{AcpRuntime, Limits, model_from_env, opencode_spec, resolve_opencode};
 use crate::checks::Checks;
 use crate::cleanup::{self, Target};
 use crate::git;
@@ -434,12 +434,7 @@ impl Supervisor {
             }
             Agent::OpenCode { exe, prompt, mode } => {
                 let cwd = cwd.ok_or_else(|| io::Error::other("no worktree for the agent"))?;
-                let spec = StartSpec {
-                    executable: exe,
-                    args: vec!["acp".into(), "--cwd".into(), cwd.clone().into_os_string()],
-                    cwd: Some(cwd),
-                    env: Vec::new(),
-                };
+                let spec = opencode_spec(exe, cwd);
                 let runtime = AcpRuntime {
                     model: model_from_env(),
                     limits: Limits::from_env(),

@@ -102,7 +102,7 @@ T3 Code is MIT (GitHub licence API); nothing was copied. Check again before borr
 
 ## Decisions
 
-1. Spawn `opencode.exe` directly, argv `["acp","--cwd",<worktree>]`, no shell; the path comes from configuration, discovered by resolving the npm shim directory.
+1. Spawn `opencode.exe` directly, argv `["acp","--cwd",<worktree>]`, no shell; the path comes from configuration, discovered by resolving the npm shim directory. (Superseded by the FOR-52 addendum: argv `["acp"]` with the process directory set, because OpenCode 2 refuses `--cwd`.)
 2. Speak ACP v1; offer the highest known version and honor the version in the reply.
 3. Select model with `session/set_config_option` using ids from the `configOptions` of `session/new`; do not hard-code the model list (430 entries).
 4. Permission handling by `kind`, default reject, no automatic `allow_always`; isolation by worktree.
@@ -115,3 +115,57 @@ T3 Code is MIT (GitHub licence API); nothing was copied. Check again before borr
 - Protocol v2 fallback path and the `cancelled` permission outcome were not exercised.
 - No test of crashes, not-logged-in state, MCP servers, `fs/*` or `terminal/*` client capabilities, `session/load` or resume.
 - The spike is not production code and has no automated test; it only runs against a real, logged-in opencode.
+
+## Addendum: OpenCode 2 (FOR-52, v0.0.6)
+
+Date: 2026-12-09. OpenCode 2 ships as npm `@opencode/cli` (measured: 2.5.1, Windows x64 binary 264 MB unpacked). The user's OpenCode 1.19.6 (npm `opencode-ai`, logged in) stayed installed and untouched.
+
+### Safety: how 2.5.1 was run
+
+- The OpenCode docs (`migrate-v1`, `cli/providers`) say V2 reads the same config files as V1, migrates V1 session history into its database, and imports `auth.json` into SQLite. Running 2.x against the user's data folders could therefore rewrite them. It was never run that way.
+- The package was fetched with `npm pack` (no install, no postinstall), the binary extracted to a temp folder, and every run had `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP` pointing at empty temp folders (`opencode debug paths` confirmed db, data, config, state, cache and tmp all inside them). So 2.x was logged out. Prompts used the anonymous free model `opencode/deepseek-v4.1-flash-free` (cost USD 0). Everything was deleted afterwards.
+- One check of the shim used `npm install -g --prefix <temp> --ignore-scripts --omit=optional`.
+
+### What differs from 1.19.6 (measured on 2.5.1)
+
+| Item | 1.19.6 | 2.5.1 | Forja change |
+|---|---|---|---|
+| `--version` | `1.19.6` | `opencode v2.5.1` | `parse_version` drops the `opencode v` prefix |
+| `acp --cwd <dir>` | accepted | `Unrecognized flag: --cwd`, help text on stdout, exit 1 | argv is now `["acp"]` for both; the process directory and `session/new.cwd` carry the folder. 1.19.6 re-checked without `--cwd`: prompt, permission and cancel tests pass |
+| `acp` flags | `--cwd --pure --port --hostname --mdns --cors --print-logs --log-level` | `--login` plus globals | none needed |
+| Write outside the cwd | asks (`session/request_permission`) | **does not ask**: the file was written. Docs: V2 allows `external_directory` by default | Forja sets `OPENCODE_CONFIG_CONTENT={"permission":{"external_directory":"ask"}}` (1.x form; 2.x normalizes it) unless the user already set that variable. With it, 2.5.1 asks again (measured) |
+| Permission request shape | `toolCall.kind:"other"`, `rawInput{filepath,parentDir}` | `toolCall.kind:"edit"`, `name:"write"`, `locations[{path}]`, `rawInput{content,path}`; same three options and ids | none (handled by `kind`) |
+| Turn after a `reject_once` | `end_turn` | `stopReason:"cancelled"` | a `cancelled` stop with no cancel requested and a denial in the run is now a failed run "the agent stopped after a permission was denied" (fake mode `permdenyv2`) |
+| `auth list` | colour text with totals `N credentials`, `N environment variables` | one line per provider (`Nvidia  NVIDIA_API_KEY  environment`) or `No authenticated integrations`; no totals. `--format json`: `[]` or `[{id,name,connections[{type:"env",name}]}]` | for 2.x Forja runs `auth list --standalone --format json` and uses only the list length |
+| `auth list` without `--standalone` | n/a | starts the shared background service and leaves it running (240 MB, `~/.local/state/opencode/service.json`) | `--standalone` (1.19.6 refuses that flag with exit 1, so the version is read first; the two checks now run in turn) |
+
+Same as 1.19.6: `initialize` with `protocolVersion: 2` answers `protocolVersion: 1`; `agentInfo {name:"OpenCode", version:"2.5.1"}`; same `authMethods`; extra `sessionCapabilities.additionalDirectories`, `delete`, `_meta.steering`. `session/new` returns `sessionId` and `configOptions` with `model` (default `opencode/big-pickle`, 13 options when logged out) and `mode` (`build`, `plan`). `session/set_config_option` works the same; an unknown model is a JSON-RPC error `-32602 "Invalid params: model not found: opencode-go/deepseek-v4.1-flash"`, which fails the Forja run (it does not silently use another model). Updates: same kinds plus `session_info_update` (session title); `tool_call` carries a `name`. `session/cancel` answered `cancelled` (no `usage`). Closing stdin exits with code 0. `acp` started no background service and left no process.
+
+### Timings (2.5.1, debug spike, temp folders, free model)
+
+| Step | 2.5.1 |
+|---|---|
+| `--version` | 0.43 to 0.47 s (1.19.6: 1.6 s) |
+| `initialize` | 1.5 to 1.9 s |
+| `session/new` | 2.4 to 3.4 s |
+| `session/prompt` "reply with the word ok" | 2.1 s; through Forja's runtime, first text 8.0 s from start |
+| cancel to `cancelled` | 50 ms (spike), 105 ms (Forja test) |
+| exit after stdin close | 50 to 100 ms |
+| `auth list --standalone --format json` | 4.5 to 7.2 s; whole setup check 4.2 s (1.19.6: 3.8 s) |
+
+### Discovery on Windows
+
+- npm global: `%APPDATA%\npm\opencode.cmd` (and `opencode2.cmd`, `.ps1`) with the same shim text as 1.x, pointing at `node_modules\@opencode\cli\bin\opencode.exe`. Already resolved by FOR-47's code; a fixture with the real text is now in the tests.
+- With scripts disabled, that `opencode.exe` is a 229-byte placeholder that prints an error; setup then shows OpenCode as not working.
+- Not verified: the `https://opencode.ai/v2/install` bash script (`$HOME/.opencode/bin`) and the standalone zip (any folder: PATH or `FORJA_OPENCODE_PATH`). The docs say 1 and 2 no longer install side by side and Windows package managers are unsupported.
+
+### Evidence
+
+- 2.5.1, temp folders: `cargo test -p forja-daemon --bin forjad -- --ignored real_opencode` with `FORJA_OPENCODE_PATH` at the temp binary and `FORJA_OPENCODE_MODEL=opencode/deepseek-v4.1-flash-free`: 4 passed (tiny prompt `ok`, cancel, permission asked and denied with the file not written, setup `Ready 2.5.1 / NotLoggedIn`).
+- 1.19.6, the user's login, default `opencode-go/deepseek-v4.1-flash`: the same 4 passed (3 tiny paid calls; setup `Ready 1.19.6 / Ready`).
+
+### Not verified
+
+- Anything logged in on 2.x: the JSON of `auth list` with a stored credential, `opencode-go/*` models, the user's config and agents under 2.x, and whether `OPENCODE_CONFIG_CONTENT` still wins over an `external_directory: allow` rule in the user's global, project or system config (system config outranks user files in the docs). A logged-in probe needs either the user's consent to let 2.x migrate their real data (back up `~/.local/share/opencode` and `~/.config/opencode` first) or a fresh `opencode auth login` inside the temp folders.
+- Child processes of 2.x tools (shell, LSP) under the Job Object; MCP servers; `session/load`.
+- Other 2.x versions; only 2.5.1 was measured.

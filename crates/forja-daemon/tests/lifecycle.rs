@@ -1490,7 +1490,7 @@ fn the_opencode_runtime_runs_a_prompt_in_the_worktree_with_a_scripted_server() {
     let directory = TestDirectory::new("acp");
     let repository = TestDirectory::new("acp-repository");
     let head = make_repository(repository.path());
-    // The fake agent answers `acp --cwd <dir>` like a scripted ACP server (no LLM, no network).
+    // The fake agent answers `acp` (started in the worktree) like a scripted ACP server (no LLM, no network).
     let fake = Path::new(binary()).with_file_name("fake-agent.exe");
     let child = command(directory.path(), "run")
         .env("FORJA_OPENCODE_PATH", &fake)

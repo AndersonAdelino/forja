@@ -196,6 +196,7 @@ impl Runtime for AcpRuntime {
                 started: now,
                 last: now,
                 cancelling: false,
+                denied: false,
                 kill_now: kill_now.clone(),
                 book: book.clone(),
                 mode: self.mode,
@@ -476,6 +477,8 @@ struct Driver {
     last: Instant,
     /// A cancel was requested; `session/cancel` is sent once a session exists.
     cancelling: bool,
+    /// A permission request was answered with anything but an allow.
+    denied: bool,
     /// Tells the waiter to kill the tree now: the run is over and nothing will clean up.
     kill_now: Arc<AtomicBool>,
     /// Permission requests waiting for a human.
@@ -538,6 +541,11 @@ impl Driver {
             .map_err(|e| failure("session/prompt", &e))?;
         Ok(match result["stopReason"].as_str() {
             Some("end_turn") => Outcome::Completed,
+            // OpenCode 2 ends the turn `cancelled` when a permission is refused (1.x went on to
+            // `end_turn`). Nobody cancelled this run, so it is a failure with that reason.
+            Some("cancelled") if self.denied && !self.cancelling => {
+                Outcome::Failed("the agent stopped after a permission was denied".to_owned())
+            }
             Some("cancelled") => Outcome::Cancelled("the agent reported cancelled".to_owned()),
             // Agent text, like an error message: bounded and masked before it is a reason.
             other => Outcome::Failed(format!(
@@ -731,6 +739,7 @@ impl Driver {
         };
         self.last = Instant::now();
         let written = self.write(&json!({"jsonrpc": "2.0", "id": entry.rpc_id, "result": result}));
+        self.denied |= !allowed;
         let decision = if allowed { "allowed" } else { "denied" };
         let _ = self.events.send(Event::PermissionRequest(note(
             &entry.id, &entry.ask, decision, source,
@@ -1030,6 +1039,27 @@ fn shim_target(dir: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Inline OpenCode config that asks before any access outside the session's directory.
+/// OpenCode 1 asks by default; OpenCode 2 allows it by default (measured, ADR 0002 addendum).
+/// Written in the 1.x form, which 2.x also reads.
+const ASK_OUTSIDE: &str = r#"{"permission":{"external_directory":"ask"}}"#;
+
+/// How to start `opencode acp` for a run in `cwd`. No `--cwd` flag: OpenCode 2 refuses it,
+/// and both versions take the process directory (plus `session/new`'s `cwd`). An inline config
+/// the user set themselves is left alone (ponytail: not merged; it rarely exists).
+pub(crate) fn opencode_spec(executable: PathBuf, cwd: PathBuf) -> StartSpec {
+    let mut env = Vec::new();
+    if std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none() {
+        env.push(("OPENCODE_CONFIG_CONTENT".into(), ASK_OUTSIDE.into()));
+    }
+    StartSpec {
+        executable,
+        args: vec!["acp".into()],
+        cwd: Some(cwd),
+        env,
+    }
+}
+
 /// The model for a run: `FORJA_OPENCODE_MODEL` or the default.
 pub(crate) fn model_from_env() -> String {
     std::env::var("FORJA_OPENCODE_MODEL")
@@ -1284,6 +1314,34 @@ mod tests {
     fn cancelled_stop_reason_is_a_cancelled_end() {
         let seen = run("cancelled", "x");
         assert_eq!(end(&seen).reason, EndReason::Cancelled);
+    }
+
+    /// OpenCode 2 answers a refused permission with stopReason `cancelled`; nobody cancelled.
+    #[test]
+    fn a_turn_the_agent_stops_after_a_denial_is_a_failure_not_a_cancel() {
+        let seen = run_unanswered("permdenyv2");
+        assert!(decisions(&seen).contains(&("denied", "timeout".to_owned())));
+        let end = end(&seen);
+        assert_eq!(end.reason, EndReason::Failed, "{seen:?}");
+        assert_eq!(
+            end.detail.as_deref(),
+            Some("the agent stopped after a permission was denied")
+        );
+    }
+
+    #[test]
+    fn opencode_starts_without_cwd_flag_and_asks_outside_the_worktree() {
+        let spec = opencode_spec(PathBuf::from(r"C:\oc\opencode.exe"), PathBuf::from(r"C:\w"));
+        assert_eq!(spec.args, ["acp"]);
+        assert_eq!(spec.cwd.as_deref(), Some(Path::new(r"C:\w")));
+        if std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none() {
+            assert_eq!(
+                spec.env,
+                [("OPENCODE_CONFIG_CONTENT".into(), ASK_OUTSIDE.into())]
+            );
+        }
+        let config: Value = serde_json::from_str(ASK_OUTSIDE).unwrap();
+        assert_eq!(config["permission"]["external_directory"], "ask");
     }
 
     #[test]
@@ -1577,6 +1635,16 @@ mod tests {
         let v2 = l2.file(r"npm\node_modules\@opencode\cli\bin\opencode.exe", "");
         assert_eq!(resolve_in(None, &[npm2]).unwrap(), v2);
 
+        // The shim npm 11 really writes for @opencode/cli 2.5.1 (it also writes opencode2.cmd).
+        let l3 = Layout::new("npm2real");
+        let npm3 = l3.0.join("npm");
+        l3.file(
+            r"npm\opencode.cmd",
+            &NPM_SHIM.replace("opencode-ai", r"@opencode\cli"),
+        );
+        let v2 = l3.file(r"npm\node_modules\@opencode\cli\bin\opencode.exe", "");
+        assert_eq!(resolve_in(None, &[npm3]).unwrap(), v2);
+
         assert!(resolve_in(Some(v1.clone().into_os_string()), &[]).is_ok());
         assert!(resolve_in(Some("nope.exe".into()), &[npm]).is_err());
         assert!(resolve_in(None, &[]).is_err());
@@ -1688,12 +1756,7 @@ mod tests {
             limits: Limits::default(),
             prompt: Some("Reply with exactly the word: ok".to_owned()),
         };
-        let spec = StartSpec {
-            executable: resolve_opencode().expect("opencode"),
-            args: vec!["acp".into(), "--cwd".into(), repo.clone().into_os_string()],
-            cwd: Some(repo.clone()),
-            env: Vec::new(),
-        };
+        let spec = opencode_spec(resolve_opencode().expect("opencode"), repo.clone());
         let (session, events) = runtime.start(spec).unwrap();
         let mut first_text = None;
         let mut seen = Vec::new();
@@ -1742,12 +1805,7 @@ mod tests {
                 target.display()
             )),
         };
-        let spec = StartSpec {
-            executable: resolve_opencode().expect("opencode"),
-            args: vec!["acp".into(), "--cwd".into(), repo.clone().into_os_string()],
-            cwd: Some(repo.clone()),
-            env: Vec::new(),
-        };
+        let spec = opencode_spec(resolve_opencode().expect("opencode"), repo.clone());
         let (session, events) = runtime.start(spec).unwrap();
         let mut seen = Vec::new();
         let mut asked = Vec::new();
@@ -1799,12 +1857,7 @@ mod tests {
             limits: Limits::default(),
             prompt: Some("Count from 1 to 300, one number per line, nothing else.".to_owned()),
         };
-        let spec = StartSpec {
-            executable: resolve_opencode().expect("opencode"),
-            args: vec!["acp".into(), "--cwd".into(), repo.clone().into_os_string()],
-            cwd: Some(repo.clone()),
-            env: Vec::new(),
-        };
+        let spec = opencode_spec(resolve_opencode().expect("opencode"), repo.clone());
         let (session, events) = runtime.start(spec).unwrap();
         loop {
             match events
