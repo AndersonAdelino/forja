@@ -792,10 +792,14 @@ mod tests {
 
     #[test]
     fn the_environment_is_cleaned() {
-        let mut base: Vec<(OsString, OsString)> = ["SystemRoot", "PATH", "ComSpec"]
+        let mut base: Vec<(OsString, OsString)> = ["SystemRoot", "ComSpec"]
             .iter()
             .filter_map(|key| std::env::var_os(key).map(|value| ((*key).into(), value)))
             .collect();
+        // Not the real PATH: only the tail of the output is kept, and a long one (CI runners)
+        // pushes the variables checked below out of it.
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        base.push(("PATH".into(), system32.into()));
         for (key, value) in [
             ("GIT_DIR", "C:\\elsewhere"),
             ("git_work_tree", "x"),
