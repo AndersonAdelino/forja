@@ -1,5 +1,5 @@
 param(
-    [string]$InstallerPath = (Join-Path $PSScriptRoot "..\target\release\bundle\nsis\Forja_0.0.5_x64-setup.exe")
+    [string]$InstallerPath = (Join-Path $PSScriptRoot "..\target\release\bundle\nsis\Forja_0.0.6_x64-setup.exe")
 )
 
 $ErrorActionPreference = "Stop"
@@ -126,7 +126,7 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if ((Test-Path $installedForja) -or (Test-Path $installedForjad) -or (Test-Path $installedAgent)) {
-        throw "Installed binaries remained after uninstall"
+        throw "Installed binaries remained after uninstall: $((Get-ChildItem $installDirectory -Recurse -File).Name -join ', ')"
     }
 
     $preservedFiles = @("forja.db", "ipc-token", "forjad.log") | ForEach-Object {
