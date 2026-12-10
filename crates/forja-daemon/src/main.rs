@@ -9,6 +9,7 @@ mod metrics;
 mod output;
 mod permissions;
 mod runtime;
+mod setup;
 mod supervisor;
 
 use std::env;

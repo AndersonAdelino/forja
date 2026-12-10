@@ -196,6 +196,116 @@ pub fn ensure_inside(base: &Path, candidate: &Path) -> Result<PathBuf, PathError
     Ok(result)
 }
 
+/// Why a folder may not become a new Git repository. `code()` is stable for the UI.
+#[derive(Debug)]
+pub enum InitRefusal {
+    Path(PathError),
+    DriveRoot,
+    /// The user profile folder or one of its parents (`C:\Users`).
+    UserProfile,
+    /// Windows, Program Files, ProgramData, or a folder inside them.
+    SystemFolder,
+    AlreadyRepository,
+    InsideRepository,
+}
+
+impl InitRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Path(_) => "invalid_path",
+            Self::DriveRoot => "drive_root",
+            Self::UserProfile => "user_profile",
+            Self::SystemFolder => "system_folder",
+            Self::AlreadyRepository => "already_repository",
+            Self::InsideRepository => "inside_repository",
+        }
+    }
+}
+
+impl fmt::Display for InitRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let why = match self {
+            Self::Path(error) => return write!(f, "invalid_path: {error}"),
+            Self::DriveRoot => "a whole drive cannot become a project",
+            Self::UserProfile => "the user folder (or a parent of it) cannot become a project",
+            Self::SystemFolder => "a system folder cannot become a project",
+            Self::AlreadyRepository => "the folder is already a Git repository",
+            Self::InsideRepository => "the folder is inside another Git repository",
+        };
+        write!(f, "{}: {why}", self.code())
+    }
+}
+
+impl std::error::Error for InitRefusal {}
+
+/// Lowercase components, for comparing canonical paths the way NTFS does (approximately).
+fn keys(path: &Path) -> Vec<String> {
+    normalize(path)
+        .map(|parts| parts.into_iter().map(|(key, _)| key).collect())
+        .unwrap_or_default()
+}
+
+/// Canonical form of a folder that may not exist (then the lexical form is used).
+fn canonical_or_same(path: &Path) -> PathBuf {
+    match validate_project_path(path) {
+        Ok(canonical) => canonical,
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Checks that `path` may become a new repository: an existing plain folder (same rules as a
+/// project), not a drive root, the user profile or a parent of it, a system folder or inside
+/// one, and not in a repository already. Returns the canonical path.
+pub fn init_target(path: &Path) -> Result<PathBuf, InitRefusal> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let system: Vec<PathBuf> = [
+        "SystemRoot",
+        "windir",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+    ]
+    .iter()
+    .filter_map(|name| var(name))
+    .collect();
+    init_target_with(path, var("USERPROFILE").as_deref(), &system)
+}
+
+fn init_target_with(
+    path: &Path,
+    profile: Option<&Path>,
+    system: &[PathBuf],
+) -> Result<PathBuf, InitRefusal> {
+    let canonical = validate_project_path(path).map_err(InitRefusal::Path)?;
+    if canonical.parent().is_none() {
+        return Err(InitRefusal::DriveRoot);
+    }
+    let target = keys(&canonical);
+    if profile.is_some_and(|profile| keys(&canonical_or_same(profile)).starts_with(&target)) {
+        return Err(InitRefusal::UserProfile);
+    }
+    if system
+        .iter()
+        .map(|folder| keys(&canonical_or_same(folder)))
+        .any(|folder| !folder.is_empty() && target.starts_with(&folder))
+    {
+        return Err(InitRefusal::SystemFolder);
+    }
+    // `.git` is a folder in a clone and a file in a worktree or submodule.
+    if canonical.join(".git").exists() {
+        return Err(InitRefusal::AlreadyRepository);
+    }
+    if canonical
+        .ancestors()
+        .skip(1)
+        .any(|dir| dir.join(".git").exists())
+    {
+        return Err(InitRefusal::InsideRepository);
+    }
+    Ok(canonical)
+}
+
 impl AppPaths {
     /// Parent folder of every per-run worktree; cleanup must stay inside it.
     pub fn worktrees_dir(&self) -> PathBuf {
@@ -374,6 +484,58 @@ mod tests {
             }
             Err(e) => eprintln!("SKIPPED symlink test: cannot create symlink ({e})"),
         }
+    }
+
+    #[test]
+    fn init_target_refuses_roots_profiles_system_folders_and_repositories() {
+        let t = Tmp::new();
+        for dir in ["home/me/site", "sys/inner", "repo/sub", "linked", "ok"] {
+            fs::create_dir_all(t.p(dir)).unwrap();
+        }
+        fs::create_dir(t.p("repo/.git")).unwrap();
+        fs::write(t.p("linked/.git"), "gitdir: elsewhere").unwrap();
+        let profile = t.p("home/me");
+        let system = [t.p("SYS"), t.p("missing-system-folder")];
+        let check = |path: &Path| init_target_with(path, Some(&profile), &system);
+        let code = |path: &Path| check(path).unwrap_err().code();
+
+        assert_eq!(code(Path::new(r"C:\")), "drive_root");
+        assert_eq!(code(&profile), "user_profile");
+        // Parents of the profile, spelled in another case.
+        assert_eq!(code(&t.p("HOME")), "user_profile");
+        assert_eq!(code(&t.p("sys")), "system_folder");
+        assert_eq!(code(&t.p("sys/inner")), "system_folder");
+        assert_eq!(code(&t.p("repo")), "already_repository");
+        assert_eq!(code(&t.p("linked")), "already_repository");
+        assert_eq!(code(&t.p("repo/sub")), "inside_repository");
+        assert_eq!(code(&t.p("nope")), "invalid_path");
+        assert_eq!(code(&t.p("ok").join("..").join("ok")), "invalid_path");
+        assert_eq!(code(Path::new("relative")), "invalid_path");
+        assert!(
+            check(&t.p("sys"))
+                .unwrap_err()
+                .to_string()
+                .starts_with("system_folder: "),
+            "the message starts with the code"
+        );
+
+        assert_eq!(check(&t.p("ok")).unwrap(), t.p("ok"));
+        assert_eq!(check(&t.p("home/me/site")).unwrap(), t.p("home/me/site"));
+        // Without a profile or system folders only the other rules apply.
+        assert!(init_target_with(&profile, None, &[]).is_ok());
+    }
+
+    #[test]
+    fn init_target_refuses_a_junction() {
+        let t = Tmp::new();
+        fs::create_dir(t.p("real")).unwrap();
+        junction(&t.p("link"), &t.p("real"));
+        let result = init_target_with(&t.p("link"), None, &[]);
+        fs::remove_dir(t.p("link")).unwrap();
+        assert!(matches!(
+            result,
+            Err(InitRefusal::Path(PathError::ReparsePoint))
+        ));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use forja_core::{
 };
 use forja_protocol::{
     AuthToken, Command as IpcCommand, ErrorCode, IpcClient, PendingPermission, Request,
-    ResponseBody, ResponsePayload,
+    ResponseBody, ResponsePayload, SetupReason,
 };
 
 /// Bound for "this eventually happens" (a hang), not a performance claim: runs and startup
@@ -1257,6 +1257,75 @@ fn projects_are_added_listed_and_removed_over_ipc_without_touching_disk() {
     });
     assert_eq!(fs::read_to_string(repo.join("keep.txt")).unwrap(), "data");
     assert!(repo.join(".git").is_dir());
+
+    let stop = command(directory.path(), "stop").output().unwrap();
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    assert!(daemon.wait_timeout(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn setup_status_and_repository_creation_over_ipc() {
+    let directory = TestDirectory::new("setup");
+    let folders = TestDirectory::new("setup-folders");
+    let plain = folders.path().join("site");
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(plain.join("index.html"), "hi").unwrap();
+
+    let mut daemon = ChildGuard::spawn(directory.path());
+    wait_for_status(directory.path(), "running", Duration::from_secs(5));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = connect_when_ready(&AppPaths::at(directory.path())).await;
+        let status = IpcCommand::GetSetupStatus { refresh: true };
+        match client.call(status).await.unwrap() {
+            ResponseBody::SetupStatus(status) => {
+                assert_eq!(status.git.reason, SetupReason::Ready, "{status:?}")
+            }
+            other => panic!("unexpected status response: {other:?}"),
+        }
+
+        let init = |path: &str| IpcCommand::InitRepository {
+            path: path.to_owned(),
+        };
+        let refused = async |client: &mut IpcClient, path: &str| {
+            let response = client.request(Request::new("init", init(path))).await;
+            match response.unwrap().payload {
+                ResponsePayload::Err { error } => {
+                    assert_eq!(error.code, ErrorCode::InvalidRequest, "{path:?}");
+                    error.message
+                }
+                ResponsePayload::Ok { body } => panic!("{path:?} was accepted: {body:?}"),
+            }
+        };
+        for (path, code) in [
+            ("", "invalid_path"),
+            (r"C:\", "drive_root"),
+            ("relative", "invalid_path"),
+            (r"\\server\share\x", "invalid_path"),
+        ] {
+            let message = refused(&mut client, path).await;
+            assert!(message.starts_with(code), "{path:?}: {message}");
+        }
+        let path = plain.to_string_lossy().into_owned();
+        match client.call(init(&path)).await.unwrap() {
+            ResponseBody::RepositoryInitialized { path: created } => {
+                assert!(!created.starts_with(r"\\?\"), "{created}")
+            }
+            other => panic!("unexpected init response: {other:?}"),
+        }
+        let again = refused(&mut client, &path).await;
+        assert!(again.starts_with("already_repository"), "{again}");
+        let inside = plain.join("sub");
+        fs::create_dir_all(&inside).unwrap();
+        let nested = refused(&mut client, &inside.to_string_lossy()).await;
+        assert!(nested.starts_with("inside_repository"), "{nested}");
+        // The new repository is a valid project.
+        add_project(&mut client, &plain).await;
+    });
+    assert_eq!(git(&plain, &["log", "--format=%an", "-1"]).trim(), "Forja");
 
     let stop = command(directory.path(), "stop").output().unwrap();
     assert!(stop.status.success(), "{}", stderr(&stop));
